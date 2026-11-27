@@ -205,8 +205,9 @@ affirmatively confirms a terminal non-payable state (such as an expired Stripe s
 a voided or terminally declined PayPal order) after the grace cutoff. Non-terminal open
 or pending payments (async Stripe sessions, pending Stripe charges, pending PayPal
 captures, or PayPal orders awaiting payer action) stay in the 12-hour tail through the
-30-day horizon; any unverified row crossing the 30-day horizon atomically emits an exact-once
-`ALERT` error line. Confirmed rows are checked in batches of up to 50 per tick (40
+30-day horizon; unverified rows crossing the 30-day horizon are atomically marked in
+bounded batches for a single `ALERT` attempt per session. Confirmed rows are checked in
+batches of up to 50 per tick (40
 scheduled / 10 due-retry split with spillover) with exponential retry backoff on
 `Unavailable` processor responses.
 

@@ -3264,6 +3264,148 @@ async fn worker_keeps_pending_paypal_capture_and_payer_action_until_settled_and_
 }
 
 #[tokio::test]
+async fn worker_fails_safe_on_unknown_stripe_payment_status_and_paypal_voided_capture_status() {
+    // Stripe: expired session with unknown or missing payment_status must stay
+    // non-terminal, while expired + no_payment_required retires as verified unpaid.
+    let stripe_harness = harness().await;
+    assert_eq!(
+        stripe_harness
+            .invoice("usd", "STRUNK")
+            .await
+            .status()
+            .as_u16(),
+        204
+    );
+    assert_eq!(
+        stripe_harness
+            .invoice("usd", "STRNONE")
+            .await
+            .status()
+            .as_u16(),
+        204
+    );
+    assert_eq!(
+        stripe_harness
+            .invoice("usd", "STRNPR")
+            .await
+            .status()
+            .as_u16(),
+        204
+    );
+    let stripe_exp = stripe_harness
+        .store
+        .get(CREATOR, "STRUNK")
+        .await
+        .unwrap()
+        .unwrap()
+        .checkout_expires_at
+        .unwrap();
+    {
+        let mut sessions = stripe_harness.stripe_mock.sessions.lock().unwrap();
+        let unk = sessions.get_mut("cs_test_1").unwrap();
+        unk["status"] = json!("expired");
+        unk["payment_status"] = json!("processing_unknown");
+
+        let none = sessions.get_mut("cs_test_2").unwrap();
+        none["status"] = json!("expired");
+        none.as_object_mut().unwrap().remove("payment_status");
+
+        let npr = sessions.get_mut("cs_test_3").unwrap();
+        npr["status"] = json!("expired");
+        npr["payment_status"] = json!("no_payment_required");
+    }
+    let stripe_tick = OffsetDateTime::from_unix_timestamp(stripe_exp).unwrap()
+        + crate::worker::OPEN_CHECKOUT_EXPIRED_GRACE
+        + Duration::from_secs(60);
+    stripe_harness.tick(stripe_tick).await;
+    assert_eq!(
+        stripe_harness
+            .memory
+            .meta(CREATOR, "STRUNK")
+            .unpaid_verified_at,
+        None,
+        "expired Stripe session with unknown payment_status must stay non-terminal"
+    );
+    assert_eq!(
+        stripe_harness
+            .memory
+            .meta(CREATOR, "STRNONE")
+            .unpaid_verified_at,
+        None,
+        "expired Stripe session missing payment_status must stay non-terminal"
+    );
+    assert_eq!(
+        stripe_harness
+            .memory
+            .meta(CREATOR, "STRNPR")
+            .unpaid_verified_at,
+        Some(stripe_tick),
+        "expired Stripe session with no_payment_required must retire as verified unpaid"
+    );
+
+    // PayPal: VOIDED order carrying an unrecognized capture status must stay
+    // non-terminal, while VOIDED with only a DECLINED capture retires.
+    let pp_harness = harness_paypal_only(Duration::from_secs(300)).await;
+    assert_eq!(
+        pp_harness
+            .invoice("usd", "PPVOIDUNK")
+            .await
+            .status()
+            .as_u16(),
+        204
+    );
+    assert_eq!(
+        pp_harness
+            .invoice("usd", "PPVOIDDEC")
+            .await
+            .status()
+            .as_u16(),
+        204
+    );
+    let pp_exp = pp_harness
+        .store
+        .get(CREATOR, "PPVOIDUNK")
+        .await
+        .unwrap()
+        .unwrap()
+        .checkout_expires_at
+        .unwrap();
+    pp_harness.paypal_mock.complete("pporder_1");
+    pp_harness
+        .paypal_mock
+        .set_capture_status("pporder_1", "PARTIALLY_COMPLETED");
+    pp_harness.paypal_mock.complete("pporder_2");
+    pp_harness
+        .paypal_mock
+        .set_capture_status("pporder_2", "DECLINED");
+    {
+        let mut orders = pp_harness.paypal_mock.orders.lock().unwrap();
+        orders.get_mut("pporder_1").unwrap()["status"] = json!("VOIDED");
+        orders.get_mut("pporder_2").unwrap()["status"] = json!("VOIDED");
+    }
+    let pp_tick = OffsetDateTime::from_unix_timestamp(pp_exp).unwrap()
+        + crate::worker::OPEN_CHECKOUT_EXPIRED_GRACE
+        + Duration::from_secs(60);
+    pp_harness.tick(pp_tick).await;
+    assert_eq!(
+        pp_harness
+            .memory
+            .meta(CREATOR, "PPVOIDUNK")
+            .unpaid_verified_at,
+        None,
+        "PayPal VOIDED order with unrecognized capture status must stay non-terminal"
+    );
+    assert_eq!(
+        pp_harness
+            .memory
+            .meta(CREATOR, "PPVOIDDEC")
+            .unpaid_verified_at,
+        Some(pp_tick),
+        "PayPal VOIDED order with only DECLINED capture must retire as verified unpaid"
+    );
+}
+
+#[tokio::test]
 async fn worker_anti_churn_fairness_state_guard_and_horizon_alerting() {
     let harness = harness().await;
     let base = OffsetDateTime::now_utc();

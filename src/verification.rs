@@ -247,9 +247,15 @@ async fn pull_stripe(stripe: &StripeProcessor, correlation: &Correlation) -> Pul
         }
     };
     if session.payment_status.as_deref() != Some("paid") {
-        // Only `status == "expired"` affirmatively confirms no payment (including
-        // async methods where `status == "complete"` while `payment_status == "unpaid"`).
-        let terminal = session.status.as_deref() == Some("expired");
+        // Only `status == "expired"` paired with an explicitly unpaid
+        // `payment_status` affirmatively confirms no payment (async methods
+        // can report `status == "complete"` while `payment_status == "unpaid"`,
+        // and unknown or missing `payment_status` fails safe as non-terminal).
+        let terminal = session.status.as_deref() == Some("expired")
+            && matches!(
+                session.payment_status.as_deref(),
+                Some("unpaid" | "no_payment_required")
+            );
         return Pulled::Unpaid { terminal };
     }
     // `payment_status` stays `paid` through refunds and disputes: only the
@@ -340,7 +346,7 @@ async fn pull_paypal(paypal: &PaypalProcessor, correlation: &Correlation) -> Pul
                     payment_reference: Some(capture.id.clone()),
                 };
             }
-            let terminal = !order.has_pending_capture() && order.completed_capture().is_none();
+            let terminal = !order.has_any_capture() || order.has_only_terminal_failed_captures();
             return Pulled::Unpaid { terminal };
         }
         // CREATED, SAVED, PAYER_ACTION_REQUIRED, or unknown status remain
