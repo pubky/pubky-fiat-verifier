@@ -2820,11 +2820,12 @@ async fn open_poll_does_not_starve_behind_200_abandoned_or_live_checkouts() {
     assert_eq!(harness.invoice("usd", BUNDLE).await.status().as_u16(), 204);
     harness.stripe_mock.set_payment_status("cs_test_1", "paid");
 
-    // Tick 1 polls the first 200 live checkouts (keeping all 205 expired rows off
-    // the active budget) and advances their last_polled_at; Tick 2 polls the
-    // remaining 11 including BUNDLE.
-    harness.tick(now).await;
-    harness.tick(now + Duration::from_secs(60)).await;
+    // Tick 1 runs after all 211 rows exist (just like production wall-clock time),
+    // polling the first 200 live checkouts and advancing their last_polled_at;
+    // Tick 2 polls the remaining 11 including BUNDLE.
+    let poll_now = OffsetDateTime::now_utc() + Duration::from_secs(1);
+    harness.tick(poll_now).await;
+    harness.tick(poll_now + Duration::from_secs(60)).await;
     assert_eq!(
         harness.state(BUNDLE).await,
         CorrelationState::Paid,
@@ -2834,7 +2835,7 @@ async fn open_poll_does_not_starve_behind_200_abandoned_or_live_checkouts() {
     // Paid row is prioritized on the next tick once settlement_delay elapses,
     // even if its checkout_expires_at is well past expiry.
     harness
-        .tick(now + Duration::from_secs(60) + harness.settlement_delay)
+        .tick(poll_now + Duration::from_secs(60) + harness.settlement_delay)
         .await;
     assert_eq!(harness.state(BUNDLE).await, CorrelationState::Confirmed);
 }
@@ -3001,7 +3002,7 @@ async fn worker_recovers_paid_checkout_after_processor_outage_past_expiry_grace(
 async fn worker_retires_expired_and_legacy_checkouts_only_after_verified_unpaid() {
     let harness = harness().await;
 
-    // 1. Expired checkout with real unpaid Stripe session.
+    // 1. Expired checkout with real unpaid Stripe session (initially still `status: open`).
     assert_eq!(harness.invoice("usd", BUNDLE).await.status().as_u16(), 204);
     let expires_at = harness
         .store
@@ -3025,8 +3026,33 @@ async fn worker_retires_expired_and_legacy_checkouts_only_after_verified_unpaid(
         grace_end - Duration::from_secs(49 * 3600),
     );
 
-    // First post-grace tick confirms both Unpaid and sets unpaid_verified_at.
-    let verify_time = grace_end + Duration::from_secs(60);
+    // While Stripe still reports `status: "open"`, neither row is terminally
+    // unpaid, so `unpaid_verified_at` must stay None.
+    let first_post_grace = grace_end + Duration::from_secs(60);
+    harness.tick(first_post_grace).await;
+    assert_eq!(
+        harness.memory.meta(CREATOR, BUNDLE).unpaid_verified_at,
+        None,
+        "non-terminal open session must not set unpaid_verified_at"
+    );
+    assert_eq!(
+        harness.memory.meta(CREATOR, "LEGACY48H").unpaid_verified_at,
+        None,
+        "non-terminal legacy open session must not set unpaid_verified_at"
+    );
+
+    // Once Stripe marks both sessions terminally `status: "expired"`, the next
+    // 12h aged-tail poll sets unpaid_verified_at and retires both rows.
+    for id in ["cs_test_1", "cs_test_2"] {
+        harness
+            .stripe_mock
+            .sessions
+            .lock()
+            .unwrap()
+            .get_mut(id)
+            .unwrap()["status"] = json!("expired");
+    }
+    let verify_time = first_post_grace + crate::worker::AGED_OPEN_RECHECK_INTERVAL;
     harness.tick(verify_time).await;
     assert_eq!(
         harness.memory.meta(CREATOR, BUNDLE).unpaid_verified_at,
@@ -3051,8 +3077,344 @@ async fn worker_retires_expired_and_legacy_checkouts_only_after_verified_unpaid(
             .session_reads
             .load(std::sync::atomic::Ordering::SeqCst),
         reads_after_verify,
-        "verified-unpaid expired and legacy rows must stay retired"
+        "terminally verified-unpaid expired and legacy rows must stay retired"
     );
+}
+
+#[tokio::test]
+async fn worker_keeps_pending_stripe_async_and_pending_charge_in_aged_tail_until_settled() {
+    let harness = harness().await;
+
+    // Checkout 1: Stripe async payment submitted (`status: "complete"`, `payment_status: "unpaid"`).
+    assert_eq!(harness.invoice("usd", BUNDLE).await.status().as_u16(), 204);
+    let expires_at = harness
+        .store
+        .get(CREATOR, BUNDLE)
+        .await
+        .unwrap()
+        .unwrap()
+        .checkout_expires_at
+        .unwrap();
+    harness
+        .stripe_mock
+        .sessions
+        .lock()
+        .unwrap()
+        .get_mut("cs_test_1")
+        .unwrap()["status"] = json!("complete");
+
+    // Checkout 2: Stripe `payment_status: "paid"` but charge is still `"pending"`.
+    assert_eq!(
+        harness
+            .invoice("usd", "PENDINGCHARGE")
+            .await
+            .status()
+            .as_u16(),
+        204
+    );
+    harness.stripe_mock.set_payment_status("cs_test_2", "paid");
+    harness
+        .stripe_mock
+        .charges
+        .lock()
+        .unwrap()
+        .get_mut("ch_cs_test_2")
+        .unwrap()["status"] = json!("pending");
+
+    let grace_end = OffsetDateTime::from_unix_timestamp(expires_at).unwrap()
+        + crate::worker::OPEN_CHECKOUT_EXPIRED_GRACE;
+    let first_post_grace = grace_end + Duration::from_secs(60);
+
+    // First post-grace pull observes pending states on both rows: neither may
+    // set unpaid_verified_at or retire.
+    harness.tick(first_post_grace).await;
+    assert_eq!(harness.state(BUNDLE).await, CorrelationState::Created);
+    assert_eq!(
+        harness.state("PENDINGCHARGE").await,
+        CorrelationState::Created
+    );
+    assert_eq!(
+        harness.memory.meta(CREATOR, BUNDLE).unpaid_verified_at,
+        None,
+        "async Stripe complete+unpaid session must not retire as verified unpaid"
+    );
+    assert_eq!(
+        harness
+            .memory
+            .meta(CREATOR, "PENDINGCHARGE")
+            .unpaid_verified_at,
+        None,
+        "pending Stripe charge must not retire as verified unpaid"
+    );
+
+    // 12 hours later both payments clear at Stripe (webhooks lost); aged tail
+    // detects both as Paid and the next tick promotes both to Confirmed.
+    harness.stripe_mock.set_payment_status("cs_test_1", "paid");
+    harness
+        .stripe_mock
+        .charges
+        .lock()
+        .unwrap()
+        .get_mut("ch_cs_test_2")
+        .unwrap()["status"] = json!("succeeded");
+    let settled_tick = first_post_grace + crate::worker::AGED_OPEN_RECHECK_INTERVAL;
+    harness.tick(settled_tick).await;
+    assert_eq!(harness.state(BUNDLE).await, CorrelationState::Paid);
+    assert_eq!(harness.state("PENDINGCHARGE").await, CorrelationState::Paid);
+
+    harness.tick(settled_tick + harness.settlement_delay).await;
+    assert_eq!(harness.state(BUNDLE).await, CorrelationState::Confirmed);
+    assert_eq!(
+        harness.state("PENDINGCHARGE").await,
+        CorrelationState::Confirmed
+    );
+}
+
+#[tokio::test]
+async fn worker_keeps_pending_paypal_capture_and_payer_action_until_settled_and_retires_voided() {
+    let harness = harness_paypal_only(Duration::from_secs(300)).await;
+
+    // Order 1: PayPal COMPLETED order with a PENDING capture.
+    assert_eq!(harness.invoice("usd", BUNDLE).await.status().as_u16(), 204);
+    harness.paypal_mock.complete("pporder_1");
+    harness
+        .paypal_mock
+        .set_capture_status("pporder_1", "PENDING");
+    let expires_at = harness
+        .store
+        .get(CREATOR, BUNDLE)
+        .await
+        .unwrap()
+        .unwrap()
+        .checkout_expires_at
+        .unwrap();
+
+    // Order 2: PayPal PAYER_ACTION_REQUIRED (non-terminal).
+    assert_eq!(
+        harness
+            .invoice("usd", "PAYERACTION")
+            .await
+            .status()
+            .as_u16(),
+        204
+    );
+    harness
+        .paypal_mock
+        .orders
+        .lock()
+        .unwrap()
+        .get_mut("pporder_2")
+        .unwrap()["status"] = json!("PAYER_ACTION_REQUIRED");
+
+    // Order 3: PayPal VOIDED (terminal non-payable).
+    assert_eq!(
+        harness
+            .invoice("usd", "VOIDEDORDER")
+            .await
+            .status()
+            .as_u16(),
+        204
+    );
+    harness
+        .paypal_mock
+        .orders
+        .lock()
+        .unwrap()
+        .get_mut("pporder_3")
+        .unwrap()["status"] = json!("VOIDED");
+
+    let grace_end = OffsetDateTime::from_unix_timestamp(expires_at).unwrap()
+        + crate::worker::OPEN_CHECKOUT_EXPIRED_GRACE;
+    let first_post_grace = grace_end + Duration::from_secs(60);
+
+    harness.tick(first_post_grace).await;
+    assert_eq!(harness.state(BUNDLE).await, CorrelationState::Created);
+    assert_eq!(
+        harness.memory.meta(CREATOR, BUNDLE).unpaid_verified_at,
+        None,
+        "PayPal PENDING capture must not retire as verified unpaid"
+    );
+    assert_eq!(
+        harness
+            .memory
+            .meta(CREATOR, "PAYERACTION")
+            .unpaid_verified_at,
+        None,
+        "PayPal PAYER_ACTION_REQUIRED must not retire as verified unpaid"
+    );
+    assert_eq!(
+        harness
+            .memory
+            .meta(CREATOR, "VOIDEDORDER")
+            .unpaid_verified_at,
+        Some(first_post_grace),
+        "PayPal VOIDED order must be marked verified unpaid and retired"
+    );
+
+    // 12 hours later the PENDING capture clears to COMPLETED; aged tail detects
+    // payment and promotes to Confirmed.
+    harness
+        .paypal_mock
+        .set_capture_status("pporder_1", "COMPLETED");
+    let settled_tick = first_post_grace + crate::worker::AGED_OPEN_RECHECK_INTERVAL;
+    harness.tick(settled_tick).await;
+    assert_eq!(harness.state(BUNDLE).await, CorrelationState::Paid);
+    harness.tick(settled_tick + harness.settlement_delay).await;
+    assert_eq!(harness.state(BUNDLE).await, CorrelationState::Confirmed);
+}
+
+#[tokio::test]
+async fn worker_anti_churn_fairness_state_guard_and_horizon_alerting() {
+    let harness = harness().await;
+    let base = OffsetDateTime::now_utc();
+
+    // S6-R2-2: stale Created mark_open_polled never clobbers mark_paid's last_polled_at = NULL.
+    assert_eq!(
+        harness
+            .invoice("usd", "STATEGUARD1")
+            .await
+            .status()
+            .as_u16(),
+        204
+    );
+    harness
+        .store
+        .mark_paid(CREATOR, "STATEGUARD1", true, Some("pi_sg1"), base)
+        .await
+        .unwrap();
+    harness
+        .store
+        .mark_open_polled(
+            CREATOR,
+            "STATEGUARD1",
+            "cs_test_1",
+            CorrelationState::Created,
+            base + Duration::from_secs(5),
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        harness.memory.meta(CREATOR, "STATEGUARD1").last_polled_at,
+        None
+    );
+
+    // S6-R2-3a: older active checkout polled at base - 5m sorts ahead of 210
+    // brand-new NULL-polled arrivals at base.
+    assert_eq!(harness.invoice("usd", BUNDLE).await.status().as_u16(), 204);
+    harness
+        .memory
+        .set_created_at(CREATOR, BUNDLE, base - Duration::from_secs(600));
+    harness
+        .store
+        .mark_open_polled(
+            CREATOR,
+            BUNDLE,
+            "cs_test_2",
+            CorrelationState::Created,
+            base - Duration::from_secs(300),
+            false,
+        )
+        .await
+        .unwrap();
+    harness.stripe_mock.set_payment_status("cs_test_2", "paid");
+
+    let live_expires_at = base.unix_timestamp() + 3600;
+    for idx in 0..210 {
+        let bundle = format!("CHURN_{idx:03}");
+        let sid = format!("cs_churn_{idx}");
+        harness.stripe_mock.sessions.lock().unwrap().insert(
+            sid.clone(),
+            json!({
+                "id": sid,
+                "url": "https://checkout.stripe.test/churn",
+                "status": "open",
+                "payment_status": "unpaid",
+                "amount_total": 1999,
+                "currency": "usd",
+                "expires_at": live_expires_at,
+            }),
+        );
+        harness
+            .store
+            .insert_new(crate::store::NewCorrelation {
+                creator: CREATOR.to_owned(),
+                bundle_id: bundle.clone(),
+                lock_resource: format!("{CREATOR}/pub/locks.app/usd.json"),
+                reader: READER.to_owned(),
+                asset: "USD".to_owned(),
+                amount_minor: 1999,
+            })
+            .await
+            .unwrap();
+        assert!(harness
+            .store
+            .set_session(
+                CREATOR,
+                &bundle,
+                "stripe",
+                &sid,
+                "https://checkout.stripe.test/churn",
+                live_expires_at,
+                1,
+                None,
+            )
+            .await
+            .unwrap());
+        harness.memory.set_created_at(CREATOR, &bundle, base);
+    }
+
+    // S6-R2-3b: 15 unverified rows past the 30d horizon all get aged_alerted_at stamped.
+    let past_horizon_exp = (base
+        - crate::worker::OPEN_CHECKOUT_EXPIRED_GRACE
+        - crate::worker::AGED_OPEN_RECONCILIATION_HORIZON
+        - Duration::from_secs(3600))
+    .unix_timestamp();
+    for idx in 0..15 {
+        let bundle = format!("DROPALERT_{idx:02}");
+        harness
+            .store
+            .insert_new(crate::store::NewCorrelation {
+                creator: CREATOR.to_owned(),
+                bundle_id: bundle.clone(),
+                lock_resource: format!("{CREATOR}/pub/locks.app/usd.json"),
+                reader: READER.to_owned(),
+                asset: "USD".to_owned(),
+                amount_minor: 1999,
+            })
+            .await
+            .unwrap();
+        assert!(harness
+            .store
+            .set_session(
+                CREATOR,
+                &bundle,
+                "stripe",
+                &format!("cs_drop_{idx}"),
+                "https://checkout.stripe.test/drop",
+                past_horizon_exp,
+                1,
+                None,
+            )
+            .await
+            .unwrap());
+    }
+
+    let tick_time = base + Duration::from_secs(1);
+    harness.tick(tick_time).await;
+    assert_eq!(
+        harness.state(BUNDLE).await,
+        CorrelationState::Paid,
+        "older active checkout must not be starved by 210 brand-new arrivals"
+    );
+    for idx in 0..15 {
+        let bundle = format!("DROPALERT_{idx:02}");
+        assert_eq!(
+            harness.memory.meta(CREATOR, &bundle).aged_alerted_at,
+            Some(tick_time),
+            "every unverified row past the 30d horizon must be alerted ({bundle})"
+        );
+    }
 }
 
 #[tokio::test]
@@ -3866,9 +4228,18 @@ impl CorrelationStore for ReversalBeforeConfirm {
     async fn aged_unverified_created_correlations(
         &self,
         window: crate::store::OpenPollWindow,
-    ) -> Result<Vec<crate::store::AgedCorrelation>, StoreError> {
+    ) -> Result<Vec<Correlation>, StoreError> {
         self.inner
             .aged_unverified_created_correlations(window)
+            .await
+    }
+    async fn alert_expired_unverified_horizon(
+        &self,
+        window: crate::store::OpenPollWindow,
+        alerted_at: OffsetDateTime,
+    ) -> Result<Vec<Correlation>, StoreError> {
+        self.inner
+            .alert_expired_unverified_horizon(window, alerted_at)
             .await
     }
     async fn mark_open_polled(
@@ -3876,11 +4247,19 @@ impl CorrelationStore for ReversalBeforeConfirm {
         creator: &str,
         bundle_id: &str,
         session_id: &str,
+        expected_state: CorrelationState,
         polled_at: OffsetDateTime,
         verified_unpaid: bool,
     ) -> Result<(), StoreError> {
         self.inner
-            .mark_open_polled(creator, bundle_id, session_id, polled_at, verified_unpaid)
+            .mark_open_polled(
+                creator,
+                bundle_id,
+                session_id,
+                expected_state,
+                polled_at,
+                verified_unpaid,
+            )
             .await
     }
     async fn confirmed_due_for_reversal_check(
@@ -3907,10 +4286,11 @@ impl CorrelationStore for ReversalBeforeConfirm {
         &self,
         creator: &str,
         bundle_id: &str,
+        failed_at: OffsetDateTime,
         retry_after: OffsetDateTime,
     ) -> Result<(), StoreError> {
         self.inner
-            .mark_reversal_check_failed(creator, bundle_id, retry_after)
+            .mark_reversal_check_failed(creator, bundle_id, failed_at, retry_after)
             .await
     }
     async fn healthy(&self) -> bool {
@@ -4285,9 +4665,18 @@ impl CorrelationStore for HoldingReads {
     async fn aged_unverified_created_correlations(
         &self,
         window: crate::store::OpenPollWindow,
-    ) -> Result<Vec<crate::store::AgedCorrelation>, StoreError> {
+    ) -> Result<Vec<Correlation>, StoreError> {
         self.inner
             .aged_unverified_created_correlations(window)
+            .await
+    }
+    async fn alert_expired_unverified_horizon(
+        &self,
+        window: crate::store::OpenPollWindow,
+        alerted_at: OffsetDateTime,
+    ) -> Result<Vec<Correlation>, StoreError> {
+        self.inner
+            .alert_expired_unverified_horizon(window, alerted_at)
             .await
     }
     async fn mark_open_polled(
@@ -4295,11 +4684,19 @@ impl CorrelationStore for HoldingReads {
         creator: &str,
         bundle_id: &str,
         session_id: &str,
+        expected_state: CorrelationState,
         polled_at: OffsetDateTime,
         verified_unpaid: bool,
     ) -> Result<(), StoreError> {
         self.inner
-            .mark_open_polled(creator, bundle_id, session_id, polled_at, verified_unpaid)
+            .mark_open_polled(
+                creator,
+                bundle_id,
+                session_id,
+                expected_state,
+                polled_at,
+                verified_unpaid,
+            )
             .await
     }
     async fn confirmed_due_for_reversal_check(
@@ -4326,10 +4723,11 @@ impl CorrelationStore for HoldingReads {
         &self,
         creator: &str,
         bundle_id: &str,
+        failed_at: OffsetDateTime,
         retry_after: OffsetDateTime,
     ) -> Result<(), StoreError> {
         self.inner
-            .mark_reversal_check_failed(creator, bundle_id, retry_after)
+            .mark_reversal_check_failed(creator, bundle_id, failed_at, retry_after)
             .await
     }
     async fn healthy(&self) -> bool {
@@ -5094,10 +5492,20 @@ impl CorrelationStore for RecordingStore {
     async fn aged_unverified_created_correlations(
         &self,
         window: crate::store::OpenPollWindow,
-    ) -> Result<Vec<crate::store::AgedCorrelation>, StoreError> {
+    ) -> Result<Vec<Correlation>, StoreError> {
         self.record("aged_unverified_created_correlations");
         self.inner
             .aged_unverified_created_correlations(window)
+            .await
+    }
+    async fn alert_expired_unverified_horizon(
+        &self,
+        window: crate::store::OpenPollWindow,
+        alerted_at: OffsetDateTime,
+    ) -> Result<Vec<Correlation>, StoreError> {
+        self.record("alert_expired_unverified_horizon");
+        self.inner
+            .alert_expired_unverified_horizon(window, alerted_at)
             .await
     }
     async fn mark_open_polled(
@@ -5105,12 +5513,20 @@ impl CorrelationStore for RecordingStore {
         creator: &str,
         bundle_id: &str,
         session_id: &str,
+        expected_state: CorrelationState,
         polled_at: OffsetDateTime,
         verified_unpaid: bool,
     ) -> Result<(), StoreError> {
         self.record("mark_open_polled");
         self.inner
-            .mark_open_polled(creator, bundle_id, session_id, polled_at, verified_unpaid)
+            .mark_open_polled(
+                creator,
+                bundle_id,
+                session_id,
+                expected_state,
+                polled_at,
+                verified_unpaid,
+            )
             .await
     }
     async fn confirmed_due_for_reversal_check(
@@ -5139,11 +5555,12 @@ impl CorrelationStore for RecordingStore {
         &self,
         creator: &str,
         bundle_id: &str,
+        failed_at: OffsetDateTime,
         retry_after: OffsetDateTime,
     ) -> Result<(), StoreError> {
         self.record("mark_reversal_check_failed");
         self.inner
-            .mark_reversal_check_failed(creator, bundle_id, retry_after)
+            .mark_reversal_check_failed(creator, bundle_id, failed_at, retry_after)
             .await
     }
     async fn healthy(&self) -> bool {

@@ -89,10 +89,15 @@ pub fn bound_processor(correlation: &Correlation) -> Option<ProcessorKind> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PullOutcome {
     /// The processor's read API says paid; carries the amount check.
-    Paid {
-        amount_matched: bool,
-    },
-    Unpaid,
+    Paid { amount_matched: bool },
+    /// The processor answered and payment has not settled. `terminal == true`
+    /// only when the processor affirmatively confirms the session/order can no
+    /// longer settle (for example an expired Stripe Checkout Session with no
+    /// payment, a voided PayPal order with no pending capture, or a completed
+    /// PayPal order whose captures are all terminally `DECLINED`/`FAILED`).
+    /// Non-terminal open or pending payments carry `terminal == false` so the
+    /// aged reconciliation tail never retires them prematurely.
+    Unpaid { terminal: bool },
     /// The processor reports the payment refunded (fully or partially) or
     /// disputed; the row has been marked reversed.
     Reversed,
@@ -141,7 +146,7 @@ pub async fn pull_and_apply(
     now: OffsetDateTime,
 ) -> PullOutcome {
     let Some(kind) = bound_processor(correlation) else {
-        return PullOutcome::Unpaid;
+        return PullOutcome::Unpaid { terminal: false };
     };
     let pulled = match kind {
         ProcessorKind::Stripe => match processors.stripe.as_ref() {
@@ -158,7 +163,7 @@ pub async fn pull_and_apply(
             amount_matched,
             payment_reference,
         } => (amount_matched, payment_reference),
-        Pulled::Unpaid => return PullOutcome::Unpaid,
+        Pulled::Unpaid { terminal } => return PullOutcome::Unpaid { terminal },
         Pulled::Unavailable => return PullOutcome::Unavailable,
         Pulled::Reversed { payment_reference } => {
             return match apply_reversal(
@@ -221,7 +226,9 @@ enum Pulled {
         /// Stripe payment intent id, PayPal capture id.
         payment_reference: Option<String>,
     },
-    Unpaid,
+    Unpaid {
+        terminal: bool,
+    },
     Reversed {
         payment_reference: Option<String>,
     },
@@ -230,7 +237,7 @@ enum Pulled {
 
 async fn pull_stripe(stripe: &StripeProcessor, correlation: &Correlation) -> Pulled {
     let Some(session_id) = correlation.session_id.as_deref() else {
-        return Pulled::Unpaid;
+        return Pulled::Unpaid { terminal: false };
     };
     let session = match stripe.retrieve_session(session_id).await {
         Ok(session) => session,
@@ -240,7 +247,10 @@ async fn pull_stripe(stripe: &StripeProcessor, correlation: &Correlation) -> Pul
         }
     };
     if session.payment_status.as_deref() != Some("paid") {
-        return Pulled::Unpaid;
+        // Only `status == "expired"` affirmatively confirms no payment (including
+        // async methods where `status == "complete"` while `payment_status == "unpaid"`).
+        let terminal = session.status.as_deref() == Some("expired");
+        return Pulled::Unpaid { terminal };
     }
     // `payment_status` stays `paid` through refunds and disputes: only the
     // charge shows them, so a paid session without a readable charge holds.
@@ -276,7 +286,11 @@ async fn pull_stripe(stripe: &StripeProcessor, correlation: &Correlation) -> Pul
         };
     }
     if charge.status.as_deref() != Some("succeeded") {
-        return Pulled::Unpaid;
+        // A pending charge can still clear; only a failed charge on a closed
+        // (expired or complete) checkout session is terminal non-payable.
+        let terminal = charge.status.as_deref() == Some("failed")
+            && matches!(session.status.as_deref(), Some("expired" | "complete"));
+        return Pulled::Unpaid { terminal };
     }
     let amount_matched = session.amount_total == Some(correlation.amount_minor)
         && session
@@ -291,7 +305,7 @@ async fn pull_stripe(stripe: &StripeProcessor, correlation: &Correlation) -> Pul
 
 async fn pull_paypal(paypal: &PaypalProcessor, correlation: &Correlation) -> Pulled {
     let Some(order_id) = correlation.session_id.as_deref() else {
-        return Pulled::Unpaid;
+        return Pulled::Unpaid { terminal: false };
     };
     let order = match paypal.retrieve_order(order_id).await {
         Ok(order) => order,
@@ -320,7 +334,18 @@ async fn pull_paypal(paypal: &PaypalProcessor, correlation: &Correlation) -> Pul
                 }
             }
         }
-        _ => return Pulled::Unpaid,
+        Some("VOIDED") => {
+            if let Some(capture) = order.reversed_capture() {
+                return Pulled::Reversed {
+                    payment_reference: Some(capture.id.clone()),
+                };
+            }
+            let terminal = !order.has_pending_capture() && order.completed_capture().is_none();
+            return Pulled::Unpaid { terminal };
+        }
+        // CREATED, SAVED, PAYER_ACTION_REQUIRED, or unknown status remain
+        // non-terminal until PayPal reports a terminal state.
+        _ => return Pulled::Unpaid { terminal: false },
     };
     if let Some(capture) = order.reversed_capture() {
         tracing::warn!(
@@ -336,7 +361,8 @@ async fn pull_paypal(paypal: &PaypalProcessor, correlation: &Correlation) -> Pul
     // Order COMPLETED alone is not payment: the capture object's own status
     // must be COMPLETED (design §3.3.3).
     let Some(capture) = order.completed_capture() else {
-        return Pulled::Unpaid;
+        let terminal = !order.has_pending_capture() && order.has_only_terminal_failed_captures();
+        return Pulled::Unpaid { terminal };
     };
     // An open dispute leaves the capture COMPLETED; only the Disputes API
     // shows it.

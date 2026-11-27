@@ -123,7 +123,6 @@ pub fn open_poll_window(now: OffsetDateTime) -> OpenPollWindow {
         horizon_legacy_created_after,
         expired_grace: OPEN_CHECKOUT_EXPIRED_GRACE,
         legacy_max_age: LEGACY_OPEN_MAX_AGE,
-        reconciliation_horizon: AGED_OPEN_RECONCILIATION_HORIZON,
     }
 }
 
@@ -138,10 +137,16 @@ pub async fn run(
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         ticker.tick().await;
-        tick(
+        poll_open(
             &store,
             &processors,
             settlement_delay,
+            OffsetDateTime::now_utc(),
+        )
+        .await;
+        watch_confirmed(
+            &store,
+            &processors,
             reversal_watch,
             OffsetDateTime::now_utc(),
         )
@@ -149,7 +154,10 @@ pub async fn run(
     }
 }
 
-/// One poll pass: open correlations first, then the reversal watch.
+/// One deterministic poll pass at `now` for tests: open correlations first,
+/// then the reversal watch. Production `run()` refreshes `now_utc()` between
+/// phases so slow open-poll timeouts cannot expire the initial reversal backoff.
+#[cfg(test)]
 pub async fn tick(
     store: &Arc<dyn CorrelationStore>,
     processors: &Processors,
@@ -222,17 +230,18 @@ async fn process_open_row(
         PullOutcome::Paid {
             amount_matched: false,
         }
-        | PullOutcome::Unpaid
+        | PullOutcome::Unpaid { .. }
         | PullOutcome::Unavailable => {}
     }
     if still_open {
         if let Some(session_id) = correlation.session_id.as_deref() {
-            let verified_unpaid = matches!(outcome, PullOutcome::Unpaid);
+            let verified_unpaid = matches!(outcome, PullOutcome::Unpaid { terminal: true });
             if let Err(error) = store
                 .mark_open_polled(
                     &correlation.creator,
                     &correlation.bundle_id,
                     session_id,
+                    correlation.state,
                     now,
                     verified_unpaid,
                 )
@@ -268,30 +277,36 @@ async fn poll_open(
 
     match store.aged_unverified_created_correlations(window).await {
         Ok(aged) => {
-            for entry in aged {
-                let outcome =
-                    process_open_row(store, processors, &entry.correlation, settlement_delay, now)
-                        .await;
-                if matches!(outcome, PullOutcome::Unavailable) {
-                    let past_final_retry = checked_add_duration(now, AGED_OPEN_RECHECK_INTERVAL)
-                        .is_none_or(|next| next > entry.final_horizon);
-                    if past_final_retry {
-                        tracing::error!(
-                            creator = %entry.correlation.creator,
-                            bundle_id = %entry.correlation.bundle_id,
-                            processor = entry.correlation.processor.as_deref(),
-                            session_id = entry.correlation.session_id.as_deref(),
-                            "ALERT unverified expired fiat checkout reached final reconciliation \
-                             horizon while processor remained unavailable; inspect processor dashboard"
-                        );
-                    }
-                }
+            for correlation in aged {
+                let _ =
+                    process_open_row(store, processors, &correlation, settlement_delay, now).await;
             }
         }
         Err(error) => {
             tracing::error!(
                 %error,
                 "poll worker could not list aged unverified correlations"
+            );
+        }
+    }
+
+    match store.alert_expired_unverified_horizon(window, now).await {
+        Ok(expired_unverified) => {
+            for correlation in expired_unverified {
+                tracing::error!(
+                    creator = %correlation.creator,
+                    bundle_id = %correlation.bundle_id,
+                    processor = correlation.processor.as_deref(),
+                    session_id = correlation.session_id.as_deref(),
+                    "ALERT unverified expired fiat checkout passed final reconciliation \
+                     horizon without terminal unpaid verification; inspect processor dashboard"
+                );
+            }
+        }
+        Err(error) => {
+            tracing::error!(
+                %error,
+                "poll worker could not alert on aged horizon dropouts"
             );
         }
     }
@@ -338,6 +353,7 @@ async fn watch_confirmed(
                     .mark_reversal_check_failed(
                         &correlation.creator,
                         &correlation.bundle_id,
+                        now,
                         retry_after,
                     )
                     .await
@@ -355,7 +371,7 @@ async fn watch_confirmed(
             }
             // The row left `confirmed`; nothing left to watch.
             PullOutcome::Reversed => {}
-            PullOutcome::Paid { .. } | PullOutcome::Unpaid => {
+            PullOutcome::Paid { .. } | PullOutcome::Unpaid { .. } => {
                 if let Err(error) = store
                     .mark_reversal_checked(&correlation.creator, &correlation.bundle_id, now)
                     .await

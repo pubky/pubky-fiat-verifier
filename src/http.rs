@@ -99,7 +99,11 @@ impl StatusPullCache {
         pulled_at: Instant,
         freshness: Duration,
     ) {
-        if freshness.is_zero() || !matches!(outcome, PullOutcome::Paid { .. } | PullOutcome::Unpaid)
+        if freshness.is_zero()
+            || !matches!(
+                outcome,
+                PullOutcome::Paid { .. } | PullOutcome::Unpaid { .. }
+            )
         {
             return;
         }
@@ -905,7 +909,9 @@ async fn transaction_status(
                 amount_matched: true,
             }) => confirmed,
             Some(PullOutcome::Reversed) => undetected,
-            Some(PullOutcome::Paid { .. } | PullOutcome::Unpaid | PullOutcome::Unavailable)
+            Some(
+                PullOutcome::Paid { .. } | PullOutcome::Unpaid { .. } | PullOutcome::Unavailable,
+            )
             | None => crate::wire::TransactionStatus {
                 status: crate::wire::StatusKind::Detected,
                 confirmations: 0,

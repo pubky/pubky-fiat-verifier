@@ -180,7 +180,7 @@ All configuration is environment variables. No secret ever lives in this repo.
 | `FIAT_ALLOWED_ASSETS` | no | `USD` | Comma-separated uppercase fiat codes accepted on the fiat path (never BTC). |
 | `BUYER_RETURN_ORIGINS` | no | empty | Comma-separated exact `https://` origins (scheme+host[+port] only — no path/query/fragment/userinfo; any invalid entry refuses to boot). Multi-shop mode: a `/checkout-sessions` request may name one as `return_origin`, and the success/cancel redirect URLs are then derived server-side as `{origin}/marketplace?checkout=return` and `{origin}/marketplace?checkout=cancel`. The origin is bound to the correlation at mint and never changes. |
 | `FIAT_CHECKOUT_SUCCESS_URL` / `FIAT_CHECKOUT_CANCEL_URL` | no | `https://pubky.app/shop?checkout=return` / `cancel` | **Legacy single-shop mode**: static redirect targets used when a checkout request carries no `return_origin` (or the allowlist is empty). Redirects are buyer-attested and carry no state; the Locks lifecycle is the only truth. |
-| `FIAT_POLL_INTERVAL_SECONDS` | no | `60` | Slow-poll interval over open fiat correlations (up to 200 active rows per tick with a fair 100/100 split between `paid` and active `created` rows and bidirectional spillover, plus up to 10 aged-unverified `created` rows per tick on a 12-hour reconciliation tail until verified `Unpaid` after expiry grace). |
+| `FIAT_POLL_INTERVAL_SECONDS` | no | `60` | Slow-poll interval over open fiat correlations (up to 200 active rows per tick with a fair 100/100 split between `paid` and active `created` rows ordered by `COALESCE(last_polled_at, created_at)` and bidirectional spillover, plus up to 10 aged-unverified `created` rows per tick on a 12-hour reconciliation tail until terminally verified unpaid after expiry grace). |
 | `FIAT_REVERSAL_WATCH_DAYS` | no | `180` | How long after confirmation the poll worker keeps re-checking for a refund or dispute (1 to 3650). The default covers PayPal's 180-day dispute window; Stripe card disputes arrive within 120 days. |
 | `FIAT_REVERSAL_RECHECK_SECONDS` | no | `43200` | Minimum time between two successful background reversal checks of one confirmed payment (default 12 hours; must be positive and at most `FIAT_REVERSAL_WATCH_DAYS`; up to 50 rows per tick with a 40/10 regular/retry split and spillover). Transient `Unavailable` pulls use exponential backoff (2 minutes up to 24 hours), while webhooks remain immediate. Each Stripe check costs two API reads (session and PaymentIntent), each PayPal check two (order and disputes). |
 | `FIAT_CHECKOUT_LOOKUP_CONCURRENCY` | no | `4` | How many `/checkout-sessions` database calls (the correlation lookup, the session persist, the re-read after a lost persist race, and the skip of an expired replayed attempt) run at once, and the size of the checkout pool they run on. Each replica opens up to 10 Postgres connections: up to this many form the checkout pool, and up to 10 minus this many form the main pool that status polls, invoices, webhooks and the poll worker use. Checkout never runs on the main pool, so a connection SQLx is still returning after a checkout call counts against the checkout pool only. Each call holds its slot only while it runs, never during a processor call. `GET /health` runs its `SELECT 1` on the main pool outside this limit. Must be at least 1 and below `10`, or the service refuses to boot. At runtime, opening a checkout pool connection counts against `FIAT_CHECKOUT_LOOKUP_WAIT_MS`, so after idle connections close a slow Postgres connect can answer `busy`. The checkout pool is created lazily at boot and does not open checkout connections until the first checkout call. Malformed bodies and rejected processors or origins never take a slot. |
@@ -195,15 +195,20 @@ The status cache, the three buckets and the checkout slots live in process memor
 
 The poll worker processes up to 200 active open (`created` or `paid`) rows per tick,
 reserving 100 slots for `paid` rows and 100 slots for active `created` rows (spilling
-unused capacity to the other state) and rotating each group via `last_polled_at`, so
-neither persistent `paid` rows nor old abandoned checkouts can starve active `created`
-checkouts. Aged `created` checkouts past their 24-hour post-expiry grace window (or 48
-hours for legacy rows lacking `checkout_expires_at`) leave the active budget and move to
-a bounded 10-row-per-tick reconciliation tail (12-hour cadence up to a 30-day final
-horizon) until a processor pull verifies them `Unpaid` after the grace cutoff, emitting
-an `ALERT` error line if a processor outage spans the entire 30-day horizon. Confirmed
-rows are checked in batches of up to 50 per tick (40 scheduled / 10 due-retry split with
-spillover) with exponential retry backoff on `Unavailable` processor responses.
+unused capacity to the other state) and ordering each group by
+`COALESCE(last_polled_at, created_at)`, so neither persistent `paid` rows nor sustained
+new-checkout churn can starve older active `created` checkouts. Aged `created` checkouts
+past their 24-hour post-expiry grace window (or 48 hours for legacy rows lacking
+`checkout_expires_at`) leave the active budget and move to a bounded 10-row-per-tick
+reconciliation tail (12-hour cadence up to a 30-day final horizon) until the processor
+affirmatively confirms a terminal non-payable state (such as an expired Stripe session or
+a voided or terminally declined PayPal order) after the grace cutoff. Non-terminal open
+or pending payments (async Stripe sessions, pending Stripe charges, pending PayPal
+captures, or PayPal orders awaiting payer action) stay in the 12-hour tail through the
+30-day horizon; any unverified row crossing the 30-day horizon atomically emits an exact-once
+`ALERT` error line. Confirmed rows are checked in batches of up to 50 per tick (40
+scheduled / 10 due-retry split with spillover) with exponential retry backoff on
+`Unavailable` processor responses.
 
 ## Runbook
 
