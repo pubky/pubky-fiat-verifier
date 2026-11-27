@@ -125,7 +125,7 @@ pub async fn apply_reversal(
             processor,
             payment_reference,
             "ALERT fiat payment reversed after confirmation; entitlement may already be \
-             released, route to the marketplace dispute flow"
+             released, inspect processor dashboard and handle manually"
         ),
         ReversalOutcome::Unchanged => {}
     }

@@ -88,10 +88,10 @@ async fn main() {
             processors.clone(),
             config.poll_interval,
             config.settlement_delay,
-            worker::ReversalWatch {
-                window: config.reversal_watch_window,
-                recheck_interval: config.reversal_recheck_interval,
-            },
+            worker::ReversalWatch::new(
+                config.reversal_watch_window,
+                config.reversal_recheck_interval,
+            ),
         ));
     }
 

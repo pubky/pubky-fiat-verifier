@@ -972,7 +972,9 @@ async fn harness_dual(settlement_delay: Duration) -> Harness {
 /// The reversal watch the worker tests run with.
 const WATCH: ReversalWatch = ReversalWatch {
     window: Duration::from_secs(180 * 86_400),
-    recheck_interval: Duration::from_secs(3600),
+    recheck_interval: Duration::from_secs(43_200),
+    failure_backoff_base: Duration::from_secs(120),
+    failure_backoff_max: Duration::from_secs(86_400),
 };
 
 impl Harness {
@@ -2538,7 +2540,7 @@ async fn reversal_watch_stops_after_the_window() {
 }
 
 #[tokio::test]
-async fn reversal_watch_retries_a_row_the_processor_could_not_answer() {
+async fn reversal_watch_backs_off_unavailable_rows_and_recovers() {
     let harness = harness().await;
     let confirmed_at = confirm_stripe_purchase(&harness).await;
     harness.stripe_mock.fail_payment_intent_reads(true);
@@ -2547,14 +2549,266 @@ async fn reversal_watch_retries_a_row_the_processor_could_not_answer() {
     assert_eq!(
         harness.memory.meta(CREATOR, BUNDLE).reversal_checked_at,
         Some(confirmed_at),
-        "an unanswered check is not recorded"
+        "an unanswered check is not recorded as a successful check"
+    );
+    assert_eq!(
+        harness.memory.meta(CREATOR, BUNDLE).reversal_retry_after,
+        Some(due + WATCH.failure_backoff_base),
+        "first failure schedules retry after base backoff"
+    );
+    assert_eq!(
+        harness
+            .store
+            .get(CREATOR, BUNDLE)
+            .await
+            .unwrap()
+            .unwrap()
+            .reversal_failures,
+        1
     );
 
-    // The very next pass retries, without waiting another interval.
-    harness.stripe_mock.fail_payment_intent_reads(false);
-    harness.stripe_mock.dispute("cs_test_1");
+    // 60 seconds later is still inside the 120s backoff window: must not retry yet.
+    let reads_after_first_fail = harness
+        .stripe_mock
+        .session_reads
+        .load(std::sync::atomic::Ordering::SeqCst);
     harness.tick(due + Duration::from_secs(60)).await;
+    assert_eq!(
+        harness
+            .stripe_mock
+            .session_reads
+            .load(std::sync::atomic::Ordering::SeqCst),
+        reads_after_first_fail,
+        "backed-off row must not be hammered every 60s"
+    );
+
+    // At due + 120s it retries; a second failure doubles backoff to 240s.
+    let second_attempt = due + WATCH.failure_backoff_base;
+    harness.tick(second_attempt).await;
+    assert_eq!(
+        harness.memory.meta(CREATOR, BUNDLE).reversal_retry_after,
+        Some(second_attempt + WATCH.failure_backoff_base * 2),
+        "second failure doubles retry backoff"
+    );
+    assert_eq!(
+        harness
+            .store
+            .get(CREATOR, BUNDLE)
+            .await
+            .unwrap()
+            .unwrap()
+            .reversal_failures,
+        2
+    );
+
+    // Once the processor recovers and the backoff elapses, a clean check resets
+    // failure state and a later refund is detected on schedule.
+    harness.stripe_mock.fail_payment_intent_reads(false);
+    let third_attempt = second_attempt + WATCH.failure_backoff_base * 2;
+    harness.tick(third_attempt).await;
+    assert_eq!(harness.state(BUNDLE).await, CorrelationState::Confirmed);
+    assert_eq!(
+        harness.memory.meta(CREATOR, BUNDLE).reversal_checked_at,
+        Some(third_attempt)
+    );
+    assert_eq!(
+        harness.memory.meta(CREATOR, BUNDLE).reversal_retry_after,
+        None
+    );
+    assert_eq!(
+        harness
+            .store
+            .get(CREATOR, BUNDLE)
+            .await
+            .unwrap()
+            .unwrap()
+            .reversal_failures,
+        0
+    );
+
+    harness.stripe_mock.dispute("cs_test_1");
+    harness.tick(third_attempt + WATCH.recheck_interval).await;
     assert_eq!(harness.state(BUNDLE).await, CorrelationState::Reversed);
+}
+
+#[tokio::test]
+async fn reversal_watch_backoff_prevents_failing_rows_from_starving_healthy_rows() {
+    let harness = harness().await;
+    let now = OffsetDateTime::now_utc();
+    let failing_count = crate::store::REVERSAL_CHECK_BATCH_LIMIT + 5;
+
+    for idx in 0..failing_count {
+        let bundle = format!("FAIL_{idx:03}");
+        harness
+            .store
+            .insert_new(crate::store::NewCorrelation {
+                creator: CREATOR.to_owned(),
+                bundle_id: bundle.clone(),
+                lock_resource: format!("{CREATOR}/pub/locks.app/usd.json"),
+                reader: READER.to_owned(),
+                asset: "USD".to_owned(),
+                amount_minor: 1999,
+            })
+            .await
+            .unwrap();
+        // Session ID is absent from MockStripe so reads return 404 -> Unavailable.
+        assert!(harness
+            .store
+            .set_session(
+                CREATOR,
+                &bundle,
+                "stripe",
+                &format!("cs_missing_{idx}"),
+                "https://checkout.stripe.test/missing",
+                now.unix_timestamp() + 3600,
+                1,
+                None,
+            )
+            .await
+            .unwrap());
+        harness
+            .store
+            .mark_paid(CREATOR, &bundle, true, None, now)
+            .await
+            .unwrap();
+        assert!(harness
+            .store
+            .mark_confirmed(CREATOR, &bundle, now)
+            .await
+            .unwrap());
+    }
+
+    // Add a healthy confirmed row right after the failing rows and refund it.
+    let confirmed_at = confirm_stripe_purchase(&harness).await;
+    harness.stripe_mock.refund("cs_test_1", 1999);
+
+    let due = confirmed_at + WATCH.recheck_interval + Duration::from_secs(1);
+    // Tick 1 hits the first batch of failing rows and backs them off by 120s.
+    harness.tick(due).await;
+    // Tick 2 (60s later) skips the backed-off failing rows and checks HEALTHY.
+    harness.tick(due + Duration::from_secs(60)).await;
+    assert_eq!(
+        harness.state(BUNDLE).await,
+        CorrelationState::Reversed,
+        "healthy confirmed row must not be starved by failing rows"
+    );
+    assert!(harness.memory.meta(CREATOR, BUNDLE).reversed_after_confirm);
+}
+
+#[tokio::test]
+async fn reversal_webhook_remains_immediate_during_worker_backoff() {
+    let harness = harness().await;
+    let confirmed_at = confirm_stripe_purchase(&harness).await;
+    harness.stripe_mock.fail_payment_intent_reads(true);
+    let due = confirmed_at + WATCH.recheck_interval;
+    harness.tick(due).await;
+    assert_eq!(
+        harness.memory.meta(CREATOR, BUNDLE).reversal_retry_after,
+        Some(due + WATCH.failure_backoff_base)
+    );
+
+    // Webhook arrives immediately while the worker row is backed off.
+    harness.stripe_mock.fail_payment_intent_reads(false);
+    harness.stripe_mock.refund("cs_test_1", 1999);
+    let event = json!({
+        "id": "evt_refund_during_backoff",
+        "type": "charge.refunded",
+        "data": {"object": {"id": "ch_cs_test_1", "object": "charge"}}
+    });
+    assert_eq!(harness.send_webhook(&event).await.status().as_u16(), 200);
+    assert_eq!(harness.state(BUNDLE).await, CorrelationState::Reversed);
+    assert!(harness.memory.meta(CREATOR, BUNDLE).reversed_after_confirm);
+}
+
+#[tokio::test]
+async fn open_poll_does_not_starve_behind_200_abandoned_or_live_checkouts() {
+    let harness = harness().await;
+    let now = OffsetDateTime::now_utc();
+    let expired_at = now.unix_timestamp() - 48 * 3600;
+    let live_expires_at = now.unix_timestamp() + 3600;
+
+    // 205 abandoned checkouts expired well past the 24h grace window.
+    for idx in 0..205 {
+        let bundle = format!("OLD_ABANDONED_{idx:03}");
+        harness
+            .store
+            .insert_new(crate::store::NewCorrelation {
+                creator: CREATOR.to_owned(),
+                bundle_id: bundle.clone(),
+                lock_resource: format!("{CREATOR}/pub/locks.app/usd.json"),
+                reader: READER.to_owned(),
+                asset: "USD".to_owned(),
+                amount_minor: 1999,
+            })
+            .await
+            .unwrap();
+        assert!(harness
+            .store
+            .set_session(
+                CREATOR,
+                &bundle,
+                "stripe",
+                &format!("cs_abandoned_{idx}"),
+                "https://checkout.stripe.test/abandoned",
+                expired_at,
+                1,
+                None,
+            )
+            .await
+            .unwrap());
+    }
+
+    // 210 live open checkouts (unpaid at MockStripe).
+    for idx in 0..210 {
+        let bundle = format!("LIVE_OPEN_{idx:03}");
+        harness
+            .store
+            .insert_new(crate::store::NewCorrelation {
+                creator: CREATOR.to_owned(),
+                bundle_id: bundle.clone(),
+                lock_resource: format!("{CREATOR}/pub/locks.app/usd.json"),
+                reader: READER.to_owned(),
+                asset: "USD".to_owned(),
+                amount_minor: 1999,
+            })
+            .await
+            .unwrap();
+        assert!(harness
+            .store
+            .set_session(
+                CREATOR,
+                &bundle,
+                "stripe",
+                &format!("cs_live_open_{idx}"),
+                "https://checkout.stripe.test/live",
+                live_expires_at,
+                1,
+                None,
+            )
+            .await
+            .unwrap());
+    }
+
+    // Newest checkout #211 is paid at Stripe (lost webhook).
+    assert_eq!(harness.invoice("usd", BUNDLE).await.status().as_u16(), 204);
+    harness.stripe_mock.set_payment_status("cs_test_1", "paid");
+
+    // Tick 1 polls the first 200 live checkouts (ignoring all 205 expired rows)
+    // and advances their last_polled_at; Tick 2 polls the remaining 11 including BUNDLE.
+    harness.tick(now).await;
+    harness.tick(now + Duration::from_secs(60)).await;
+    assert_eq!(
+        harness.state(BUNDLE).await,
+        CorrelationState::Paid,
+        "newer checkout must be polled via round-robin and never starved"
+    );
+
+    // Paid row is prioritized on the next tick once settlement_delay elapses,
+    // even if its checkout_expires_at is well past expiry.
+    harness
+        .tick(now + Duration::from_secs(60) + harness.settlement_delay)
+        .await;
+    assert_eq!(harness.state(BUNDLE).await, CorrelationState::Confirmed);
 }
 
 #[tokio::test]
@@ -3356,16 +3610,33 @@ impl CorrelationStore for ReversalBeforeConfirm {
     async fn forget_webhook_event(&self, event_id: &str) -> Result<(), StoreError> {
         self.inner.forget_webhook_event(event_id).await
     }
-    async fn open_fiat_correlations(&self) -> Result<Vec<Correlation>, StoreError> {
-        self.inner.open_fiat_correlations().await
+    async fn open_fiat_correlations(
+        &self,
+        expired_before_unix: i64,
+        legacy_created_after: OffsetDateTime,
+    ) -> Result<Vec<Correlation>, StoreError> {
+        self.inner
+            .open_fiat_correlations(expired_before_unix, legacy_created_after)
+            .await
+    }
+    async fn mark_open_polled(
+        &self,
+        creator: &str,
+        bundle_id: &str,
+        polled_at: OffsetDateTime,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .mark_open_polled(creator, bundle_id, polled_at)
+            .await
     }
     async fn confirmed_due_for_reversal_check(
         &self,
         confirmed_after: OffsetDateTime,
         checked_before: OffsetDateTime,
+        now: OffsetDateTime,
     ) -> Result<Vec<Correlation>, StoreError> {
         self.inner
-            .confirmed_due_for_reversal_check(confirmed_after, checked_before)
+            .confirmed_due_for_reversal_check(confirmed_after, checked_before, now)
             .await
     }
     async fn mark_reversal_checked(
@@ -3376,6 +3647,16 @@ impl CorrelationStore for ReversalBeforeConfirm {
     ) -> Result<(), StoreError> {
         self.inner
             .mark_reversal_checked(creator, bundle_id, checked_at)
+            .await
+    }
+    async fn mark_reversal_check_failed(
+        &self,
+        creator: &str,
+        bundle_id: &str,
+        retry_after: OffsetDateTime,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .mark_reversal_check_failed(creator, bundle_id, retry_after)
             .await
     }
     async fn healthy(&self) -> bool {
@@ -3738,16 +4019,33 @@ impl CorrelationStore for HoldingReads {
     async fn forget_webhook_event(&self, event_id: &str) -> Result<(), StoreError> {
         self.inner.forget_webhook_event(event_id).await
     }
-    async fn open_fiat_correlations(&self) -> Result<Vec<Correlation>, StoreError> {
-        self.inner.open_fiat_correlations().await
+    async fn open_fiat_correlations(
+        &self,
+        expired_before_unix: i64,
+        legacy_created_after: OffsetDateTime,
+    ) -> Result<Vec<Correlation>, StoreError> {
+        self.inner
+            .open_fiat_correlations(expired_before_unix, legacy_created_after)
+            .await
+    }
+    async fn mark_open_polled(
+        &self,
+        creator: &str,
+        bundle_id: &str,
+        polled_at: OffsetDateTime,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .mark_open_polled(creator, bundle_id, polled_at)
+            .await
     }
     async fn confirmed_due_for_reversal_check(
         &self,
         confirmed_after: OffsetDateTime,
         checked_before: OffsetDateTime,
+        now: OffsetDateTime,
     ) -> Result<Vec<Correlation>, StoreError> {
         self.inner
-            .confirmed_due_for_reversal_check(confirmed_after, checked_before)
+            .confirmed_due_for_reversal_check(confirmed_after, checked_before, now)
             .await
     }
     async fn mark_reversal_checked(
@@ -3758,6 +4056,16 @@ impl CorrelationStore for HoldingReads {
     ) -> Result<(), StoreError> {
         self.inner
             .mark_reversal_checked(creator, bundle_id, checked_at)
+            .await
+    }
+    async fn mark_reversal_check_failed(
+        &self,
+        creator: &str,
+        bundle_id: &str,
+        retry_after: OffsetDateTime,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .mark_reversal_check_failed(creator, bundle_id, retry_after)
             .await
     }
     async fn healthy(&self) -> bool {
@@ -4509,18 +4817,36 @@ impl CorrelationStore for RecordingStore {
         self.record("forget_webhook_event");
         self.inner.forget_webhook_event(event_id).await
     }
-    async fn open_fiat_correlations(&self) -> Result<Vec<Correlation>, StoreError> {
+    async fn open_fiat_correlations(
+        &self,
+        expired_before_unix: i64,
+        legacy_created_after: OffsetDateTime,
+    ) -> Result<Vec<Correlation>, StoreError> {
         self.record("open_fiat_correlations");
-        self.inner.open_fiat_correlations().await
+        self.inner
+            .open_fiat_correlations(expired_before_unix, legacy_created_after)
+            .await
+    }
+    async fn mark_open_polled(
+        &self,
+        creator: &str,
+        bundle_id: &str,
+        polled_at: OffsetDateTime,
+    ) -> Result<(), StoreError> {
+        self.record("mark_open_polled");
+        self.inner
+            .mark_open_polled(creator, bundle_id, polled_at)
+            .await
     }
     async fn confirmed_due_for_reversal_check(
         &self,
         confirmed_after: OffsetDateTime,
         checked_before: OffsetDateTime,
+        now: OffsetDateTime,
     ) -> Result<Vec<Correlation>, StoreError> {
         self.record("confirmed_due_for_reversal_check");
         self.inner
-            .confirmed_due_for_reversal_check(confirmed_after, checked_before)
+            .confirmed_due_for_reversal_check(confirmed_after, checked_before, now)
             .await
     }
     async fn mark_reversal_checked(
@@ -4532,6 +4858,17 @@ impl CorrelationStore for RecordingStore {
         self.record("mark_reversal_checked");
         self.inner
             .mark_reversal_checked(creator, bundle_id, checked_at)
+            .await
+    }
+    async fn mark_reversal_check_failed(
+        &self,
+        creator: &str,
+        bundle_id: &str,
+        retry_after: OffsetDateTime,
+    ) -> Result<(), StoreError> {
+        self.record("mark_reversal_check_failed");
+        self.inner
+            .mark_reversal_check_failed(creator, bundle_id, retry_after)
             .await
     }
     async fn healthy(&self) -> bool {

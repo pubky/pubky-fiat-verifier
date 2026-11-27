@@ -1554,6 +1554,7 @@ mod tests {
             payment_intent: None,
             amount_matched: true,
             paid_at: None,
+            reversal_failures: 0,
         }
     }
 

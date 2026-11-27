@@ -1,12 +1,23 @@
-//! Environment-driven configuration, following the Railway service precedent
-//! (pubky-payment-rails entrypoints, marketplace-service): everything comes
-//! from env vars, secrets never touch disk, live mode is fail-closed.
+//! Environment-driven configuration: everything comes from env vars, secrets
+//! never touch disk, and live mode is fail-closed.
 
 use std::time::Duration;
 
 use ed25519_dalek::VerifyingKey;
 use pubky::PublicKey;
 use url::Url;
+
+/// Default Paykit Server base URL for BTC pass-through when
+/// `FIAT_PAYKIT_SERVER_URL` is unset.
+pub const DEFAULT_PAYKIT_SERVER_URL: &str = "http://127.0.0.1:3001";
+/// Default single-shop checkout return URLs when `FIAT_CHECKOUT_SUCCESS_URL`
+/// or `FIAT_CHECKOUT_CANCEL_URL` is unset.
+pub const DEFAULT_CHECKOUT_SUCCESS_URL: &str = "https://pubky.app/shop?checkout=return";
+pub const DEFAULT_CHECKOUT_CANCEL_URL: &str = "https://pubky.app/shop?checkout=cancel";
+/// Default interval between background reversal checks of one confirmed
+/// payment (12 hours: 2 checks/day over the 180-day window while webhooks
+/// remain immediate).
+pub const DEFAULT_REVERSAL_RECHECK_SECONDS: u64 = 43_200;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -128,7 +139,7 @@ impl Config {
 
         let paykit_server_url = Url::parse(
             &std::env::var("FIAT_PAYKIT_SERVER_URL")
-                .unwrap_or_else(|_| "http://paykit-server.railway.internal:3001".to_owned()),
+                .unwrap_or_else(|_| DEFAULT_PAYKIT_SERVER_URL.to_owned()),
         )
         .map_err(|error| ConfigError::Invalid("FIAT_PAYKIT_SERVER_URL", error.to_string()))?;
         if !matches!(paykit_server_url.scheme(), "http" | "https") {
@@ -235,7 +246,10 @@ impl Config {
                 "must be between 1 and 3650".to_owned(),
             ));
         }
-        let reversal_recheck_seconds = parse_u64("FIAT_REVERSAL_RECHECK_SECONDS", 3600)?;
+        let reversal_recheck_seconds = parse_u64(
+            "FIAT_REVERSAL_RECHECK_SECONDS",
+            DEFAULT_REVERSAL_RECHECK_SECONDS,
+        )?;
         if reversal_recheck_seconds == 0 {
             return Err(ConfigError::Invalid(
                 "FIAT_REVERSAL_RECHECK_SECONDS",
@@ -259,9 +273,9 @@ impl Config {
         }
 
         let checkout_success_url = std::env::var("FIAT_CHECKOUT_SUCCESS_URL")
-            .unwrap_or_else(|_| "https://staging.pubky.app/marketplace?checkout=return".to_owned());
+            .unwrap_or_else(|_| DEFAULT_CHECKOUT_SUCCESS_URL.to_owned());
         let checkout_cancel_url = std::env::var("FIAT_CHECKOUT_CANCEL_URL")
-            .unwrap_or_else(|_| "https://staging.pubky.app/marketplace?checkout=cancel".to_owned());
+            .unwrap_or_else(|_| DEFAULT_CHECKOUT_CANCEL_URL.to_owned());
 
         let buyer_return_origins =
             parse_origin_list(&std::env::var("BUYER_RETURN_ORIGINS").unwrap_or_default())?;
@@ -544,5 +558,20 @@ mod tests {
             parse_return_origin("https://shop.pubky.app.evil.com").as_deref(),
             Some("https://shop.pubky.app.evil.com")
         );
+    }
+
+    #[test]
+    fn defaults_are_host_neutral_and_paced_for_reversal_watch() {
+        assert_eq!(DEFAULT_PAYKIT_SERVER_URL, "http://127.0.0.1:3001");
+        assert!(!DEFAULT_PAYKIT_SERVER_URL.contains("railway.internal"));
+        assert_eq!(
+            DEFAULT_CHECKOUT_SUCCESS_URL,
+            "https://pubky.app/shop?checkout=return"
+        );
+        assert_eq!(
+            DEFAULT_CHECKOUT_CANCEL_URL,
+            "https://pubky.app/shop?checkout=cancel"
+        );
+        assert_eq!(DEFAULT_REVERSAL_RECHECK_SECONDS, 43_200);
     }
 }
