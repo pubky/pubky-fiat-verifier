@@ -246,16 +246,14 @@ impl Config {
                 "must be between 1 and 3650".to_owned(),
             ));
         }
-        let reversal_recheck_seconds = parse_u64(
-            "FIAT_REVERSAL_RECHECK_SECONDS",
-            DEFAULT_REVERSAL_RECHECK_SECONDS,
-        )?;
-        if reversal_recheck_seconds == 0 {
-            return Err(ConfigError::Invalid(
+        let reversal_watch_seconds = reversal_watch_days * 86_400;
+        let reversal_recheck_interval = reversal_recheck_interval(
+            parse_u64(
                 "FIAT_REVERSAL_RECHECK_SECONDS",
-                "must be positive".to_owned(),
-            ));
-        }
+                DEFAULT_REVERSAL_RECHECK_SECONDS,
+            )?,
+            reversal_watch_seconds,
+        )?;
 
         let allowed_assets = std::env::var("FIAT_ALLOWED_ASSETS")
             .unwrap_or_else(|_| "USD".to_owned())
@@ -291,8 +289,8 @@ impl Config {
             settlement_delay,
             synthesized_confirmations,
             poll_interval,
-            reversal_watch_window: Duration::from_secs(reversal_watch_days * 86_400),
-            reversal_recheck_interval: Duration::from_secs(reversal_recheck_seconds),
+            reversal_watch_window: Duration::from_secs(reversal_watch_seconds),
+            reversal_recheck_interval,
             allowed_assets,
             checkout_success_url,
             checkout_cancel_url,
@@ -438,6 +436,28 @@ fn checkout_lookup_wait(millis: u64) -> Result<Duration, ConfigError> {
     Ok(Duration::from_millis(millis))
 }
 
+/// Bounds `FIAT_REVERSAL_RECHECK_SECONDS` to `[1, watch_window_seconds]` so
+/// timestamp subtraction in the reversal watch can never overflow or disable
+/// checks inside the configured watch window.
+fn reversal_recheck_interval(
+    seconds: u64,
+    watch_window_seconds: u64,
+) -> Result<Duration, ConfigError> {
+    if seconds == 0 {
+        return Err(ConfigError::Invalid(
+            "FIAT_REVERSAL_RECHECK_SECONDS",
+            "must be positive".to_owned(),
+        ));
+    }
+    if seconds > watch_window_seconds {
+        return Err(ConfigError::Invalid(
+            "FIAT_REVERSAL_RECHECK_SECONDS",
+            format!("must be at most FIAT_REVERSAL_WATCH_DAYS ({watch_window_seconds}s)"),
+        ));
+    }
+    Ok(Duration::from_secs(seconds))
+}
+
 /// A zero pull rate or burst would silently stop status pulls, and with them
 /// every `confirmed` answer.
 fn positive(name: &'static str, value: u64) -> Result<u64, ConfigError> {
@@ -573,5 +593,21 @@ mod tests {
             "https://pubky.app/shop?checkout=cancel"
         );
         assert_eq!(DEFAULT_REVERSAL_RECHECK_SECONDS, 43_200);
+    }
+
+    #[test]
+    fn reversal_recheck_interval_is_bounded_by_watch_window() {
+        let day = 86_400;
+        assert_eq!(
+            reversal_recheck_interval(43_200, 180 * day).unwrap(),
+            Duration::from_secs(43_200)
+        );
+        assert_eq!(
+            reversal_recheck_interval(day, day).unwrap(),
+            Duration::from_secs(day)
+        );
+        assert!(reversal_recheck_interval(0, 180 * day).is_err());
+        assert!(reversal_recheck_interval(day + 1, day).is_err());
+        assert!(reversal_recheck_interval(u64::MAX, 180 * day).is_err());
     }
 }

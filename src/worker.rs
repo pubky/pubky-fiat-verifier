@@ -1,10 +1,14 @@
-//! Slow-poll fallback for lost webhooks (design §3.3.3). Open fiat
-//! correlations with a session are polled in bounded batches using
-//! `last_polled_at` round-robin ordering with `paid` rows prioritized first;
-//! abandoned `created` checkouts whose expiry has passed beyond the grace
-//! window are excluded so they never starve newer checkouts. The same loop
-//! performs delay-elapsed promotion, in which case the pull that just
-//! happened is the fresh promotion-time re-pull.
+//! Slow-poll fallback for lost webhooks (design §3.3.3). Active open fiat
+//! correlations with a session are polled in bounded batches with fair
+//! reserved budgets for both `paid` and active `created` rows (round-robined
+//! via `last_polled_at` so neither state can starve the other). Aged `created`
+//! rows past their expiry grace window remain eligible for a bounded
+//! low-frequency reconciliation tail until the processor verifies them
+//! `Unpaid` after the grace cutoff (or the 30-day reconciliation horizon ends
+//! with an operator alert), so a processor outage across expiry never silently
+//! abandons a paid checkout. The same loop performs delay-elapsed promotion,
+//! in which case the pull that just happened is the fresh promotion-time
+//! re-pull.
 //!
 //! The same loop is the reversal watch: confirmed correlations are re-pulled
 //! every `recheck_interval` for as long as the processors accept a refund or
@@ -18,18 +22,29 @@ use std::time::Duration;
 
 use time::OffsetDateTime;
 
-use crate::store::{CorrelationState, CorrelationStore};
+use crate::store::{
+    Correlation, CorrelationState, CorrelationStore, OpenPollWindow, REVERSAL_CHECK_BATCH_LIMIT,
+};
 use crate::verification::{pull_and_apply, Processors, PullOutcome};
 
 /// Grace period after `checkout_expires_at` during which an unpaid `created`
-/// checkout is still eligible for slow-poll recovery (covers late async
-/// settlement notifications). Beyond this grace window, abandoned checkouts
-/// drop out of the poll set unless a buyer re-mints a fresh session.
+/// checkout stays in the active slow-poll pool (covers late async settlement
+/// notifications). Beyond this grace window, rows move to the aged
+/// reconciliation tail until a post-grace `Unpaid` verification retires them.
 pub const OPEN_CHECKOUT_EXPIRED_GRACE: Duration = Duration::from_secs(24 * 3600);
 
-/// Maximum age for legacy `created` rows lacking `checkout_expires_at` before
-/// they drop out of the open slow-poll set.
+/// Active-pool age limit for legacy `created` rows lacking `checkout_expires_at`
+/// before they move to the aged reconciliation tail.
 pub const LEGACY_OPEN_MAX_AGE: Duration = Duration::from_secs(48 * 3600);
+
+/// Low-frequency retry cadence for aged `created` rows that returned
+/// `Unavailable` on their post-grace check (12 hours).
+pub const AGED_OPEN_RECHECK_INTERVAL: Duration = Duration::from_secs(12 * 3600);
+
+/// Final reconciliation horizon past the grace cutoff for aged `created` rows
+/// whose processor remained `Unavailable` (30 days); reaching the end emits an
+/// operator alert.
+pub const AGED_OPEN_RECONCILIATION_HORIZON: Duration = Duration::from_secs(30 * 86_400);
 
 /// Base exponential backoff after the first `Unavailable` reversal check (2 minutes).
 pub const DEFAULT_REVERSAL_FAILURE_BACKOFF_BASE: Duration = Duration::from_secs(120);
@@ -77,6 +92,41 @@ pub fn reversal_failure_backoff(
     base.saturating_mul(factor).min(cap)
 }
 
+/// Saturating `now - delta` that clamps at `UNIX_EPOCH` instead of panicking on
+/// out-of-range durations.
+pub fn checked_sub_duration(now: OffsetDateTime, delta: Duration) -> OffsetDateTime {
+    time::Duration::try_from(delta)
+        .ok()
+        .and_then(|signed| now.checked_sub(signed))
+        .unwrap_or(OffsetDateTime::UNIX_EPOCH)
+}
+
+fn checked_add_duration(now: OffsetDateTime, delta: Duration) -> Option<OffsetDateTime> {
+    time::Duration::try_from(delta)
+        .ok()
+        .and_then(|signed| now.checked_add(signed))
+}
+
+pub fn open_poll_window(now: OffsetDateTime) -> OpenPollWindow {
+    let expired_before = checked_sub_duration(now, OPEN_CHECKOUT_EXPIRED_GRACE);
+    let legacy_created_after = checked_sub_duration(now, LEGACY_OPEN_MAX_AGE);
+    let aged_recheck_before = checked_sub_duration(now, AGED_OPEN_RECHECK_INTERVAL);
+    let horizon_expired_after =
+        checked_sub_duration(expired_before, AGED_OPEN_RECONCILIATION_HORIZON);
+    let horizon_legacy_created_after =
+        checked_sub_duration(legacy_created_after, AGED_OPEN_RECONCILIATION_HORIZON);
+    OpenPollWindow {
+        expired_before_unix: expired_before.unix_timestamp(),
+        legacy_created_after,
+        aged_recheck_before,
+        horizon_expired_after_unix: horizon_expired_after.unix_timestamp(),
+        horizon_legacy_created_after,
+        expired_grace: OPEN_CHECKOUT_EXPIRED_GRACE,
+        legacy_max_age: LEGACY_OPEN_MAX_AGE,
+        reconciliation_horizon: AGED_OPEN_RECONCILIATION_HORIZON,
+    }
+}
+
 pub async fn run(
     store: Arc<dyn CorrelationStore>,
     processors: Arc<Processors>,
@@ -111,89 +161,138 @@ pub async fn tick(
     watch_confirmed(store, processors, reversal_watch, now).await;
 }
 
+async fn process_open_row(
+    store: &Arc<dyn CorrelationStore>,
+    processors: &Processors,
+    correlation: &Correlation,
+    settlement_delay: Duration,
+    now: OffsetDateTime,
+) -> PullOutcome {
+    let outcome = pull_and_apply(store, processors, correlation, now).await;
+    let mut still_open = true;
+    match outcome {
+        PullOutcome::Reversed => {
+            still_open = false;
+        }
+        PullOutcome::Paid {
+            amount_matched: true,
+        } => {
+            // Re-read: pull_and_apply may have just set paid_at.
+            if let Ok(Some(refreshed)) = store
+                .get(&correlation.creator, &correlation.bundle_id)
+                .await
+            {
+                if refreshed.state == CorrelationState::Paid {
+                    if let Some(paid_at) = refreshed.paid_at {
+                        if now >= paid_at + settlement_delay {
+                            match store
+                                .mark_confirmed(&refreshed.creator, &refreshed.bundle_id, now)
+                                .await
+                            {
+                                Ok(true) => {
+                                    still_open = false;
+                                    tracing::info!(
+                                        creator = %refreshed.creator,
+                                        bundle_id = %refreshed.bundle_id,
+                                        "fiat payment confirmed by poll worker (delay elapsed, pull verified)"
+                                    );
+                                }
+                                Ok(false) => {
+                                    still_open = false;
+                                    tracing::info!(
+                                        creator = %refreshed.creator,
+                                        bundle_id = %refreshed.bundle_id,
+                                        "poll worker promotion skipped: the correlation is no longer paid"
+                                    );
+                                }
+                                Err(error) => {
+                                    tracing::error!(
+                                        %error,
+                                        "poll worker failed to persist confirmation"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    still_open = false;
+                }
+            }
+        }
+        PullOutcome::Paid {
+            amount_matched: false,
+        }
+        | PullOutcome::Unpaid
+        | PullOutcome::Unavailable => {}
+    }
+    if still_open {
+        if let Some(session_id) = correlation.session_id.as_deref() {
+            let verified_unpaid = matches!(outcome, PullOutcome::Unpaid);
+            if let Err(error) = store
+                .mark_open_polled(
+                    &correlation.creator,
+                    &correlation.bundle_id,
+                    session_id,
+                    now,
+                    verified_unpaid,
+                )
+                .await
+            {
+                tracing::error!(%error, "poll worker failed to record open poll timestamp");
+            }
+        }
+    }
+    outcome
+}
+
 async fn poll_open(
     store: &Arc<dyn CorrelationStore>,
     processors: &Processors,
     settlement_delay: Duration,
     now: OffsetDateTime,
 ) {
-    let expired_before_unix = (now - OPEN_CHECKOUT_EXPIRED_GRACE).unix_timestamp();
-    let legacy_created_after = now - LEGACY_OPEN_MAX_AGE;
-    let open = match store
-        .open_fiat_correlations(expired_before_unix, legacy_created_after)
+    let window = open_poll_window(now);
+    match store
+        .open_fiat_correlations(window.expired_before_unix, window.legacy_created_after)
         .await
     {
-        Ok(open) => open,
+        Ok(open) => {
+            for correlation in open {
+                process_open_row(store, processors, &correlation, settlement_delay, now).await;
+            }
+        }
         Err(error) => {
             tracing::error!(%error, "poll worker could not list open correlations");
-            return;
         }
-    };
-    for correlation in open {
-        let outcome = pull_and_apply(store, processors, &correlation, now).await;
-        let mut still_open = true;
-        match outcome {
-            PullOutcome::Reversed => {
-                still_open = false;
-            }
-            PullOutcome::Paid {
-                amount_matched: true,
-            } => {
-                // Re-read: pull_and_apply may have just set paid_at.
-                if let Ok(Some(refreshed)) = store
-                    .get(&correlation.creator, &correlation.bundle_id)
-                    .await
-                {
-                    if refreshed.state == CorrelationState::Paid {
-                        if let Some(paid_at) = refreshed.paid_at {
-                            if now >= paid_at + settlement_delay {
-                                match store
-                                    .mark_confirmed(&refreshed.creator, &refreshed.bundle_id, now)
-                                    .await
-                                {
-                                    Ok(true) => {
-                                        still_open = false;
-                                        tracing::info!(
-                                            creator = %refreshed.creator,
-                                            bundle_id = %refreshed.bundle_id,
-                                            "fiat payment confirmed by poll worker (delay elapsed, pull verified)"
-                                        );
-                                    }
-                                    Ok(false) => {
-                                        still_open = false;
-                                        tracing::info!(
-                                            creator = %refreshed.creator,
-                                            bundle_id = %refreshed.bundle_id,
-                                            "poll worker promotion skipped: the correlation is no longer paid"
-                                        );
-                                    }
-                                    Err(error) => {
-                                        tracing::error!(
-                                            %error,
-                                            "poll worker failed to persist confirmation"
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        still_open = false;
+    }
+
+    match store.aged_unverified_created_correlations(window).await {
+        Ok(aged) => {
+            for entry in aged {
+                let outcome =
+                    process_open_row(store, processors, &entry.correlation, settlement_delay, now)
+                        .await;
+                if matches!(outcome, PullOutcome::Unavailable) {
+                    let past_final_retry = checked_add_duration(now, AGED_OPEN_RECHECK_INTERVAL)
+                        .is_none_or(|next| next > entry.final_horizon);
+                    if past_final_retry {
+                        tracing::error!(
+                            creator = %entry.correlation.creator,
+                            bundle_id = %entry.correlation.bundle_id,
+                            processor = entry.correlation.processor.as_deref(),
+                            session_id = entry.correlation.session_id.as_deref(),
+                            "ALERT unverified expired fiat checkout reached final reconciliation \
+                             horizon while processor remained unavailable; inspect processor dashboard"
+                        );
                     }
                 }
             }
-            PullOutcome::Paid {
-                amount_matched: false,
-            }
-            | PullOutcome::Unpaid
-            | PullOutcome::Unavailable => {}
         }
-        if still_open {
-            if let Err(error) = store
-                .mark_open_polled(&correlation.creator, &correlation.bundle_id, now)
-                .await
-            {
-                tracing::error!(%error, "poll worker failed to record open poll timestamp");
-            }
+        Err(error) => {
+            tracing::error!(
+                %error,
+                "poll worker could not list aged unverified correlations"
+            );
         }
     }
 }
@@ -206,8 +305,8 @@ async fn watch_confirmed(
 ) {
     let due = match store
         .confirmed_due_for_reversal_check(
-            now - reversal_watch.window,
-            now - reversal_watch.recheck_interval,
+            checked_sub_duration(now, reversal_watch.window),
+            checked_sub_duration(now, reversal_watch.recheck_interval),
             now,
         )
         .await
@@ -218,6 +317,13 @@ async fn watch_confirmed(
             return;
         }
     };
+    if due.len() >= REVERSAL_CHECK_BATCH_LIMIT {
+        tracing::warn!(
+            batch_size = due.len(),
+            recheck_interval_seconds = reversal_watch.recheck_interval.as_secs(),
+            "reversal watch filled its per-tick batch limit; additional due rows will run on subsequent ticks"
+        );
+    }
     for correlation in due {
         match pull_and_apply(store, processors, &correlation, now).await {
             PullOutcome::Unavailable => {
@@ -227,7 +333,7 @@ async fn watch_confirmed(
                     reversal_watch.failure_backoff_base,
                     reversal_watch.failure_backoff_max,
                 );
-                let retry_after = now + backoff;
+                let retry_after = checked_add_duration(now, backoff).unwrap_or(now);
                 if let Err(error) = store
                     .mark_reversal_check_failed(
                         &correlation.creator,
@@ -312,5 +418,18 @@ mod tests {
         );
         assert_eq!(slow.failure_backoff_base, Duration::from_secs(120));
         assert_eq!(slow.failure_backoff_max, Duration::from_secs(172_800));
+    }
+
+    #[test]
+    fn checked_sub_duration_clamps_instead_of_panicking() {
+        let now = OffsetDateTime::now_utc();
+        assert_eq!(
+            checked_sub_duration(now, Duration::MAX),
+            OffsetDateTime::UNIX_EPOCH
+        );
+        assert_eq!(
+            checked_sub_duration(now, Duration::from_secs(60)),
+            now - Duration::from_secs(60)
+        );
     }
 }
