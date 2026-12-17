@@ -1,11 +1,11 @@
-//! Correlation persistence. One row per (creator, bundle_id) — the invoice
+//! Correlation persistence. One row per (creator, bundle_id), the invoice
 //! identity the Lock Server polls with. State transitions are monotonic:
-//! created -> paid -> confirmed, with reversed as a terminal branch reachable
+//! created, paid, confirmed, with reversed as a terminal branch reachable
 //! from all three. A reversal of a confirmed row is recorded as
 //! `reversed_after_confirm`: Locks has no un-complete transition, so an
-//! entitlement the Lock Server already completed stays granted and the
-//! reversal becomes a marketplace dispute matter (design §5), but this
-//! gateway stops reporting `confirmed` for it from then on.
+//! entitlement the Lock Server already completed stays granted and must be
+//! handled out of band through the processor dashboard, while this gateway
+//! stops reporting `confirmed` for it from then on.
 
 use std::time::Duration;
 
@@ -28,6 +28,15 @@ impl CorrelationState {
             "confirmed" => Some(Self::Confirmed),
             "reversed" => Some(Self::Reversed),
             _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Created => "created",
+            Self::Paid => "paid",
+            Self::Confirmed => "confirmed",
+            Self::Reversed => "reversed",
         }
     }
 }
@@ -60,6 +69,10 @@ pub struct Correlation {
     pub payment_intent: Option<String>,
     pub amount_matched: bool,
     pub paid_at: Option<OffsetDateTime>,
+    pub created_at: OffsetDateTime,
+    /// Consecutive `Unavailable` reversal-watch attempts since the last
+    /// successful check or confirmation; drives exponential retry backoff.
+    pub reversal_failures: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -87,8 +100,8 @@ pub enum InsertOutcome {
 pub enum ReversalOutcome {
     /// created/paid -> reversed: promotion is suppressed.
     Reversed,
-    /// confirmed -> reversed: the Lock Server may already have completed
-    /// the task; the operator must handle it in the dispute flow.
+    /// Confirmed to reversed: the Lock Server may already have completed
+    /// the task; inspect the processor dashboard and handle manually.
     ReversedAfterConfirm,
     /// Already reversed, or no such row.
     Unchanged,
@@ -102,6 +115,32 @@ pub enum StoreError {
     /// pool's acquire timeout; the statement never ran.
     #[error("correlation store busy: no pooled connection within the wait")]
     Busy,
+}
+
+/// Bounds used to classify active vs aged-unverified `created` checkouts.
+#[derive(Clone, Copy, Debug)]
+pub struct OpenPollWindow {
+    /// `created` rows with `checkout_expires_at >= expired_before_unix` stay in
+    /// the active open-poll pool (`now - OPEN_CHECKOUT_EXPIRED_GRACE`).
+    pub expired_before_unix: i64,
+    /// Legacy `created` rows lacking `checkout_expires_at` with
+    /// `created_at >= legacy_created_after` stay in the active pool
+    /// (`now - LEGACY_OPEN_MAX_AGE`).
+    pub legacy_created_after: OffsetDateTime,
+    /// Aged unverified rows already polled after their grace cutoff are retried
+    /// once `last_polled_at <= aged_recheck_before` (`now - AGED_OPEN_RECHECK_INTERVAL`).
+    pub aged_recheck_before: OffsetDateTime,
+    /// Earliest `checkout_expires_at` still inside the final reconciliation
+    /// horizon (`now - OPEN_CHECKOUT_EXPIRED_GRACE - AGED_OPEN_RECONCILIATION_HORIZON`).
+    pub horizon_expired_after_unix: i64,
+    /// Earliest `created_at` for legacy rows still inside the final horizon
+    /// (`now - LEGACY_OPEN_MAX_AGE - AGED_OPEN_RECONCILIATION_HORIZON`).
+    pub horizon_legacy_created_after: OffsetDateTime,
+    /// Grace duration added to `checkout_expires_at` before a verified-unpaid
+    /// check can retire a `created` row.
+    pub expired_grace: Duration,
+    /// Age added to `created_at` for legacy rows lacking `checkout_expires_at`.
+    pub legacy_max_age: Duration,
 }
 
 #[async_trait]
@@ -186,25 +225,102 @@ pub trait CorrelationStore: Send + Sync {
     /// Drops a recorded event id after its processing failed transiently,
     /// so the processor's redelivery is processed instead of deduplicated.
     async fn forget_webhook_event(&self, event_id: &str) -> Result<(), StoreError>;
-    /// Fiat correlations with a session that still need observation
-    /// (state `created` or `paid`), for the slow-poll worker.
-    async fn open_fiat_correlations(&self) -> Result<Vec<Correlation>, StoreError>;
+    /// Active open fiat correlations with a session that still need observation
+    /// (state `paid`, or `created` inside the expiry grace window). Reserves
+    /// fair batch capacity for both `paid` (`OPEN_POLL_PAID_QUOTA`) and active
+    /// `created` rows with bidirectional spillover up to `OPEN_POLL_BATCH_LIMIT`,
+    /// round-robining each group by
+    /// `COALESCE(last_polled_at, created_at) ASC, created_at ASC, creator ASC, bundle_id ASC`.
+    async fn open_fiat_correlations(
+        &self,
+        expired_before_unix: i64,
+        legacy_created_after: OffsetDateTime,
+    ) -> Result<Vec<Correlation>, StoreError>;
+    /// Bounded low-frequency reconciliation tail for aged `created` checkouts
+    /// past their expiry grace cutoff whose processor status was never verified
+    /// terminally unpaid after that cutoff.
+    async fn aged_unverified_created_correlations(
+        &self,
+        window: OpenPollWindow,
+    ) -> Result<Vec<Correlation>, StoreError>;
+    /// Atomically marks and returns up to `AGED_HORIZON_ALERT_BATCH_LIMIT`
+    /// unverified `created` rows that have crossed their final reconciliation
+    /// horizon without terminal unpaid verification and have not yet been
+    /// marked for a horizon alert (`aged_alerted_at IS NULL`).
+    async fn alert_expired_unverified_horizon(
+        &self,
+        window: OpenPollWindow,
+        alerted_at: OffsetDateTime,
+    ) -> Result<Vec<Correlation>, StoreError>;
+    /// Advances `last_polled_at` (and, when `verified_unpaid` is true on a
+    /// `created` row, `unpaid_verified_at`) monotonically on a still-open row
+    /// only if its current `state` and `session_id` still match, preventing a
+    /// stale poll for an earlier state or attempt from clobbering `mark_paid`
+    /// or `set_session` resets.
+    async fn mark_open_polled(
+        &self,
+        creator: &str,
+        bundle_id: &str,
+        session_id: &str,
+        expected_state: CorrelationState,
+        polled_at: OffsetDateTime,
+        verified_unpaid: bool,
+    ) -> Result<(), StoreError>;
     /// Confirmed correlations still inside the reversal watch window
-    /// (`confirmed_at >= confirmed_after`) whose last reversal check is
-    /// missing or older than `checked_before`, least recently checked first.
+    /// (`confirmed_at >= confirmed_after`, anchored to tick start so open-poll
+    /// latency in the same tick cannot drop an in-window row) that are due at
+    /// `now`: regular scheduled rows (`reversal_retry_after IS NULL` and
+    /// `reversal_checked_at` missing or `<= checked_before`) plus due backoff
+    /// retries (`reversal_retry_after <= now`), combined with fair reserved
+    /// quotas and bidirectional spillover up to `REVERSAL_CHECK_BATCH_LIMIT`.
     async fn confirmed_due_for_reversal_check(
         &self,
         confirmed_after: OffsetDateTime,
         checked_before: OffsetDateTime,
+        now: OffsetDateTime,
     ) -> Result<Vec<Correlation>, StoreError>;
+    /// Records a successful reversal check and clears any failure backoff that
+    /// is strictly older than `checked_at`.
     async fn mark_reversal_checked(
         &self,
         creator: &str,
         bundle_id: &str,
         checked_at: OffsetDateTime,
     ) -> Result<(), StoreError>;
+    /// Records a transient `Unavailable` reversal check at `failed_at` when it
+    /// is not strictly older than the latest `reversal_checked_at`, incrementing
+    /// `reversal_failures` and advancing `reversal_failed_at` and
+    /// `reversal_retry_after` monotonically.
+    async fn mark_reversal_check_failed(
+        &self,
+        creator: &str,
+        bundle_id: &str,
+        failed_at: OffsetDateTime,
+        retry_after: OffsetDateTime,
+    ) -> Result<(), StoreError>;
     async fn healthy(&self) -> bool;
 }
+
+/// Maximum active open correlations returned per slow-poll tick.
+pub const OPEN_POLL_BATCH_LIMIT: usize = 200;
+
+/// Reserved batch share for `paid` rows when both `paid` and active `created`
+/// rows are waiting (leaves at least `OPEN_POLL_BATCH_LIMIT - OPEN_POLL_PAID_QUOTA`
+/// slots for `created` rows so `paid` rows can never starve `created` checkouts).
+pub const OPEN_POLL_PAID_QUOTA: usize = 100;
+
+/// Maximum aged-unverified `created` rows reconciled per slow-poll tick.
+pub const OPEN_POLL_AGED_TAIL_LIMIT: usize = 10;
+
+/// Maximum unverified horizon-dropout rows marked for alerting per slow-poll tick.
+pub const AGED_HORIZON_ALERT_BATCH_LIMIT: usize = 200;
+
+/// Maximum confirmed correlations returned per reversal-watch tick.
+pub const REVERSAL_CHECK_BATCH_LIMIT: usize = 50;
+
+/// Reserved batch share for healthy scheduled reversal checks when both
+/// scheduled rows and due backoff retries are waiting.
+pub const REVERSAL_REGULAR_QUOTA: usize = 40;
 
 // ---------------------------------------------------------------------------
 // Postgres implementation
@@ -242,12 +358,33 @@ ALTER TABLE correlations ADD COLUMN IF NOT EXISTS return_origin TEXT;
 ALTER TABLE correlations ADD COLUMN IF NOT EXISTS reversed_at TIMESTAMPTZ;
 ALTER TABLE correlations ADD COLUMN IF NOT EXISTS reversed_after_confirm BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE correlations ADD COLUMN IF NOT EXISTS reversal_checked_at TIMESTAMPTZ;
+ALTER TABLE correlations ADD COLUMN IF NOT EXISTS last_polled_at TIMESTAMPTZ;
+ALTER TABLE correlations ADD COLUMN IF NOT EXISTS unpaid_verified_at TIMESTAMPTZ;
+ALTER TABLE correlations ADD COLUMN IF NOT EXISTS aged_alerted_at TIMESTAMPTZ;
+ALTER TABLE correlations ADD COLUMN IF NOT EXISTS reversal_failures INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE correlations ADD COLUMN IF NOT EXISTS reversal_failed_at TIMESTAMPTZ;
+ALTER TABLE correlations ADD COLUMN IF NOT EXISTS reversal_retry_after TIMESTAMPTZ;
 CREATE INDEX IF NOT EXISTS correlations_payment_intent_idx
     ON correlations (payment_intent) WHERE payment_intent IS NOT NULL;
 CREATE INDEX IF NOT EXISTS correlations_open_idx
     ON correlations (state) WHERE state IN ('created', 'paid');
+CREATE INDEX IF NOT EXISTS correlations_open_paid_fair_idx
+    ON correlations ((COALESCE(last_polled_at, created_at)) ASC, created_at ASC, creator ASC, bundle_id ASC)
+    WHERE state = 'paid' AND session_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS correlations_open_created_fair_idx
+    ON correlations ((COALESCE(last_polled_at, created_at)) ASC, created_at ASC, creator ASC, bundle_id ASC)
+    WHERE state = 'created' AND session_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS correlations_aged_alert_idx
+    ON correlations (checkout_expires_at, created_at)
+    WHERE state = 'created' AND session_id IS NOT NULL AND aged_alerted_at IS NULL;
 CREATE INDEX IF NOT EXISTS correlations_reversal_watch_idx
     ON correlations (reversal_checked_at NULLS FIRST, confirmed_at) WHERE state = 'confirmed';
+CREATE INDEX IF NOT EXISTS correlations_reversal_regular_idx
+    ON correlations (reversal_checked_at ASC NULLS FIRST, confirmed_at ASC, creator ASC, bundle_id ASC)
+    WHERE state = 'confirmed' AND session_id IS NOT NULL AND reversal_retry_after IS NULL;
+CREATE INDEX IF NOT EXISTS correlations_reversal_retry_due_idx
+    ON correlations (reversal_retry_after ASC, confirmed_at ASC, creator ASC, bundle_id ASC)
+    WHERE state = 'confirmed' AND session_id IS NOT NULL AND reversal_retry_after IS NOT NULL;
 CREATE TABLE IF NOT EXISTS webhook_events (
     event_id TEXT PRIMARY KEY,
     event_type TEXT NOT NULL,
@@ -340,6 +477,13 @@ fn row_to_correlation(row: sqlx::postgres::PgRow) -> Result<Correlation, StoreEr
         payment_intent: row.try_get("payment_intent").map_err(db_err)?,
         amount_matched: row.try_get("amount_matched").map_err(db_err)?,
         paid_at: row.try_get("paid_at").map_err(db_err)?,
+        created_at: row.try_get("created_at").map_err(db_err)?,
+        reversal_failures: u32::try_from(
+            row.try_get::<i32, _>("reversal_failures")
+                .map_err(db_err)?
+                .max(0),
+        )
+        .unwrap_or(0),
     })
 }
 
@@ -352,7 +496,12 @@ fn db_err(error: sqlx::Error) -> StoreError {
 
 const SELECT_COLUMNS: &str = "creator, bundle_id, lock_resource, reader, asset, amount_minor, \
      state, processor, session_id, checkout_url, checkout_expires_at, return_origin, \
-     session_attempt, payment_intent, amount_matched, paid_at";
+     session_attempt, payment_intent, amount_matched, paid_at, created_at, reversal_failures";
+
+const SELECT_COLUMNS_C: &str = "c.creator, c.bundle_id, c.lock_resource, c.reader, c.asset, \
+     c.amount_minor, c.state, c.processor, c.session_id, c.checkout_url, c.checkout_expires_at, \
+     c.return_origin, c.session_attempt, c.payment_intent, c.amount_matched, c.paid_at, \
+     c.created_at, c.reversal_failures";
 
 #[async_trait]
 impl CorrelationStore for PostgresStore {
@@ -417,7 +566,9 @@ impl CorrelationStore for PostgresStore {
         let updated = sqlx::query(
             "UPDATE correlations SET processor = $3, session_id = $4, checkout_url = $5, \
              checkout_expires_at = $6, session_attempt = $7, \
-             return_origin = COALESCE($8, return_origin), updated_at = now() \
+             return_origin = COALESCE($8, return_origin), \
+             last_polled_at = NULL, unpaid_verified_at = NULL, aged_alerted_at = NULL, \
+             updated_at = now() \
              WHERE creator = $1 AND bundle_id = $2 AND state = 'created' \
              AND (session_attempt < $7 \
                   OR (session_attempt = $7 AND (session_id IS NULL OR session_id = $4))) \
@@ -469,7 +620,8 @@ impl CorrelationStore for PostgresStore {
     ) -> Result<(), StoreError> {
         sqlx::query(
             "UPDATE correlations SET state = 'paid', amount_matched = $3, \
-             payment_intent = COALESCE($4, payment_intent), paid_at = $5, updated_at = now() \
+             payment_intent = COALESCE($4, payment_intent), paid_at = $5, \
+             last_polled_at = NULL, updated_at = now() \
              WHERE creator = $1 AND bundle_id = $2 AND state = 'created'",
         )
         .bind(creator)
@@ -491,7 +643,9 @@ impl CorrelationStore for PostgresStore {
     ) -> Result<bool, StoreError> {
         let result = sqlx::query(
             "UPDATE correlations SET state = 'confirmed', confirmed_at = $3, \
-             reversal_checked_at = $3, updated_at = now() \
+             reversal_checked_at = $3, reversal_failures = 0, \
+             reversal_failed_at = NULL, reversal_retry_after = NULL, \
+             updated_at = now() \
              WHERE creator = $1 AND bundle_id = $2 AND state = 'paid'",
         )
         .bind(creator)
@@ -580,35 +734,276 @@ impl CorrelationStore for PostgresStore {
         Ok(())
     }
 
-    async fn open_fiat_correlations(&self) -> Result<Vec<Correlation>, StoreError> {
+    async fn open_fiat_correlations(
+        &self,
+        expired_before_unix: i64,
+        legacy_created_after: OffsetDateTime,
+    ) -> Result<Vec<Correlation>, StoreError> {
+        let paid_quota = i64::try_from(OPEN_POLL_PAID_QUOTA).unwrap_or(100);
+        let paid_sql = format!(
+            "SELECT {SELECT_COLUMNS} FROM correlations \
+             WHERE state = 'paid' AND session_id IS NOT NULL \
+             ORDER BY COALESCE(last_polled_at, created_at) ASC, created_at ASC, \
+                      creator ASC, bundle_id ASC \
+             LIMIT $1"
+        );
+        let paid_rows = sqlx::query(&paid_sql)
+            .bind(paid_quota)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)?;
+        let mut paid: Vec<Correlation> = paid_rows
+            .into_iter()
+            .map(row_to_correlation)
+            .collect::<Result<_, _>>()?;
+
+        let created_limit =
+            i64::try_from(OPEN_POLL_BATCH_LIMIT.saturating_sub(paid.len())).unwrap_or(100);
+        let created_rows = sqlx::query(&format!(
+            "SELECT {SELECT_COLUMNS} FROM correlations \
+             WHERE state = 'created' AND session_id IS NOT NULL \
+             AND ((checkout_expires_at IS NOT NULL AND checkout_expires_at >= $1) \
+                  OR (checkout_expires_at IS NULL AND created_at >= $2)) \
+             ORDER BY COALESCE(last_polled_at, created_at) ASC, created_at ASC, \
+                      creator ASC, bundle_id ASC \
+             LIMIT $3"
+        ))
+        .bind(expired_before_unix)
+        .bind(legacy_created_after)
+        .bind(created_limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        let created: Vec<Correlation> = created_rows
+            .into_iter()
+            .map(row_to_correlation)
+            .collect::<Result<_, _>>()?;
+
+        if paid.len() == OPEN_POLL_PAID_QUOTA && paid.len() + created.len() < OPEN_POLL_BATCH_LIMIT
+        {
+            let target_paid = OPEN_POLL_BATCH_LIMIT - created.len();
+            let extra_rows = sqlx::query(&paid_sql)
+                .bind(i64::try_from(target_paid).unwrap_or(200))
+                .fetch_all(&self.pool)
+                .await
+                .map_err(db_err)?;
+            let mut seen: std::collections::HashSet<(String, String)> = paid
+                .iter()
+                .map(|row| (row.creator.clone(), row.bundle_id.clone()))
+                .collect();
+            for row in extra_rows {
+                if paid.len() >= target_paid {
+                    break;
+                }
+                let corr = row_to_correlation(row)?;
+                if seen.insert((corr.creator.clone(), corr.bundle_id.clone())) {
+                    paid.push(corr);
+                }
+            }
+        }
+
+        paid.extend(created);
+        Ok(paid)
+    }
+
+    async fn aged_unverified_created_correlations(
+        &self,
+        window: OpenPollWindow,
+    ) -> Result<Vec<Correlation>, StoreError> {
+        let grace_secs = i64::try_from(window.expired_grace.as_secs()).unwrap_or(86_400);
+        let legacy_secs = i64::try_from(window.legacy_max_age.as_secs()).unwrap_or(172_800);
+        let limit = i64::try_from(OPEN_POLL_AGED_TAIL_LIMIT).unwrap_or(10);
         let rows = sqlx::query(&format!(
             "SELECT {SELECT_COLUMNS} FROM correlations \
-             WHERE state IN ('created', 'paid') AND session_id IS NOT NULL \
-             ORDER BY created_at ASC LIMIT 200"
+             WHERE state = 'created' AND session_id IS NOT NULL \
+             AND ((checkout_expires_at IS NOT NULL \
+                   AND checkout_expires_at < $1 \
+                   AND checkout_expires_at >= $4 \
+                   AND (unpaid_verified_at IS NULL \
+                        OR unpaid_verified_at < to_timestamp(checkout_expires_at + $6)) \
+                   AND (last_polled_at IS NULL \
+                        OR last_polled_at < to_timestamp(checkout_expires_at + $6) \
+                        OR last_polled_at <= $3)) \
+                  OR (checkout_expires_at IS NULL \
+                      AND created_at < $2 \
+                      AND created_at >= $5 \
+                      AND (unpaid_verified_at IS NULL \
+                           OR unpaid_verified_at < created_at + ($7 * INTERVAL '1 second')) \
+                      AND (last_polled_at IS NULL \
+                           OR last_polled_at < created_at + ($7 * INTERVAL '1 second') \
+                           OR last_polled_at <= $3))) \
+             ORDER BY COALESCE(last_polled_at, created_at) ASC, created_at ASC, \
+                      creator ASC, bundle_id ASC \
+             LIMIT $8"
         ))
+        .bind(window.expired_before_unix)
+        .bind(window.legacy_created_after)
+        .bind(window.aged_recheck_before)
+        .bind(window.horizon_expired_after_unix)
+        .bind(window.horizon_legacy_created_after)
+        .bind(grace_secs)
+        .bind(legacy_secs)
+        .bind(limit)
         .fetch_all(&self.pool)
         .await
         .map_err(db_err)?;
         rows.into_iter().map(row_to_correlation).collect()
     }
 
-    async fn confirmed_due_for_reversal_check(
+    async fn alert_expired_unverified_horizon(
         &self,
-        confirmed_after: OffsetDateTime,
-        checked_before: OffsetDateTime,
+        window: OpenPollWindow,
+        alerted_at: OffsetDateTime,
     ) -> Result<Vec<Correlation>, StoreError> {
+        let grace_secs = i64::try_from(window.expired_grace.as_secs()).unwrap_or(86_400);
+        let legacy_secs = i64::try_from(window.legacy_max_age.as_secs()).unwrap_or(172_800);
         let rows = sqlx::query(&format!(
-            "SELECT {SELECT_COLUMNS} FROM correlations \
-             WHERE state = 'confirmed' AND session_id IS NOT NULL AND confirmed_at >= $1 \
-             AND (reversal_checked_at IS NULL OR reversal_checked_at <= $2) \
-             ORDER BY reversal_checked_at ASC NULLS FIRST, confirmed_at ASC LIMIT 200"
+            "WITH due AS ( \
+                 SELECT creator, bundle_id \
+                 FROM correlations \
+                 WHERE state = 'created' AND session_id IS NOT NULL \
+                 AND aged_alerted_at IS NULL \
+                 AND ((checkout_expires_at IS NOT NULL \
+                       AND checkout_expires_at < $1 \
+                       AND (unpaid_verified_at IS NULL \
+                            OR unpaid_verified_at < to_timestamp(checkout_expires_at + $3))) \
+                      OR (checkout_expires_at IS NULL \
+                          AND created_at < $2 \
+                          AND (unpaid_verified_at IS NULL \
+                               OR unpaid_verified_at < created_at + ($4 * INTERVAL '1 second')))) \
+                 ORDER BY checkout_expires_at ASC NULLS LAST, created_at ASC, creator ASC, bundle_id ASC \
+                 LIMIT $6 \
+                 FOR UPDATE SKIP LOCKED \
+             ) \
+             UPDATE correlations AS c \
+             SET aged_alerted_at = $5 \
+             FROM due \
+             WHERE c.creator = due.creator AND c.bundle_id = due.bundle_id \
+             RETURNING {SELECT_COLUMNS_C}"
         ))
-        .bind(confirmed_after)
-        .bind(checked_before)
+        .bind(window.horizon_expired_after_unix)
+        .bind(window.horizon_legacy_created_after)
+        .bind(grace_secs)
+        .bind(legacy_secs)
+        .bind(alerted_at)
+        .bind(AGED_HORIZON_ALERT_BATCH_LIMIT as i64)
         .fetch_all(&self.pool)
         .await
         .map_err(db_err)?;
         rows.into_iter().map(row_to_correlation).collect()
+    }
+
+    async fn mark_open_polled(
+        &self,
+        creator: &str,
+        bundle_id: &str,
+        session_id: &str,
+        expected_state: CorrelationState,
+        polled_at: OffsetDateTime,
+        verified_unpaid: bool,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "UPDATE correlations \
+             SET last_polled_at = GREATEST(COALESCE(last_polled_at, created_at), created_at, $5), \
+                 unpaid_verified_at = CASE \
+                     WHEN $6 AND state = 'created' THEN GREATEST(COALESCE(unpaid_verified_at, $5), $5) \
+                     ELSE unpaid_verified_at \
+                 END \
+             WHERE creator = $1 AND bundle_id = $2 \
+             AND state = $4 AND state IN ('created', 'paid') \
+             AND session_id = $3",
+        )
+        .bind(creator)
+        .bind(bundle_id)
+        .bind(session_id)
+        .bind(expected_state.as_str())
+        .bind(polled_at)
+        .bind(verified_unpaid)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn confirmed_due_for_reversal_check(
+        &self,
+        confirmed_after: OffsetDateTime,
+        checked_before: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> Result<Vec<Correlation>, StoreError> {
+        let regular_sql = format!(
+            "SELECT {SELECT_COLUMNS} FROM correlations \
+             WHERE state = 'confirmed' AND session_id IS NOT NULL \
+             AND reversal_retry_after IS NULL \
+             AND confirmed_at >= $1 \
+             AND (reversal_checked_at IS NULL OR reversal_checked_at <= $2) \
+             ORDER BY reversal_checked_at ASC NULLS FIRST, confirmed_at ASC, \
+                      creator ASC, bundle_id ASC \
+             LIMIT $3"
+        );
+        let regular_quota = i64::try_from(REVERSAL_REGULAR_QUOTA).unwrap_or(40);
+        let regular_rows = sqlx::query(&regular_sql)
+            .bind(confirmed_after)
+            .bind(checked_before)
+            .bind(regular_quota)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)?;
+        let mut regular: Vec<Correlation> = regular_rows
+            .into_iter()
+            .map(row_to_correlation)
+            .collect::<Result<_, _>>()?;
+
+        let retry_limit =
+            i64::try_from(REVERSAL_CHECK_BATCH_LIMIT.saturating_sub(regular.len())).unwrap_or(10);
+        let retry_rows = sqlx::query(&format!(
+            "SELECT {SELECT_COLUMNS} FROM correlations \
+             WHERE state = 'confirmed' AND session_id IS NOT NULL \
+             AND reversal_retry_after IS NOT NULL \
+             AND confirmed_at >= $1 \
+             AND reversal_retry_after <= $2 \
+             ORDER BY reversal_retry_after ASC, confirmed_at ASC, creator ASC, bundle_id ASC \
+             LIMIT $3"
+        ))
+        .bind(confirmed_after)
+        .bind(now)
+        .bind(retry_limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        let retries: Vec<Correlation> = retry_rows
+            .into_iter()
+            .map(row_to_correlation)
+            .collect::<Result<_, _>>()?;
+
+        if regular.len() == REVERSAL_REGULAR_QUOTA
+            && regular.len() + retries.len() < REVERSAL_CHECK_BATCH_LIMIT
+        {
+            let target_regular = REVERSAL_CHECK_BATCH_LIMIT - retries.len();
+            let extra_rows = sqlx::query(&regular_sql)
+                .bind(confirmed_after)
+                .bind(checked_before)
+                .bind(i64::try_from(target_regular).unwrap_or(50))
+                .fetch_all(&self.pool)
+                .await
+                .map_err(db_err)?;
+            let mut seen: std::collections::HashSet<(String, String)> = regular
+                .iter()
+                .map(|row| (row.creator.clone(), row.bundle_id.clone()))
+                .collect();
+            for row in extra_rows {
+                if regular.len() >= target_regular {
+                    break;
+                }
+                let corr = row_to_correlation(row)?;
+                if seen.insert((corr.creator.clone(), corr.bundle_id.clone())) {
+                    regular.push(corr);
+                }
+            }
+        }
+
+        regular.extend(retries);
+        Ok(regular)
     }
 
     async fn mark_reversal_checked(
@@ -618,12 +1013,49 @@ impl CorrelationStore for PostgresStore {
         checked_at: OffsetDateTime,
     ) -> Result<(), StoreError> {
         sqlx::query(
-            "UPDATE correlations SET reversal_checked_at = $3 \
+            "UPDATE correlations \
+             SET reversal_checked_at = GREATEST(COALESCE(reversal_checked_at, $3), $3), \
+                 reversal_failures = CASE \
+                     WHEN reversal_failed_at IS NULL OR reversal_failed_at < $3 THEN 0 \
+                     ELSE reversal_failures \
+                 END, \
+                 reversal_retry_after = CASE \
+                     WHEN reversal_failed_at IS NULL OR reversal_failed_at < $3 THEN NULL \
+                     ELSE reversal_retry_after \
+                 END, \
+                 reversal_failed_at = CASE \
+                     WHEN reversal_failed_at IS NULL OR reversal_failed_at < $3 THEN NULL \
+                     ELSE reversal_failed_at \
+                 END \
              WHERE creator = $1 AND bundle_id = $2 AND state = 'confirmed'",
         )
         .bind(creator)
         .bind(bundle_id)
         .bind(checked_at)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn mark_reversal_check_failed(
+        &self,
+        creator: &str,
+        bundle_id: &str,
+        failed_at: OffsetDateTime,
+        retry_after: OffsetDateTime,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "UPDATE correlations SET reversal_failures = LEAST(reversal_failures + 1, 1000000), \
+             reversal_failed_at = GREATEST(COALESCE(reversal_failed_at, $3), $3), \
+             reversal_retry_after = GREATEST(COALESCE(reversal_retry_after, $4), $4) \
+             WHERE creator = $1 AND bundle_id = $2 AND state = 'confirmed' \
+             AND (reversal_checked_at IS NULL OR reversal_checked_at <= $3)",
+        )
+        .bind(creator)
+        .bind(bundle_id)
+        .bind(failed_at)
+        .bind(retry_after)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
@@ -649,10 +1081,16 @@ pub mod memory {
     /// Columns the Postgres store keeps outside `Correlation`.
     #[derive(Clone, Copy, Debug, Default)]
     pub struct RowMeta {
+        pub created_at: Option<OffsetDateTime>,
+        pub last_polled_at: Option<OffsetDateTime>,
+        pub unpaid_verified_at: Option<OffsetDateTime>,
+        pub aged_alerted_at: Option<OffsetDateTime>,
         pub confirmed_at: Option<OffsetDateTime>,
         pub reversed_at: Option<OffsetDateTime>,
         pub reversed_after_confirm: bool,
         pub reversal_checked_at: Option<OffsetDateTime>,
+        pub reversal_failed_at: Option<OffsetDateTime>,
+        pub reversal_retry_after: Option<OffsetDateTime>,
     }
 
     #[derive(Default)]
@@ -745,6 +1183,16 @@ pub mod memory {
             if let Some(origin) = return_origin {
                 row.return_origin = Some(origin.to_owned());
             }
+            if let Some(meta) = self
+                .meta
+                .lock()
+                .unwrap()
+                .get_mut(&(creator.to_owned(), bundle_id.to_owned()))
+            {
+                meta.last_polled_at = None;
+                meta.unpaid_verified_at = None;
+                meta.aged_alerted_at = None;
+            }
             true
         }
 
@@ -755,6 +1203,32 @@ pub mod memory {
                 .get(&(creator.to_owned(), bundle_id.to_owned()))
                 .copied()
                 .unwrap_or_default()
+        }
+
+        /// Test helper for setting `created_at` (for example to model older
+        /// rows under `COALESCE(last_polled_at, created_at)` ordering).
+        pub fn set_created_at(&self, creator: &str, bundle_id: &str, created_at: OffsetDateTime) {
+            let key = (creator.to_owned(), bundle_id.to_owned());
+            if let Some(row) = self.rows.lock().unwrap().get_mut(&key) {
+                row.created_at = created_at;
+            }
+            self.meta.lock().unwrap().entry(key).or_default().created_at = Some(created_at);
+        }
+
+        /// Test helper for simulating legacy rows created at an earlier time
+        /// without `checkout_expires_at`.
+        pub fn set_legacy_row_without_expiry(
+            &self,
+            creator: &str,
+            bundle_id: &str,
+            created_at: OffsetDateTime,
+        ) {
+            let key = (creator.to_owned(), bundle_id.to_owned());
+            if let Some(row) = self.rows.lock().unwrap().get_mut(&key) {
+                row.checkout_expires_at = None;
+                row.created_at = created_at;
+            }
+            self.meta.lock().unwrap().entry(key).or_default().created_at = Some(created_at);
         }
     }
 
@@ -776,8 +1250,9 @@ pub mod memory {
                     },
                 );
             }
+            let created_at = OffsetDateTime::now_utc();
             rows.insert(
-                key,
+                key.clone(),
                 Correlation {
                     creator: new.creator,
                     bundle_id: new.bundle_id,
@@ -795,6 +1270,15 @@ pub mod memory {
                     payment_intent: None,
                     amount_matched: false,
                     paid_at: None,
+                    created_at,
+                    reversal_failures: 0,
+                },
+            );
+            self.meta.lock().unwrap().insert(
+                key,
+                RowMeta {
+                    created_at: Some(created_at),
+                    ..RowMeta::default()
                 },
             );
             Ok(InsertOutcome::Inserted)
@@ -866,8 +1350,9 @@ pub mod memory {
             payment_intent: Option<&str>,
             paid_at: OffsetDateTime,
         ) -> Result<(), StoreError> {
+            let key = (creator.to_owned(), bundle_id.to_owned());
             let mut rows = self.rows.lock().unwrap();
-            if let Some(row) = rows.get_mut(&(creator.to_owned(), bundle_id.to_owned())) {
+            if let Some(row) = rows.get_mut(&key) {
                 if row.state == CorrelationState::Created {
                     row.state = CorrelationState::Paid;
                     row.amount_matched = amount_matched;
@@ -875,6 +1360,12 @@ pub mod memory {
                         row.payment_intent = Some(pi.to_owned());
                     }
                     row.paid_at = Some(paid_at);
+                    self.meta
+                        .lock()
+                        .unwrap()
+                        .entry(key)
+                        .or_default()
+                        .last_polled_at = None;
                 }
             }
             Ok(())
@@ -895,10 +1386,13 @@ pub mod memory {
                 return Ok(false);
             }
             row.state = CorrelationState::Confirmed;
+            row.reversal_failures = 0;
             let mut meta = self.meta.lock().unwrap();
             let meta = meta.entry(key).or_default();
             meta.confirmed_at = Some(confirmed_at);
             meta.reversal_checked_at = Some(confirmed_at);
+            meta.reversal_failed_at = None;
+            meta.reversal_retry_after = None;
             Ok(true)
         }
 
@@ -956,46 +1450,370 @@ pub mod memory {
             Ok(())
         }
 
-        async fn open_fiat_correlations(&self) -> Result<Vec<Correlation>, StoreError> {
-            Ok(self
-                .rows
-                .lock()
-                .unwrap()
-                .values()
-                .filter(|row| {
-                    matches!(
-                        row.state,
-                        CorrelationState::Created | CorrelationState::Paid
-                    ) && row.session_id.is_some()
-                })
-                .cloned()
+        async fn open_fiat_correlations(
+            &self,
+            expired_before_unix: i64,
+            legacy_created_after: OffsetDateTime,
+        ) -> Result<Vec<Correlation>, StoreError> {
+            let rows = self.rows.lock().unwrap();
+            let meta = self.meta.lock().unwrap();
+            let mut paid_all: Vec<(OffsetDateTime, OffsetDateTime, String, String, Correlation)> =
+                Vec::new();
+            let mut created_all: Vec<(
+                OffsetDateTime,
+                OffsetDateTime,
+                String,
+                String,
+                Correlation,
+            )> = Vec::new();
+
+            for (key, row) in rows.iter() {
+                if row.session_id.is_none() {
+                    continue;
+                }
+                let row_meta = meta.get(key).copied().unwrap_or_default();
+                let created_at = row_meta.created_at.unwrap_or(OffsetDateTime::UNIX_EPOCH);
+                let fair_ts = row_meta.last_polled_at.unwrap_or(created_at);
+                let entry = (
+                    fair_ts,
+                    created_at,
+                    row.creator.clone(),
+                    row.bundle_id.clone(),
+                    row.clone(),
+                );
+                match row.state {
+                    CorrelationState::Paid => paid_all.push(entry),
+                    CorrelationState::Created => {
+                        let active = match row.checkout_expires_at {
+                            Some(expires_at) => expires_at >= expired_before_unix,
+                            None => row_meta
+                                .created_at
+                                .is_some_and(|created| created >= legacy_created_after),
+                        };
+                        if active {
+                            created_all.push(entry);
+                        }
+                    }
+                    CorrelationState::Confirmed | CorrelationState::Reversed => {}
+                }
+            }
+
+            let cmp = |a: &(OffsetDateTime, OffsetDateTime, String, String, Correlation),
+                       b: &(OffsetDateTime, OffsetDateTime, String, String, Correlation)| {
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.2.cmp(&b.2))
+                    .then_with(|| a.3.cmp(&b.3))
+            };
+            paid_all.sort_by(cmp);
+            created_all.sort_by(cmp);
+
+            let initial_paid = paid_all.len().min(OPEN_POLL_PAID_QUOTA);
+            let created_take = created_all
+                .len()
+                .min(OPEN_POLL_BATCH_LIMIT.saturating_sub(initial_paid));
+            let paid_take = paid_all
+                .len()
+                .min(OPEN_POLL_BATCH_LIMIT.saturating_sub(created_take));
+
+            let mut out: Vec<Correlation> = paid_all
+                .into_iter()
+                .take(paid_take)
+                .map(|entry| entry.4)
+                .collect();
+            out.extend(
+                created_all
+                    .into_iter()
+                    .take(created_take)
+                    .map(|entry| entry.4),
+            );
+            Ok(out)
+        }
+
+        async fn aged_unverified_created_correlations(
+            &self,
+            window: OpenPollWindow,
+        ) -> Result<Vec<Correlation>, StoreError> {
+            let rows = self.rows.lock().unwrap();
+            let meta = self.meta.lock().unwrap();
+            let mut aged: Vec<(OffsetDateTime, OffsetDateTime, String, String, Correlation)> =
+                Vec::new();
+
+            for (key, row) in rows.iter() {
+                if row.state != CorrelationState::Created || row.session_id.is_none() {
+                    continue;
+                }
+                let row_meta = meta.get(key).copied().unwrap_or_default();
+                let created_at = row_meta.created_at.unwrap_or(OffsetDateTime::UNIX_EPOCH);
+                let grace_end = match row.checkout_expires_at {
+                    Some(exp) => {
+                        if exp >= window.expired_before_unix
+                            || exp < window.horizon_expired_after_unix
+                        {
+                            continue;
+                        }
+                        OffsetDateTime::from_unix_timestamp(exp)
+                            .unwrap_or(OffsetDateTime::UNIX_EPOCH)
+                            + window.expired_grace
+                    }
+                    None => {
+                        let Some(created_at) = row_meta.created_at else {
+                            continue;
+                        };
+                        if created_at >= window.legacy_created_after
+                            || created_at < window.horizon_legacy_created_after
+                        {
+                            continue;
+                        }
+                        created_at + window.legacy_max_age
+                    }
+                };
+                if row_meta
+                    .unpaid_verified_at
+                    .is_some_and(|verified| verified >= grace_end)
+                {
+                    continue;
+                }
+                let due = match row_meta.last_polled_at {
+                    None => true,
+                    Some(polled) => polled < grace_end || polled <= window.aged_recheck_before,
+                };
+                if !due {
+                    continue;
+                }
+                let fair_ts = row_meta.last_polled_at.unwrap_or(created_at);
+                aged.push((
+                    fair_ts,
+                    created_at,
+                    row.creator.clone(),
+                    row.bundle_id.clone(),
+                    row.clone(),
+                ));
+            }
+
+            aged.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.2.cmp(&b.2))
+                    .then_with(|| a.3.cmp(&b.3))
+            });
+            Ok(aged
+                .into_iter()
+                .take(OPEN_POLL_AGED_TAIL_LIMIT)
+                .map(|entry| entry.4)
                 .collect())
+        }
+
+        async fn alert_expired_unverified_horizon(
+            &self,
+            window: OpenPollWindow,
+            alerted_at: OffsetDateTime,
+        ) -> Result<Vec<Correlation>, StoreError> {
+            let rows = self.rows.lock().unwrap();
+            let mut meta = self.meta.lock().unwrap();
+            let mut candidates: Vec<(
+                bool,
+                i64,
+                OffsetDateTime,
+                String,
+                String,
+                (String, String),
+                Correlation,
+            )> = Vec::new();
+
+            for (key, row) in rows.iter() {
+                if row.state != CorrelationState::Created || row.session_id.is_none() {
+                    continue;
+                }
+                let entry = meta.get(key).copied().unwrap_or_default();
+                if entry.aged_alerted_at.is_some() {
+                    continue;
+                }
+                let past_horizon_grace_end = match row.checkout_expires_at {
+                    Some(exp) if exp < window.horizon_expired_after_unix => Some(
+                        OffsetDateTime::from_unix_timestamp(exp)
+                            .unwrap_or(OffsetDateTime::UNIX_EPOCH)
+                            + window.expired_grace,
+                    ),
+                    None => entry.created_at.and_then(|created| {
+                        (created < window.horizon_legacy_created_after)
+                            .then_some(created + window.legacy_max_age)
+                    }),
+                    _ => None,
+                };
+                let Some(grace_end) = past_horizon_grace_end else {
+                    continue;
+                };
+                if entry
+                    .unpaid_verified_at
+                    .is_some_and(|verified| verified >= grace_end)
+                {
+                    continue;
+                }
+                let created_at = entry.created_at.unwrap_or(OffsetDateTime::UNIX_EPOCH);
+                candidates.push((
+                    row.checkout_expires_at.is_none(),
+                    row.checkout_expires_at.unwrap_or(i64::MAX),
+                    created_at,
+                    row.creator.clone(),
+                    row.bundle_id.clone(),
+                    key.clone(),
+                    row.clone(),
+                ));
+            }
+
+            candidates.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.2.cmp(&b.2))
+                    .then_with(|| a.3.cmp(&b.3))
+                    .then_with(|| a.4.cmp(&b.4))
+            });
+
+            let mut alerted = Vec::new();
+            for (_, _, _, _, _, key, row) in
+                candidates.into_iter().take(AGED_HORIZON_ALERT_BATCH_LIMIT)
+            {
+                meta.entry(key).or_default().aged_alerted_at = Some(alerted_at);
+                alerted.push(row);
+            }
+            Ok(alerted)
+        }
+
+        async fn mark_open_polled(
+            &self,
+            creator: &str,
+            bundle_id: &str,
+            session_id: &str,
+            expected_state: CorrelationState,
+            polled_at: OffsetDateTime,
+            verified_unpaid: bool,
+        ) -> Result<(), StoreError> {
+            let key = (creator.to_owned(), bundle_id.to_owned());
+            let rows = self.rows.lock().unwrap();
+            let Some(row) = rows.get(&key) else {
+                return Ok(());
+            };
+            if !matches!(
+                row.state,
+                CorrelationState::Created | CorrelationState::Paid
+            ) || row.state != expected_state
+                || row.session_id.as_deref() != Some(session_id)
+            {
+                return Ok(());
+            }
+            let mut meta = self.meta.lock().unwrap();
+            let entry = meta.entry(key).or_default();
+            let created_floor = entry.created_at.unwrap_or(polled_at);
+            entry.last_polled_at = Some(
+                entry
+                    .last_polled_at
+                    .unwrap_or(created_floor)
+                    .max(created_floor)
+                    .max(polled_at),
+            );
+            if verified_unpaid && row.state == CorrelationState::Created {
+                entry.unpaid_verified_at = Some(match entry.unpaid_verified_at {
+                    Some(prev) => prev.max(polled_at),
+                    None => polled_at,
+                });
+            }
+            Ok(())
         }
 
         async fn confirmed_due_for_reversal_check(
             &self,
             confirmed_after: OffsetDateTime,
             checked_before: OffsetDateTime,
+            now: OffsetDateTime,
         ) -> Result<Vec<Correlation>, StoreError> {
             let rows = self.rows.lock().unwrap();
             let meta = self.meta.lock().unwrap();
-            let mut due: Vec<(Option<OffsetDateTime>, OffsetDateTime, Correlation)> = rows
-                .iter()
-                .filter(|(_, row)| {
-                    row.state == CorrelationState::Confirmed && row.session_id.is_some()
-                })
-                .filter_map(|(key, row)| {
-                    let meta = meta.get(key).copied().unwrap_or_default();
-                    let confirmed_at = meta.confirmed_at?;
-                    let checked_ok = meta
-                        .reversal_checked_at
-                        .is_none_or(|checked| checked <= checked_before);
-                    (confirmed_at >= confirmed_after && checked_ok)
-                        .then(|| (meta.reversal_checked_at, confirmed_at, row.clone()))
-                })
+            let mut regular_all: Vec<(
+                Option<OffsetDateTime>,
+                OffsetDateTime,
+                String,
+                String,
+                Correlation,
+            )> = Vec::new();
+            let mut retries_all: Vec<(
+                OffsetDateTime,
+                OffsetDateTime,
+                String,
+                String,
+                Correlation,
+            )> = Vec::new();
+
+            for (key, row) in rows.iter() {
+                if row.state != CorrelationState::Confirmed || row.session_id.is_none() {
+                    continue;
+                }
+                let row_meta = meta.get(key).copied().unwrap_or_default();
+                let Some(confirmed_at) = row_meta.confirmed_at else {
+                    continue;
+                };
+                if confirmed_at < confirmed_after {
+                    continue;
+                }
+                match row_meta.reversal_retry_after {
+                    Some(retry_after) if retry_after <= now => retries_all.push((
+                        retry_after,
+                        confirmed_at,
+                        row.creator.clone(),
+                        row.bundle_id.clone(),
+                        row.clone(),
+                    )),
+                    Some(_) => {}
+                    None => {
+                        if row_meta
+                            .reversal_checked_at
+                            .is_none_or(|checked| checked <= checked_before)
+                        {
+                            regular_all.push((
+                                row_meta.reversal_checked_at,
+                                confirmed_at,
+                                row.creator.clone(),
+                                row.bundle_id.clone(),
+                                row.clone(),
+                            ));
+                        }
+                    }
+                }
+            }
+
+            regular_all.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.2.cmp(&b.2))
+                    .then_with(|| a.3.cmp(&b.3))
+            });
+            retries_all.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.2.cmp(&b.2))
+                    .then_with(|| a.3.cmp(&b.3))
+            });
+
+            let initial_regular = regular_all.len().min(REVERSAL_REGULAR_QUOTA);
+            let retry_take = retries_all
+                .len()
+                .min(REVERSAL_CHECK_BATCH_LIMIT.saturating_sub(initial_regular));
+            let regular_take = regular_all
+                .len()
+                .min(REVERSAL_CHECK_BATCH_LIMIT.saturating_sub(retry_take));
+
+            let mut out: Vec<Correlation> = regular_all
+                .into_iter()
+                .take(regular_take)
+                .map(|entry| entry.4)
                 .collect();
-            due.sort_by_key(|entry| (entry.0, entry.1));
-            Ok(due.into_iter().map(|(_, _, row)| row).take(200).collect())
+            out.extend(
+                retries_all
+                    .into_iter()
+                    .take(retry_take)
+                    .map(|entry| entry.4),
+            );
+            Ok(out)
         }
 
         async fn mark_reversal_checked(
@@ -1005,19 +1823,57 @@ pub mod memory {
             checked_at: OffsetDateTime,
         ) -> Result<(), StoreError> {
             let key = (creator.to_owned(), bundle_id.to_owned());
-            let confirmed = self
-                .rows
-                .lock()
-                .unwrap()
-                .get(&key)
-                .is_some_and(|row| row.state == CorrelationState::Confirmed);
-            if confirmed {
-                self.meta
-                    .lock()
-                    .unwrap()
-                    .entry(key)
-                    .or_default()
-                    .reversal_checked_at = Some(checked_at);
+            let mut rows = self.rows.lock().unwrap();
+            if let Some(row) = rows.get_mut(&key) {
+                if row.state == CorrelationState::Confirmed {
+                    let mut meta = self.meta.lock().unwrap();
+                    let entry = meta.entry(key).or_default();
+                    entry.reversal_checked_at = Some(match entry.reversal_checked_at {
+                        Some(prev) => prev.max(checked_at),
+                        None => checked_at,
+                    });
+                    if entry
+                        .reversal_failed_at
+                        .is_none_or(|failed_at| failed_at < checked_at)
+                    {
+                        row.reversal_failures = 0;
+                        entry.reversal_retry_after = None;
+                        entry.reversal_failed_at = None;
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        async fn mark_reversal_check_failed(
+            &self,
+            creator: &str,
+            bundle_id: &str,
+            failed_at: OffsetDateTime,
+            retry_after: OffsetDateTime,
+        ) -> Result<(), StoreError> {
+            let key = (creator.to_owned(), bundle_id.to_owned());
+            let mut rows = self.rows.lock().unwrap();
+            if let Some(row) = rows.get_mut(&key) {
+                if row.state == CorrelationState::Confirmed {
+                    let mut meta = self.meta.lock().unwrap();
+                    let entry = meta.entry(key).or_default();
+                    if entry
+                        .reversal_checked_at
+                        .is_none_or(|checked_at| checked_at <= failed_at)
+                    {
+                        row.reversal_failures =
+                            row.reversal_failures.saturating_add(1).min(1_000_000);
+                        entry.reversal_failed_at = Some(match entry.reversal_failed_at {
+                            Some(prev) => prev.max(failed_at),
+                            None => failed_at,
+                        });
+                        entry.reversal_retry_after = Some(match entry.reversal_retry_after {
+                            Some(prev) => prev.max(retry_after),
+                            None => retry_after,
+                        });
+                    }
+                }
             }
             Ok(())
         }
@@ -1328,6 +2184,25 @@ pub(crate) mod postgres_tests {
     /// Postgres, so the tests bootstrap the schema one at a time.
     static BOOTSTRAP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+    /// Serializes bulk open-poll Postgres tests that populate 200+ rows in the
+    /// shared `fiat_test` database so they cannot push each other's rows across
+    /// batch limits.
+    pub(crate) static BULK_OPEN_TEST_LOCK: tokio::sync::Mutex<()> =
+        tokio::sync::Mutex::const_new(());
+
+    async fn cleanup_bulk_test_rows(pool: &sqlx::PgPool) {
+        sqlx::query(
+            "DELETE FROM correlations WHERE creator LIKE 'pubkytest_open_%' \
+             OR creator LIKE 'pubkytest_fair_%' \
+             OR creator LIKE 'pubkytest_aged_%' \
+             OR creator LIKE 'pubkytest_r23_%' \
+             OR creator LIKE 'pubkytest_hbatch_%'",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
     /// The acquire timeout bounds runtime pool acquisition on a loaded
     /// machine. Tests that assert a pool timeout use `stores_with`.
     pub(crate) const TEST_CHECKOUT_POOL: CheckoutPool = CheckoutPool {
@@ -1627,14 +2502,14 @@ pub(crate) mod postgres_tests {
         assert!(store.mark_confirmed(&creator, "LATE", now).await.unwrap());
         assert!(mine(
             store
-                .confirmed_due_for_reversal_check(now - day, now - Duration::from_secs(1))
+                .confirmed_due_for_reversal_check(now - day, now - Duration::from_secs(1), now)
                 .await
                 .unwrap()
         )
         .is_empty());
         assert!(mine(
             store
-                .confirmed_due_for_reversal_check(now - day, now - hour)
+                .confirmed_due_for_reversal_check(now - day, now - hour, now)
                 .await
                 .unwrap()
         )
@@ -1643,7 +2518,7 @@ pub(crate) mod postgres_tests {
         assert_eq!(
             mine(
                 store
-                    .confirmed_due_for_reversal_check(later - day, later - hour)
+                    .confirmed_due_for_reversal_check(later - day, later - hour, later)
                     .await
                     .unwrap()
             ),
@@ -1652,7 +2527,7 @@ pub(crate) mod postgres_tests {
         // Outside the watch window it is no longer listed.
         assert!(mine(
             store
-                .confirmed_due_for_reversal_check(now + Duration::from_secs(1), later - hour)
+                .confirmed_due_for_reversal_check(now + Duration::from_secs(1), later - hour, later)
                 .await
                 .unwrap()
         )
@@ -1664,7 +2539,11 @@ pub(crate) mod postgres_tests {
             .unwrap();
         assert!(mine(
             store
-                .confirmed_due_for_reversal_check(later - day, later - Duration::from_secs(1))
+                .confirmed_due_for_reversal_check(
+                    later - day,
+                    later - Duration::from_secs(1),
+                    later
+                )
                 .await
                 .unwrap()
         )
@@ -1672,7 +2551,7 @@ pub(crate) mod postgres_tests {
         assert_eq!(
             mine(
                 store
-                    .confirmed_due_for_reversal_check(later - day, later + hour)
+                    .confirmed_due_for_reversal_check(later - day, later + hour, later + hour)
                     .await
                     .unwrap()
             ),
@@ -1690,7 +2569,7 @@ pub(crate) mod postgres_tests {
         );
         assert!(mine(
             store
-                .confirmed_due_for_reversal_check(later - day, later + day)
+                .confirmed_due_for_reversal_check(later - day, later + day, later + day)
                 .await
                 .unwrap()
         )
@@ -1983,5 +2862,1396 @@ pub(crate) mod postgres_tests {
             Some("cs_held")
         );
         assert!(mint(&store, &creator, "HELD", "stripe", "cs_next", 3).await);
+    }
+
+    #[tokio::test]
+    async fn open_fiat_correlations_excludes_expired_and_round_robins_postgres() {
+        let _bulk = BULK_OPEN_TEST_LOCK.lock().await;
+        let Some(store) = store().await else {
+            return;
+        };
+        cleanup_bulk_test_rows(&store.pool).await;
+        let creator = format!(
+            "pubkytest_open_{}",
+            OffsetDateTime::now_utc().unix_timestamp_nanos()
+        );
+        // Far-future anchor isolates this test from rows created by concurrent
+        // Postgres tests in the same database.
+        let base = OffsetDateTime::from_unix_timestamp(
+            OffsetDateTime::now_utc().unix_timestamp() + 365 * 86_400,
+        )
+        .unwrap();
+        let expired_cutoff = (base - Duration::from_secs(24 * 3600)).unix_timestamp();
+        let legacy_cutoff = base - Duration::from_secs(48 * 3600);
+
+        // 205 abandoned checkouts whose expiry passed well before the grace cutoff.
+        for idx in 0..205 {
+            let bundle = format!("ABANDONED_{idx:03}");
+            store.insert_new(new_row(&creator, &bundle)).await.unwrap();
+            assert!(store
+                .set_session(
+                    &creator,
+                    &bundle,
+                    "stripe",
+                    &format!("cs_old_{idx}"),
+                    "https://checkout.test/old",
+                    expired_cutoff - 3600,
+                    1,
+                    None,
+                )
+                .await
+                .unwrap());
+        }
+
+        // 210 live checkouts plus 1 paid row whose checkout_expires_at is ancient.
+        for idx in 0..210 {
+            let bundle = format!("LIVE_{idx:03}");
+            store.insert_new(new_row(&creator, &bundle)).await.unwrap();
+            assert!(store
+                .set_session(
+                    &creator,
+                    &bundle,
+                    "stripe",
+                    &format!("cs_live_{idx}"),
+                    "https://checkout.test/live",
+                    base.unix_timestamp() + 3600,
+                    1,
+                    None,
+                )
+                .await
+                .unwrap());
+        }
+        store
+            .insert_new(new_row(&creator, "PAID_EXPIRED"))
+            .await
+            .unwrap();
+        assert!(store
+            .set_session(
+                &creator,
+                "PAID_EXPIRED",
+                "stripe",
+                "cs_paid_old",
+                "https://checkout.test/paid",
+                expired_cutoff - 7200,
+                1,
+                None,
+            )
+            .await
+            .unwrap());
+        store
+            .mark_paid(&creator, "PAID_EXPIRED", true, Some("pi_paid_old"), base)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE correlations SET created_at = $3 WHERE creator = $1 AND bundle_id = $2",
+        )
+        .bind(&creator)
+        .bind("PAID_EXPIRED")
+        .bind(OffsetDateTime::from_unix_timestamp(86_400).unwrap())
+        .execute(&store.pool)
+        .await
+        .unwrap();
+
+        let batch1 = store
+            .open_fiat_correlations(expired_cutoff, legacy_cutoff)
+            .await
+            .unwrap();
+        let batch1_mine: Vec<Correlation> = batch1
+            .into_iter()
+            .filter(|row| row.creator == creator)
+            .collect();
+        assert!(
+            batch1_mine
+                .iter()
+                .all(|row| !row.bundle_id.starts_with("ABANDONED_")),
+            "expired abandoned checkouts must not enter active open_fiat_correlations"
+        );
+        assert!(
+            batch1_mine
+                .iter()
+                .any(|row| row.bundle_id == "PAID_EXPIRED"),
+            "paid row must be prioritized even with expired checkout_expires_at"
+        );
+        assert!(
+            batch1_mine.len() <= OPEN_POLL_BATCH_LIMIT,
+            "batch must respect OPEN_POLL_BATCH_LIMIT"
+        );
+
+        // Advance last_polled_at for every returned row and verify round-robin
+        // covers the remaining live checkouts on the next pass.
+        for row in &batch1_mine {
+            store
+                .mark_open_polled(
+                    &creator,
+                    &row.bundle_id,
+                    row.session_id.as_deref().unwrap(),
+                    row.state,
+                    base,
+                    row.state == CorrelationState::Created,
+                )
+                .await
+                .unwrap();
+        }
+        let batch2 = store
+            .open_fiat_correlations(expired_cutoff, legacy_cutoff)
+            .await
+            .unwrap();
+        let batch2_mine: Vec<String> = batch2
+            .into_iter()
+            .filter(|row| row.creator == creator)
+            .map(|row| row.bundle_id)
+            .collect();
+        let mut seen: std::collections::HashSet<String> =
+            batch1_mine.into_iter().map(|row| row.bundle_id).collect();
+        seen.extend(batch2_mine);
+        for idx in 0..210 {
+            let bundle = format!("LIVE_{idx:03}");
+            assert!(
+                seen.contains(&bundle),
+                "live checkout {bundle} was starved across two poll batches"
+            );
+        }
+
+        // Re-minting a session clears last_polled_at so the refreshed checkout
+        // returns to the front of the queue.
+        let remint_target = "LIVE_000";
+        let advanced_poll = base + Duration::from_secs(60);
+        store
+            .mark_open_polled(
+                &creator,
+                remint_target,
+                "cs_live_0",
+                CorrelationState::Created,
+                advanced_poll,
+                true,
+            )
+            .await
+            .unwrap();
+        let before_remint_polled: Option<OffsetDateTime> = sqlx::query_scalar(
+            "SELECT last_polled_at FROM correlations WHERE creator = $1 AND bundle_id = $2",
+        )
+        .bind(&creator)
+        .bind(remint_target)
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            before_remint_polled,
+            Some(advanced_poll),
+            "mark_open_polled must advance last_polled_at for matching session_id before remint"
+        );
+        assert!(store
+            .set_session(
+                &creator,
+                remint_target,
+                "stripe",
+                "cs_live_0_r2",
+                "https://checkout.test/live-r2",
+                base.unix_timestamp() + 7200,
+                2,
+                None,
+            )
+            .await
+            .unwrap());
+        let after_remint_polled: Option<OffsetDateTime> = sqlx::query_scalar(
+            "SELECT last_polled_at FROM correlations WHERE creator = $1 AND bundle_id = $2",
+        )
+        .bind(&creator)
+        .bind(remint_target)
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            after_remint_polled, None,
+            "re-minting via set_session must clear last_polled_at to NULL"
+        );
+        let after_remint = store
+            .open_fiat_correlations(expired_cutoff, legacy_cutoff)
+            .await
+            .unwrap();
+        assert!(
+            after_remint
+                .iter()
+                .any(|row| row.creator == creator && row.bundle_id == remint_target),
+            "re-minted session must reset last_polled_at and be polled immediately"
+        );
+
+        sqlx::query("DELETE FROM correlations WHERE creator = $1")
+            .bind(&creator)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn paid_rows_cannot_starve_created_checkouts_postgres() {
+        let _bulk = BULK_OPEN_TEST_LOCK.lock().await;
+        let Some(store) = store().await else {
+            return;
+        };
+        cleanup_bulk_test_rows(&store.pool).await;
+        let creator = format!(
+            "pubkytest_fair_{}",
+            OffsetDateTime::now_utc().unix_timestamp_nanos()
+        );
+        let base = OffsetDateTime::from_unix_timestamp(
+            OffsetDateTime::now_utc().unix_timestamp() + 365 * 86_400,
+        )
+        .unwrap();
+        let expired_cutoff = (base - Duration::from_secs(24 * 3600)).unix_timestamp();
+        let legacy_cutoff = base - Duration::from_secs(48 * 3600);
+
+        // 200 persistent paid rows (e.g. amount_matched = false or failing provider).
+        // Anchor created_at to an early timestamp so leftover paid rows from other
+        // tests in the shared fiat_test DB cannot sort ahead of this batch.
+        let early_created = OffsetDateTime::from_unix_timestamp(86_400).unwrap();
+        for idx in 0..200 {
+            let bundle = format!("STUCK_PAID_{idx:03}");
+            store.insert_new(new_row(&creator, &bundle)).await.unwrap();
+            assert!(store
+                .set_session(
+                    &creator,
+                    &bundle,
+                    "stripe",
+                    &format!("cs_stuck_{idx}"),
+                    "https://checkout.test/stuck",
+                    base.unix_timestamp() + 3600,
+                    1,
+                    None,
+                )
+                .await
+                .unwrap());
+            store
+                .mark_paid(&creator, &bundle, false, Some("pi_stuck"), base)
+                .await
+                .unwrap();
+        }
+        sqlx::query(
+            "UPDATE correlations SET created_at = $2 WHERE creator = $1 AND state = 'paid'",
+        )
+        .bind(&creator)
+        .bind(early_created)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+
+        // 5 live created checkouts.
+        for idx in 0..5 {
+            let bundle = format!("LIVE_CREATED_{idx:03}");
+            store.insert_new(new_row(&creator, &bundle)).await.unwrap();
+            assert!(store
+                .set_session(
+                    &creator,
+                    &bundle,
+                    "stripe",
+                    &format!("cs_created_{idx}"),
+                    "https://checkout.test/created",
+                    base.unix_timestamp() + 3600,
+                    1,
+                    None,
+                )
+                .await
+                .unwrap());
+        }
+
+        let batch = store
+            .open_fiat_correlations(expired_cutoff, legacy_cutoff)
+            .await
+            .unwrap();
+        let mine: Vec<Correlation> = batch
+            .into_iter()
+            .filter(|row| row.creator == creator)
+            .collect();
+        let created_count = mine
+            .iter()
+            .filter(|row| row.state == CorrelationState::Created)
+            .count();
+        let paid_count = mine
+            .iter()
+            .filter(|row| row.state == CorrelationState::Paid)
+            .count();
+        assert_eq!(
+            created_count, 5,
+            "all 5 live created checkouts must be included despite 200 persistent paid rows"
+        );
+        assert!(
+            paid_count >= OPEN_POLL_PAID_QUOTA,
+            "unused created quota should spill back to paid rows"
+        );
+        assert!(mine.len() <= OPEN_POLL_BATCH_LIMIT);
+
+        sqlx::query("DELETE FROM correlations WHERE creator = $1")
+            .bind(&creator)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn aged_unverified_created_and_legacy_rows_reconcile_until_verified_unpaid_postgres() {
+        let _bulk = BULK_OPEN_TEST_LOCK.lock().await;
+        let Some(store) = store().await else {
+            return;
+        };
+        cleanup_bulk_test_rows(&store.pool).await;
+        let creator = format!(
+            "pubkytest_aged_{}",
+            OffsetDateTime::now_utc().unix_timestamp_nanos()
+        );
+        let base = OffsetDateTime::from_unix_timestamp(
+            OffsetDateTime::now_utc().unix_timestamp() + 365 * 86_400,
+        )
+        .unwrap();
+        let now = base + Duration::from_secs(49 * 3600);
+        let window = crate::worker::open_poll_window(now);
+
+        // Row 1: expired checkout past 24h grace, never verified unpaid after grace.
+        let exp_unix = (base + Duration::from_secs(3600)).unix_timestamp();
+        store
+            .insert_new(new_row(&creator, "EXPIRED_UNVERIFIED"))
+            .await
+            .unwrap();
+        assert!(store
+            .set_session(
+                &creator,
+                "EXPIRED_UNVERIFIED",
+                "stripe",
+                "cs_exp_1",
+                "https://checkout.test/exp",
+                exp_unix,
+                1,
+                None,
+            )
+            .await
+            .unwrap());
+
+        // Row 2: legacy row with checkout_expires_at IS NULL created 49h ago.
+        store
+            .insert_new(new_row(&creator, "LEGACY_NULL_EXP"))
+            .await
+            .unwrap();
+        assert!(store
+            .set_session(
+                &creator,
+                "LEGACY_NULL_EXP",
+                "stripe",
+                "cs_leg_1",
+                "https://checkout.test/leg",
+                exp_unix,
+                1,
+                None,
+            )
+            .await
+            .unwrap());
+        sqlx::query(
+            "UPDATE correlations SET checkout_expires_at = NULL, created_at = $3 \
+             WHERE creator = $1 AND bundle_id = $2",
+        )
+        .bind(&creator)
+        .bind("LEGACY_NULL_EXP")
+        .bind(base)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+
+        // Neither row appears in the active open-poll pool.
+        let active = store
+            .open_fiat_correlations(window.expired_before_unix, window.legacy_created_after)
+            .await
+            .unwrap();
+        assert!(
+            active.iter().all(|row| row.creator != creator),
+            "aged rows must not occupy active open-poll slots"
+        );
+
+        // Both rows appear in the aged reconciliation tail because unpaid_verified_at is NULL.
+        let aged1: Vec<String> = store
+            .aged_unverified_created_correlations(window)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.creator == creator)
+            .map(|row| row.bundle_id)
+            .collect();
+        assert!(aged1.contains(&"EXPIRED_UNVERIFIED".to_owned()));
+        assert!(aged1.contains(&"LEGACY_NULL_EXP".to_owned()));
+
+        // Recording an Unavailable poll (verified_unpaid = false) paces retries by 12h
+        // instead of retiring or hammering every 60s.
+        store
+            .mark_open_polled(
+                &creator,
+                "EXPIRED_UNVERIFIED",
+                "cs_exp_1",
+                CorrelationState::Created,
+                now,
+                false,
+            )
+            .await
+            .unwrap();
+        store
+            .mark_open_polled(
+                &creator,
+                "LEGACY_NULL_EXP",
+                "cs_leg_1",
+                CorrelationState::Created,
+                now,
+                false,
+            )
+            .await
+            .unwrap();
+        let shortly_after = crate::worker::open_poll_window(now + Duration::from_secs(60));
+        let aged_60s: Vec<String> = store
+            .aged_unverified_created_correlations(shortly_after)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.creator == creator)
+            .map(|row| row.bundle_id)
+            .collect();
+        assert!(
+            aged_60s.is_empty(),
+            "aged rows must wait AGED_OPEN_RECHECK_INTERVAL after Unavailable"
+        );
+
+        // 12 hours later, both rows return for reconciliation.
+        let retry_time = now + crate::worker::AGED_OPEN_RECHECK_INTERVAL;
+        let retry_window = crate::worker::open_poll_window(retry_time);
+        let aged_12h: Vec<String> = store
+            .aged_unverified_created_correlations(retry_window)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.creator == creator)
+            .map(|row| row.bundle_id)
+            .collect();
+        assert!(aged_12h.contains(&"EXPIRED_UNVERIFIED".to_owned()));
+        assert!(aged_12h.contains(&"LEGACY_NULL_EXP".to_owned()));
+
+        // Once verified terminally unpaid after grace, both rows retire permanently.
+        store
+            .mark_open_polled(
+                &creator,
+                "EXPIRED_UNVERIFIED",
+                "cs_exp_1",
+                CorrelationState::Created,
+                retry_time,
+                true,
+            )
+            .await
+            .unwrap();
+        store
+            .mark_open_polled(
+                &creator,
+                "LEGACY_NULL_EXP",
+                "cs_leg_1",
+                CorrelationState::Created,
+                retry_time,
+                true,
+            )
+            .await
+            .unwrap();
+        let day_later = crate::worker::open_poll_window(retry_time + Duration::from_secs(86_400));
+        let after_verify: Vec<String> = store
+            .aged_unverified_created_correlations(day_later)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.creator == creator)
+            .map(|row| row.bundle_id)
+            .collect();
+        assert!(
+            after_verify.is_empty(),
+            "verified-unpaid rows must stay retired"
+        );
+
+        sqlx::query("DELETE FROM correlations WHERE creator = $1")
+            .bind(&creator)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn stale_open_poll_guard_and_monotonic_retry_after_postgres() {
+        let Some(store) = store().await else {
+            return;
+        };
+        let creator = format!(
+            "pubkytest_guards_{}",
+            OffsetDateTime::now_utc().unix_timestamp_nanos()
+        );
+        let now = OffsetDateTime::from_unix_timestamp(OffsetDateTime::now_utc().unix_timestamp())
+            .unwrap();
+
+        // S6-F3: stale mark_open_polled for attempt 1 must not clobber attempt 2's NULL reset.
+        store
+            .insert_new(new_row(&creator, "REMINT_GUARD"))
+            .await
+            .unwrap();
+        assert!(store
+            .set_session(
+                &creator,
+                "REMINT_GUARD",
+                "stripe",
+                "cs_attempt_1",
+                "https://checkout.test/1",
+                now.unix_timestamp() + 3600,
+                1,
+                None,
+            )
+            .await
+            .unwrap());
+        assert!(store
+            .set_session(
+                &creator,
+                "REMINT_GUARD",
+                "stripe",
+                "cs_attempt_2",
+                "https://checkout.test/2",
+                now.unix_timestamp() + 7200,
+                2,
+                None,
+            )
+            .await
+            .unwrap());
+        store
+            .mark_open_polled(
+                &creator,
+                "REMINT_GUARD",
+                "cs_attempt_1",
+                CorrelationState::Created,
+                now,
+                true,
+            )
+            .await
+            .unwrap();
+        let (polled, verified): (Option<OffsetDateTime>, Option<OffsetDateTime>) = sqlx::query_as(
+            "SELECT last_polled_at, unpaid_verified_at FROM correlations \
+             WHERE creator = $1 AND bundle_id = $2",
+        )
+        .bind(&creator)
+        .bind("REMINT_GUARD")
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(polled, None, "stale session_id must not set last_polled_at");
+        assert_eq!(
+            verified, None,
+            "stale session_id must not set unpaid_verified_at"
+        );
+
+        let poll_after_insert = now + Duration::from_secs(5);
+        store
+            .mark_open_polled(
+                &creator,
+                "REMINT_GUARD",
+                "cs_attempt_2",
+                CorrelationState::Created,
+                poll_after_insert,
+                true,
+            )
+            .await
+            .unwrap();
+        let (polled2, verified2): (Option<OffsetDateTime>, Option<OffsetDateTime>) =
+            sqlx::query_as(
+                "SELECT last_polled_at, unpaid_verified_at FROM correlations \
+                 WHERE creator = $1 AND bundle_id = $2",
+            )
+            .bind(&creator)
+            .bind("REMINT_GUARD")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(polled2, Some(poll_after_insert));
+        assert_eq!(verified2, Some(poll_after_insert));
+
+        // S6-R2-2: stale Created poll completion must not overwrite mark_paid's last_polled_at = NULL.
+        store
+            .insert_new(new_row(&creator, "STATE_GUARD"))
+            .await
+            .unwrap();
+        assert!(store
+            .set_session(
+                &creator,
+                "STATE_GUARD",
+                "stripe",
+                "cs_state_1",
+                "https://checkout.test/state",
+                now.unix_timestamp() + 3600,
+                1,
+                None,
+            )
+            .await
+            .unwrap());
+        store
+            .mark_paid(&creator, "STATE_GUARD", true, Some("pi_state_1"), now)
+            .await
+            .unwrap();
+        store
+            .mark_open_polled(
+                &creator,
+                "STATE_GUARD",
+                "cs_state_1",
+                CorrelationState::Created,
+                poll_after_insert,
+                true,
+            )
+            .await
+            .unwrap();
+        let (state_polled, state_verified): (Option<OffsetDateTime>, Option<OffsetDateTime>) =
+            sqlx::query_as(
+                "SELECT last_polled_at, unpaid_verified_at FROM correlations \
+                 WHERE creator = $1 AND bundle_id = $2",
+            )
+            .bind(&creator)
+            .bind("STATE_GUARD")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            state_polled, None,
+            "stale Created poll must not clobber mark_paid's last_polled_at = NULL reset"
+        );
+        assert_eq!(state_verified, None);
+
+        // S6-F6 & S6-R2-5: monotonic retry_after and stale mark_reversal_checked guard.
+        paid_row(&store, &creator, "MONO_RETRY", now).await;
+        assert!(store
+            .mark_confirmed(&creator, "MONO_RETRY", now)
+            .await
+            .unwrap());
+        let failed_at_t1 = now + Duration::from_secs(60);
+        let later_retry = failed_at_t1 + Duration::from_secs(480);
+        let earlier_retry = now + Duration::from_secs(120);
+        store
+            .mark_reversal_check_failed(&creator, "MONO_RETRY", failed_at_t1, later_retry)
+            .await
+            .unwrap();
+        store
+            .mark_reversal_check_failed(&creator, "MONO_RETRY", now, earlier_retry)
+            .await
+            .unwrap();
+        // Stale clean check from T0 < failed_at_t1 must not wipe the newer backoff.
+        store
+            .mark_reversal_checked(&creator, "MONO_RETRY", now)
+            .await
+            .unwrap();
+        let (stored_failures, stored_retry): (i32, Option<OffsetDateTime>) = sqlx::query_as(
+            "SELECT reversal_failures, reversal_retry_after FROM correlations \
+             WHERE creator = $1 AND bundle_id = $2",
+        )
+        .bind(&creator)
+        .bind("MONO_RETRY")
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            stored_retry,
+            Some(later_retry),
+            "earlier retry_after or stale clean check must never wipe a newer backoff deadline"
+        );
+        assert_eq!(stored_failures, 2);
+
+        // Exact timestamp tie (checked_at == failed_at_t1) keeps failure state.
+        store
+            .mark_reversal_checked(&creator, "MONO_RETRY", failed_at_t1)
+            .await
+            .unwrap();
+        let (tie_failures, tie_retry): (i32, Option<OffsetDateTime>) = sqlx::query_as(
+            "SELECT reversal_failures, reversal_retry_after FROM correlations \
+             WHERE creator = $1 AND bundle_id = $2",
+        )
+        .bind(&creator)
+        .bind("MONO_RETRY")
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            tie_failures, 2,
+            "exact timestamp tie must preserve failure backoff"
+        );
+        assert_eq!(tie_retry, Some(later_retry));
+
+        // A strictly newer clean check (T2 > failed_at_t1) clears failures and retry_after.
+        store
+            .mark_reversal_checked(&creator, "MONO_RETRY", later_retry)
+            .await
+            .unwrap();
+        let (cleared_failures, cleared_retry): (i32, Option<OffsetDateTime>) = sqlx::query_as(
+            "SELECT reversal_failures, reversal_retry_after FROM correlations \
+             WHERE creator = $1 AND bundle_id = $2",
+        )
+        .bind(&creator)
+        .bind("MONO_RETRY")
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(cleared_failures, 0);
+        assert_eq!(cleared_retry, None);
+
+        // Reverse-order stale failure (failed_at < reversal_checked_at) must be ignored.
+        store
+            .mark_reversal_check_failed(
+                &creator,
+                "MONO_RETRY",
+                later_retry - Duration::from_secs(1),
+                later_retry + Duration::from_secs(600),
+            )
+            .await
+            .unwrap();
+        let (stale_fail_count, stale_fail_retry): (i32, Option<OffsetDateTime>) = sqlx::query_as(
+            "SELECT reversal_failures, reversal_retry_after FROM correlations \
+             WHERE creator = $1 AND bundle_id = $2",
+        )
+        .bind(&creator)
+        .bind("MONO_RETRY")
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            stale_fail_count, 0,
+            "stale failure older than reversal_checked_at must be ignored"
+        );
+        assert_eq!(stale_fail_retry, None);
+
+        // Reverse-order exact tie (failed_at == reversal_checked_at) records the failure.
+        let tie_retry_after = later_retry + Duration::from_secs(60);
+        store
+            .mark_reversal_check_failed(&creator, "MONO_RETRY", later_retry, tie_retry_after)
+            .await
+            .unwrap();
+        let (tie_fail_count, tie_fail_retry): (i32, Option<OffsetDateTime>) = sqlx::query_as(
+            "SELECT reversal_failures, reversal_retry_after FROM correlations \
+             WHERE creator = $1 AND bundle_id = $2",
+        )
+        .bind(&creator)
+        .bind("MONO_RETRY")
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(tie_fail_count, 1);
+        assert_eq!(tie_fail_retry, Some(tie_retry_after));
+
+        sqlx::query("DELETE FROM correlations WHERE creator = $1")
+            .bind(&creator)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn reversal_watch_backoff_and_healthy_priority_postgres() {
+        let Some(store) = store().await else {
+            return;
+        };
+        let creator = format!(
+            "pubkytest_rev_{}",
+            OffsetDateTime::now_utc().unix_timestamp_nanos()
+        );
+        let base = OffsetDateTime::from_unix_timestamp(
+            OffsetDateTime::now_utc().unix_timestamp() + 365 * 86_400,
+        )
+        .unwrap();
+        let window = Duration::from_secs(180 * 86_400);
+        let interval = Duration::from_secs(12 * 3600);
+
+        // Create REVERSAL_CHECK_BATCH_LIMIT + 5 failing rows + 1 healthy row.
+        for idx in 0..(REVERSAL_CHECK_BATCH_LIMIT + 5) {
+            let bundle = format!("FAIL_{idx:03}");
+            paid_row(&store, &creator, &bundle, base).await;
+            assert!(store.mark_confirmed(&creator, &bundle, base).await.unwrap());
+        }
+        paid_row(&store, &creator, "HEALTHY", base + Duration::from_secs(1)).await;
+        assert!(store
+            .mark_confirmed(&creator, "HEALTHY", base + Duration::from_secs(1))
+            .await
+            .unwrap());
+
+        let due_at = base + interval + Duration::from_secs(10);
+        let first_batch = store
+            .confirmed_due_for_reversal_check(due_at - window, due_at - interval, due_at)
+            .await
+            .unwrap();
+        assert_eq!(first_batch.len(), REVERSAL_CHECK_BATCH_LIMIT);
+        for row in &first_batch {
+            assert_eq!(row.reversal_failures, 0);
+            store
+                .mark_reversal_check_failed(
+                    &row.creator,
+                    &row.bundle_id,
+                    due_at,
+                    due_at + Duration::from_secs(120),
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            store
+                .get(&creator, &first_batch[0].bundle_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .reversal_failures,
+            1
+        );
+
+        // 60s later, backed-off failing rows are skipped and HEALTHY is returned.
+        let next_tick = due_at + Duration::from_secs(60);
+        let second_batch = store
+            .confirmed_due_for_reversal_check(next_tick - window, next_tick - interval, next_tick)
+            .await
+            .unwrap();
+        let second_ids: Vec<String> = second_batch
+            .into_iter()
+            .filter(|row| row.creator == creator)
+            .map(|row| row.bundle_id)
+            .collect();
+        assert!(
+            second_ids.iter().any(|id| id == "HEALTHY"),
+            "backed-off failing rows must not starve HEALTHY"
+        );
+        assert!(
+            !second_ids.contains(&first_batch[0].bundle_id),
+            "backed-off row must not retry before reversal_retry_after"
+        );
+
+        // Once backoff expires, the failed row becomes due again; marking it
+        // checked clears reversal_failures and reversal_retry_after.
+        let retry_time = due_at + Duration::from_secs(120);
+        let retry_batch = store
+            .confirmed_due_for_reversal_check(
+                retry_time - window,
+                retry_time - interval,
+                retry_time,
+            )
+            .await
+            .unwrap();
+        let failed_id = &first_batch[0].bundle_id;
+        assert!(
+            retry_batch
+                .iter()
+                .any(|row| row.creator == creator && &row.bundle_id == failed_id),
+            "row must become due once reversal_retry_after elapses"
+        );
+        store
+            .mark_reversal_checked(&creator, failed_id, retry_time)
+            .await
+            .unwrap();
+        let recovered = store.get(&creator, failed_id).await.unwrap().unwrap();
+        assert_eq!(recovered.reversal_failures, 0);
+
+        sqlx::query("DELETE FROM correlations WHERE creator = $1")
+            .bind(&creator)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn churn_does_not_starve_older_checkouts_and_horizon_alerts_all_dropouts_postgres() {
+        let _bulk = BULK_OPEN_TEST_LOCK.lock().await;
+        let Some(store) = store().await else {
+            return;
+        };
+        cleanup_bulk_test_rows(&store.pool).await;
+        let creator = format!(
+            "pubkytest_r23_{}",
+            OffsetDateTime::now_utc().unix_timestamp_nanos()
+        );
+        let base = OffsetDateTime::from_unix_timestamp(
+            OffsetDateTime::now_utc().unix_timestamp() + 365 * 86_400,
+        )
+        .unwrap();
+        let expired_cutoff = (base - Duration::from_secs(24 * 3600)).unix_timestamp();
+        let legacy_cutoff = base - Duration::from_secs(48 * 3600);
+
+        // S6-R2-3a: Older active checkout polled once at base - 5m must NOT be
+        // starved by 210 brand-new checkouts arriving at base with NULL last_polled_at.
+        store
+            .insert_new(new_row(&creator, "OLDER_ACTIVE"))
+            .await
+            .unwrap();
+        assert!(store
+            .set_session(
+                &creator,
+                "OLDER_ACTIVE",
+                "stripe",
+                "cs_older_active",
+                "https://checkout.test/older",
+                base.unix_timestamp() + 3600,
+                1,
+                None,
+            )
+            .await
+            .unwrap());
+        sqlx::query(
+            "UPDATE correlations SET created_at = $3, last_polled_at = $4 \
+             WHERE creator = $1 AND bundle_id = $2",
+        )
+        .bind(&creator)
+        .bind("OLDER_ACTIVE")
+        .bind(base - Duration::from_secs(600))
+        .bind(base - Duration::from_secs(300))
+        .execute(&store.pool)
+        .await
+        .unwrap();
+
+        for idx in 0..210 {
+            let bundle = format!("NEW_CHURN_{idx:03}");
+            store.insert_new(new_row(&creator, &bundle)).await.unwrap();
+            assert!(store
+                .set_session(
+                    &creator,
+                    &bundle,
+                    "stripe",
+                    &format!("cs_churn_{idx}"),
+                    "https://checkout.test/churn",
+                    base.unix_timestamp() + 3600,
+                    1,
+                    None,
+                )
+                .await
+                .unwrap());
+            sqlx::query(
+                "UPDATE correlations SET created_at = $3 WHERE creator = $1 AND bundle_id = $2",
+            )
+            .bind(&creator)
+            .bind(&bundle)
+            .bind(base)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        }
+
+        let batch = store
+            .open_fiat_correlations(expired_cutoff, legacy_cutoff)
+            .await
+            .unwrap();
+        let mine: Vec<String> = batch
+            .into_iter()
+            .filter(|row| row.creator == creator)
+            .map(|row| row.bundle_id)
+            .collect();
+        assert_eq!(
+            mine.first().map(String::as_str),
+            Some("OLDER_ACTIVE"),
+            "older previously-polled checkout must sort ahead of newer NULL-polled arrivals"
+        );
+
+        // Clean up part (a) rows before part (b) jumps the clock 40 days ahead.
+        sqlx::query("DELETE FROM correlations WHERE creator = $1")
+            .bind(&creator)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+
+        // S6-R2-3b: 15 (> OPEN_POLL_AGED_TAIL_LIMIT) unverified rows crossing
+        // the 30-day final horizon must ALL alert exactly once without silent dropouts,
+        // while a verified-unpaid row must NOT alert.
+        let alert_now = base + Duration::from_secs(40 * 86_400);
+        let alert_window = crate::worker::open_poll_window(alert_now);
+        let past_horizon_exp = alert_window.horizon_expired_after_unix - 3600;
+        for idx in 0..15 {
+            let bundle = format!("HORIZON_DROP_{idx:02}");
+            store.insert_new(new_row(&creator, &bundle)).await.unwrap();
+            assert!(store
+                .set_session(
+                    &creator,
+                    &bundle,
+                    "stripe",
+                    &format!("cs_hdrop_{idx}"),
+                    "https://checkout.test/hdrop",
+                    past_horizon_exp,
+                    1,
+                    None,
+                )
+                .await
+                .unwrap());
+        }
+        store
+            .insert_new(new_row(&creator, "HORIZON_VERIFIED"))
+            .await
+            .unwrap();
+        assert!(store
+            .set_session(
+                &creator,
+                "HORIZON_VERIFIED",
+                "stripe",
+                "cs_hver",
+                "https://checkout.test/hver",
+                past_horizon_exp,
+                1,
+                None,
+            )
+            .await
+            .unwrap());
+        store
+            .mark_open_polled(
+                &creator,
+                "HORIZON_VERIFIED",
+                "cs_hver",
+                CorrelationState::Created,
+                OffsetDateTime::from_unix_timestamp(past_horizon_exp).unwrap()
+                    + crate::worker::OPEN_CHECKOUT_EXPIRED_GRACE
+                    + Duration::from_secs(60),
+                true,
+            )
+            .await
+            .unwrap();
+
+        let alerted_first: Vec<String> = store
+            .alert_expired_unverified_horizon(alert_window, alert_now)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.creator == creator)
+            .map(|row| row.bundle_id)
+            .collect();
+        assert_eq!(
+            alerted_first.len(),
+            15,
+            "all 15 unverified rows past the 30d horizon must alert without >10 silent dropout"
+        );
+        assert!(!alerted_first.contains(&"HORIZON_VERIFIED".to_owned()));
+
+        let alerted_second: Vec<String> = store
+            .alert_expired_unverified_horizon(alert_window, alert_now + Duration::from_secs(60))
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.creator == creator)
+            .map(|row| row.bundle_id)
+            .collect();
+        assert!(
+            alerted_second.is_empty(),
+            "horizon alerting must be exact-once per session"
+        );
+
+        sqlx::query("DELETE FROM correlations WHERE creator = $1")
+            .bind(&creator)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn horizon_alert_drains_in_bounded_batches_without_duplicates_postgres() {
+        let _bulk = BULK_OPEN_TEST_LOCK.lock().await;
+        let Some(store) = store().await else {
+            return;
+        };
+        cleanup_bulk_test_rows(&store.pool).await;
+        let creator = format!(
+            "pubkytest_hbatch_{}",
+            OffsetDateTime::now_utc().unix_timestamp_nanos()
+        );
+        // Isolate from concurrent tests in the shared database by placing this
+        // test's horizon cutoff at unix -1000 (below 0, 1000, and current wall
+        // timestamps used by other tests).
+        let alert_now = OffsetDateTime::from_unix_timestamp(31 * 86_400 - 1_000).unwrap();
+        let alert_window = crate::worker::open_poll_window(alert_now);
+        let base_exp = alert_window.horizon_expired_after_unix - 10_000;
+        let total = AGED_HORIZON_ALERT_BATCH_LIMIT + 5;
+
+        for idx in 0..total {
+            let bundle = format!("HBATCH_{idx:03}");
+            store.insert_new(new_row(&creator, &bundle)).await.unwrap();
+            assert!(store
+                .set_session(
+                    &creator,
+                    &bundle,
+                    "stripe",
+                    &format!("cs_hbatch_{idx}"),
+                    "https://checkout.test/hbatch",
+                    base_exp + idx as i64,
+                    1,
+                    None,
+                )
+                .await
+                .unwrap());
+        }
+        // Verified-unpaid row past horizon must never be selected.
+        store
+            .insert_new(new_row(&creator, "HBATCH_VERIFIED"))
+            .await
+            .unwrap();
+        assert!(store
+            .set_session(
+                &creator,
+                "HBATCH_VERIFIED",
+                "stripe",
+                "cs_hbatch_ver",
+                "https://checkout.test/hbatch_ver",
+                base_exp - 1,
+                1,
+                None,
+            )
+            .await
+            .unwrap());
+        store
+            .mark_open_polled(
+                &creator,
+                "HBATCH_VERIFIED",
+                "cs_hbatch_ver",
+                CorrelationState::Created,
+                OffsetDateTime::from_unix_timestamp(base_exp - 1).unwrap()
+                    + crate::worker::OPEN_CHECKOUT_EXPIRED_GRACE
+                    + Duration::from_secs(60),
+                true,
+            )
+            .await
+            .unwrap();
+
+        let batch1: Vec<String> = store
+            .alert_expired_unverified_horizon(alert_window, alert_now)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.creator == creator)
+            .map(|row| row.bundle_id)
+            .collect();
+        assert_eq!(batch1.len(), AGED_HORIZON_ALERT_BATCH_LIMIT);
+
+        let batch2: Vec<String> = store
+            .alert_expired_unverified_horizon(alert_window, alert_now + Duration::from_secs(60))
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.creator == creator)
+            .map(|row| row.bundle_id)
+            .collect();
+        assert_eq!(batch2.len(), 5);
+
+        let batch3: Vec<String> = store
+            .alert_expired_unverified_horizon(alert_window, alert_now + Duration::from_secs(120))
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.creator == creator)
+            .map(|row| row.bundle_id)
+            .collect();
+        assert!(batch3.is_empty());
+
+        let set1: std::collections::HashSet<String> = batch1.into_iter().collect();
+        let set2: std::collections::HashSet<String> = batch2.into_iter().collect();
+        assert_eq!(set1.len(), AGED_HORIZON_ALERT_BATCH_LIMIT);
+        assert_eq!(set2.len(), 5);
+        assert!(set1.is_disjoint(&set2), "batches must not overlap");
+        let union: std::collections::HashSet<String> = set1.union(&set2).cloned().collect();
+        assert_eq!(union.len(), total);
+        assert!(!union.contains("HBATCH_VERIFIED"));
+        for idx in 0..total {
+            assert!(
+                union.contains(&format!("HBATCH_{idx:03}")),
+                "missing HBATCH_{idx:03}"
+            );
+        }
+
+        sqlx::query("DELETE FROM correlations WHERE creator = $1")
+            .bind(&creator)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn horizon_alert_drains_in_bounded_batches_without_duplicates_memory() {
+        let store = memory::MemoryStore::default();
+        let creator = "pubky_mem_hbatch";
+        let alert_now = OffsetDateTime::from_unix_timestamp(2_000_000_000).unwrap();
+        let alert_window = crate::worker::open_poll_window(alert_now);
+        let base_exp = alert_window.horizon_expired_after_unix - 10_000;
+        let total = AGED_HORIZON_ALERT_BATCH_LIMIT + 5;
+
+        for idx in 0..total {
+            let bundle = format!("HBATCH_{idx:03}");
+            store.insert_new(new_row(creator, &bundle)).await.unwrap();
+            assert!(store
+                .set_session(
+                    creator,
+                    &bundle,
+                    "stripe",
+                    &format!("cs_mem_{idx}"),
+                    "https://checkout.test/mem",
+                    base_exp + idx as i64,
+                    1,
+                    None,
+                )
+                .await
+                .unwrap());
+        }
+        store
+            .insert_new(new_row(creator, "HBATCH_VERIFIED"))
+            .await
+            .unwrap();
+        assert!(store
+            .set_session(
+                creator,
+                "HBATCH_VERIFIED",
+                "stripe",
+                "cs_mem_ver",
+                "https://checkout.test/mem_ver",
+                base_exp - 1,
+                1,
+                None,
+            )
+            .await
+            .unwrap());
+        store
+            .mark_open_polled(
+                creator,
+                "HBATCH_VERIFIED",
+                "cs_mem_ver",
+                CorrelationState::Created,
+                OffsetDateTime::from_unix_timestamp(base_exp - 1).unwrap()
+                    + crate::worker::OPEN_CHECKOUT_EXPIRED_GRACE
+                    + Duration::from_secs(60),
+                true,
+            )
+            .await
+            .unwrap();
+
+        let batch1: Vec<String> = store
+            .alert_expired_unverified_horizon(alert_window, alert_now)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.bundle_id)
+            .collect();
+        let batch2: Vec<String> = store
+            .alert_expired_unverified_horizon(alert_window, alert_now + Duration::from_secs(60))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.bundle_id)
+            .collect();
+        let batch3 = store
+            .alert_expired_unverified_horizon(alert_window, alert_now + Duration::from_secs(120))
+            .await
+            .unwrap();
+
+        assert_eq!(batch1.len(), AGED_HORIZON_ALERT_BATCH_LIMIT);
+        assert_eq!(batch2.len(), 5);
+        assert!(batch3.is_empty());
+        assert_eq!(batch1.first().map(String::as_str), Some("HBATCH_000"));
+        assert_eq!(batch2.last().map(String::as_str), Some("HBATCH_204"));
+
+        let set1: std::collections::HashSet<String> = batch1.into_iter().collect();
+        let set2: std::collections::HashSet<String> = batch2.into_iter().collect();
+        assert!(set1.is_disjoint(&set2));
+        let union: std::collections::HashSet<String> = set1.union(&set2).cloned().collect();
+        assert_eq!(union.len(), total);
+        assert!(!union.contains("HBATCH_VERIFIED"));
+    }
+
+    #[tokio::test]
+    async fn reversal_check_and_failure_tie_and_staleness_guards_memory() {
+        let store = memory::MemoryStore::default();
+        let creator = "pubky_mem_rev";
+        let now = OffsetDateTime::from_unix_timestamp(2_000_000_000).unwrap();
+        store.insert_new(new_row(creator, "REV_TIE")).await.unwrap();
+        assert!(store
+            .set_session(
+                creator,
+                "REV_TIE",
+                "stripe",
+                "cs_rev_tie",
+                "https://checkout.test/rev_tie",
+                now.unix_timestamp() + 3600,
+                1,
+                None,
+            )
+            .await
+            .unwrap());
+        store
+            .mark_paid(creator, "REV_TIE", true, Some("pi_rev_tie"), now)
+            .await
+            .unwrap();
+        assert!(store.mark_confirmed(creator, "REV_TIE", now).await.unwrap());
+
+        let t1 = now + Duration::from_secs(60);
+        let retry1 = t1 + Duration::from_secs(300);
+        store
+            .mark_reversal_check_failed(creator, "REV_TIE", t1, retry1)
+            .await
+            .unwrap();
+
+        // Exact tie on mark_reversal_checked keeps failure state.
+        store
+            .mark_reversal_checked(creator, "REV_TIE", t1)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .get(creator, "REV_TIE")
+                .await
+                .unwrap()
+                .unwrap()
+                .reversal_failures,
+            1
+        );
+        assert_eq!(
+            store.meta(creator, "REV_TIE").reversal_retry_after,
+            Some(retry1)
+        );
+
+        // Strictly newer clean check clears failure state.
+        let t2 = t1 + Duration::from_secs(10);
+        store
+            .mark_reversal_checked(creator, "REV_TIE", t2)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .get(creator, "REV_TIE")
+                .await
+                .unwrap()
+                .unwrap()
+                .reversal_failures,
+            0
+        );
+        assert_eq!(store.meta(creator, "REV_TIE").reversal_retry_after, None);
+
+        // Stale failure (failed_at < reversal_checked_at) is ignored.
+        store
+            .mark_reversal_check_failed(
+                creator,
+                "REV_TIE",
+                t2 - Duration::from_secs(1),
+                t2 + Duration::from_secs(600),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .get(creator, "REV_TIE")
+                .await
+                .unwrap()
+                .unwrap()
+                .reversal_failures,
+            0
+        );
+        assert_eq!(store.meta(creator, "REV_TIE").reversal_retry_after, None);
+
+        // Exact tie in reverse order (failed_at == reversal_checked_at) applies failure.
+        let retry2 = t2 + Duration::from_secs(60);
+        store
+            .mark_reversal_check_failed(creator, "REV_TIE", t2, retry2)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .get(creator, "REV_TIE")
+                .await
+                .unwrap()
+                .unwrap()
+                .reversal_failures,
+            1
+        );
+        assert_eq!(
+            store.meta(creator, "REV_TIE").reversal_retry_after,
+            Some(retry2)
+        );
     }
 }

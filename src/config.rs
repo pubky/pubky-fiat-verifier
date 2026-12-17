@@ -1,12 +1,23 @@
-//! Environment-driven configuration, following the Railway service precedent
-//! (pubky-payment-rails entrypoints, marketplace-service): everything comes
-//! from env vars, secrets never touch disk, live mode is fail-closed.
+//! Environment-driven configuration: everything comes from env vars, secrets
+//! never touch disk, and live mode is fail-closed.
 
 use std::time::Duration;
 
 use ed25519_dalek::VerifyingKey;
 use pubky::PublicKey;
 use url::Url;
+
+/// Default Paykit Server base URL for BTC pass-through when
+/// `FIAT_PAYKIT_SERVER_URL` is unset.
+pub const DEFAULT_PAYKIT_SERVER_URL: &str = "http://127.0.0.1:3001";
+/// Default single-shop checkout return URLs when `FIAT_CHECKOUT_SUCCESS_URL`
+/// or `FIAT_CHECKOUT_CANCEL_URL` is unset.
+pub const DEFAULT_CHECKOUT_SUCCESS_URL: &str = "https://pubky.app/shop?checkout=return";
+pub const DEFAULT_CHECKOUT_CANCEL_URL: &str = "https://pubky.app/shop?checkout=cancel";
+/// Default interval between background reversal checks of one confirmed
+/// payment (12 hours: 2 checks/day over the 180-day window while webhooks
+/// remain immediate).
+pub const DEFAULT_REVERSAL_RECHECK_SECONDS: u64 = 43_200;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -128,7 +139,7 @@ impl Config {
 
         let paykit_server_url = Url::parse(
             &std::env::var("FIAT_PAYKIT_SERVER_URL")
-                .unwrap_or_else(|_| "http://paykit-server.railway.internal:3001".to_owned()),
+                .unwrap_or_else(|_| DEFAULT_PAYKIT_SERVER_URL.to_owned()),
         )
         .map_err(|error| ConfigError::Invalid("FIAT_PAYKIT_SERVER_URL", error.to_string()))?;
         if !matches!(paykit_server_url.scheme(), "http" | "https") {
@@ -227,7 +238,11 @@ impl Config {
             u32::try_from(parse_u64("FIAT_SYNTHESIZED_CONFIRMATIONS", 1)?).map_err(|_| {
                 ConfigError::Invalid("FIAT_SYNTHESIZED_CONFIRMATIONS", "too large".into())
             })?;
-        let poll_interval = Duration::from_secs(parse_u64("FIAT_POLL_INTERVAL_SECONDS", 60)?);
+        let poll_interval_seconds = positive(
+            "FIAT_POLL_INTERVAL_SECONDS",
+            parse_u64("FIAT_POLL_INTERVAL_SECONDS", 60)?,
+        )?;
+        let poll_interval = Duration::from_secs(poll_interval_seconds);
         let reversal_watch_days = parse_u64("FIAT_REVERSAL_WATCH_DAYS", 180)?;
         if reversal_watch_days == 0 || reversal_watch_days > 3650 {
             return Err(ConfigError::Invalid(
@@ -235,13 +250,15 @@ impl Config {
                 "must be between 1 and 3650".to_owned(),
             ));
         }
-        let reversal_recheck_seconds = parse_u64("FIAT_REVERSAL_RECHECK_SECONDS", 3600)?;
-        if reversal_recheck_seconds == 0 {
-            return Err(ConfigError::Invalid(
+        let reversal_watch_seconds = reversal_watch_days * 86_400;
+        let reversal_recheck_interval = reversal_recheck_interval(
+            parse_u64(
                 "FIAT_REVERSAL_RECHECK_SECONDS",
-                "must be positive".to_owned(),
-            ));
-        }
+                DEFAULT_REVERSAL_RECHECK_SECONDS,
+            )?,
+            reversal_watch_seconds,
+            poll_interval_seconds,
+        )?;
 
         let allowed_assets = std::env::var("FIAT_ALLOWED_ASSETS")
             .unwrap_or_else(|_| "USD".to_owned())
@@ -259,9 +276,9 @@ impl Config {
         }
 
         let checkout_success_url = std::env::var("FIAT_CHECKOUT_SUCCESS_URL")
-            .unwrap_or_else(|_| "https://staging.pubky.app/marketplace?checkout=return".to_owned());
+            .unwrap_or_else(|_| DEFAULT_CHECKOUT_SUCCESS_URL.to_owned());
         let checkout_cancel_url = std::env::var("FIAT_CHECKOUT_CANCEL_URL")
-            .unwrap_or_else(|_| "https://staging.pubky.app/marketplace?checkout=cancel".to_owned());
+            .unwrap_or_else(|_| DEFAULT_CHECKOUT_CANCEL_URL.to_owned());
 
         let buyer_return_origins =
             parse_origin_list(&std::env::var("BUYER_RETURN_ORIGINS").unwrap_or_default())?;
@@ -277,8 +294,8 @@ impl Config {
             settlement_delay,
             synthesized_confirmations,
             poll_interval,
-            reversal_watch_window: Duration::from_secs(reversal_watch_days * 86_400),
-            reversal_recheck_interval: Duration::from_secs(reversal_recheck_seconds),
+            reversal_watch_window: Duration::from_secs(reversal_watch_seconds),
+            reversal_recheck_interval,
             allowed_assets,
             checkout_success_url,
             checkout_cancel_url,
@@ -424,6 +441,49 @@ fn checkout_lookup_wait(millis: u64) -> Result<Duration, ConfigError> {
     Ok(Duration::from_millis(millis))
 }
 
+/// Bounds `FIAT_REVERSAL_RECHECK_SECONDS` so
+/// `recheck_interval + poll_interval <= watch_window`. `mark_confirmed` sets
+/// `reversal_checked_at = confirmed_at`, so leaving at least one full worker
+/// poll interval before watch expiry ensures a periodic worker schedule hits
+/// `[confirmed_at + recheck_interval, confirmed_at + watch_window]` regardless
+/// of tick phase (and also keeps timestamp subtraction overflow-free).
+pub(crate) fn reversal_recheck_interval(
+    seconds: u64,
+    watch_window_seconds: u64,
+    poll_interval_seconds: u64,
+) -> Result<Duration, ConfigError> {
+    if seconds == 0 {
+        return Err(ConfigError::Invalid(
+            "FIAT_REVERSAL_RECHECK_SECONDS",
+            "must be positive".to_owned(),
+        ));
+    }
+    if poll_interval_seconds == 0 {
+        return Err(ConfigError::Invalid(
+            "FIAT_POLL_INTERVAL_SECONDS",
+            "must be positive".to_owned(),
+        ));
+    }
+    let max_recheck_seconds = watch_window_seconds.saturating_sub(poll_interval_seconds);
+    if max_recheck_seconds == 0 {
+        return Err(ConfigError::Invalid(
+            "FIAT_REVERSAL_RECHECK_SECONDS",
+            format!(
+                "FIAT_POLL_INTERVAL_SECONDS ({poll_interval_seconds}s) must be less than FIAT_REVERSAL_WATCH_DAYS ({watch_window_seconds}s)"
+            ),
+        ));
+    }
+    if seconds > max_recheck_seconds {
+        return Err(ConfigError::Invalid(
+            "FIAT_REVERSAL_RECHECK_SECONDS",
+            format!(
+                "must be at most FIAT_REVERSAL_WATCH_DAYS - FIAT_POLL_INTERVAL_SECONDS ({max_recheck_seconds}s)"
+            ),
+        ));
+    }
+    Ok(Duration::from_secs(seconds))
+}
+
 /// A zero pull rate or burst would silently stop status pulls, and with them
 /// every `confirmed` answer.
 fn positive(name: &'static str, value: u64) -> Result<u64, ConfigError> {
@@ -544,5 +604,44 @@ mod tests {
             parse_return_origin("https://shop.pubky.app.evil.com").as_deref(),
             Some("https://shop.pubky.app.evil.com")
         );
+    }
+
+    #[test]
+    fn defaults_are_host_neutral_and_paced_for_reversal_watch() {
+        assert_eq!(DEFAULT_PAYKIT_SERVER_URL, "http://127.0.0.1:3001");
+        assert!(!DEFAULT_PAYKIT_SERVER_URL.contains("railway.internal"));
+        assert_eq!(
+            DEFAULT_CHECKOUT_SUCCESS_URL,
+            "https://pubky.app/shop?checkout=return"
+        );
+        assert_eq!(
+            DEFAULT_CHECKOUT_CANCEL_URL,
+            "https://pubky.app/shop?checkout=cancel"
+        );
+        assert_eq!(DEFAULT_REVERSAL_RECHECK_SECONDS, 43_200);
+    }
+
+    #[test]
+    fn reversal_recheck_interval_is_bounded_by_watch_window() {
+        let day = 86_400;
+        let poll = 60;
+        assert_eq!(
+            reversal_recheck_interval(43_200, 180 * day, poll).unwrap(),
+            Duration::from_secs(43_200)
+        );
+        // Maximum accepted interval leaves one full poll interval before watch expiry.
+        assert_eq!(
+            reversal_recheck_interval(day - poll, day, poll).unwrap(),
+            Duration::from_secs(day - poll)
+        );
+        assert!(reversal_recheck_interval(0, 180 * day, poll).is_err());
+        assert!(reversal_recheck_interval(day - poll + 1, day, poll).is_err());
+        assert!(reversal_recheck_interval(day - 1, day, poll).is_err());
+        assert!(reversal_recheck_interval(day, day, poll).is_err());
+        assert!(reversal_recheck_interval(day + 1, day, poll).is_err());
+        assert!(reversal_recheck_interval(1, day, day).is_err());
+        assert!(reversal_recheck_interval(1, day, u64::MAX).is_err());
+        assert!(reversal_recheck_interval(43_200, 180 * day, 0).is_err());
+        assert!(reversal_recheck_interval(u64::MAX, 180 * day, poll).is_err());
     }
 }

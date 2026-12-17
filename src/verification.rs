@@ -87,12 +87,37 @@ pub fn bound_processor(correlation: &Correlation) -> Option<ProcessorKind> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnpaidState {
+    /// The processor affirmatively confirmed the session/order can no longer
+    /// settle (for example an expired Stripe Checkout Session with `unpaid` or
+    /// `no_payment_required`, a failed charge on a closed Stripe session, a
+    /// `VOIDED` PayPal order with no pending or unrecognized captures, or a
+    /// `COMPLETED` PayPal order whose captures are all terminally `DECLINED`
+    /// or `FAILED`).
+    Terminal,
+    /// PayPal returned `CREATED`, `SAVED`, or `PAYER_ACTION_REQUIRED` with no
+    /// captures. PayPal does not auto-void unapproved orders after their
+    /// approval window (default 3 hours, configurable up to 72 hours per
+    /// merchant), so the worker keeps polling these rows in the aged tail
+    /// until the full 72-hour maximum merchant approval window plus grace has
+    /// elapsed, then retires them as verified unpaid. Carries PayPal's
+    /// authoritative `create_time` when present on the order response.
+    Unapproved {
+        order_created_at: Option<OffsetDateTime>,
+    },
+    /// Open, async-pending, pending-capture, or unrecognized unpaid state
+    /// that may still settle or cannot safely be declared unpaid. Never
+    /// retires in the aged tail; reaches the 30-day horizon alert if unresolved.
+    Pending,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PullOutcome {
     /// The processor's read API says paid; carries the amount check.
-    Paid {
-        amount_matched: bool,
-    },
-    Unpaid,
+    Paid { amount_matched: bool },
+    /// The processor answered and payment has not settled; see `UnpaidState`
+    /// for whether the worker may retire the row as verified unpaid.
+    Unpaid(UnpaidState),
     /// The processor reports the payment refunded (fully or partially) or
     /// disputed; the row has been marked reversed.
     Reversed,
@@ -125,11 +150,23 @@ pub async fn apply_reversal(
             processor,
             payment_reference,
             "ALERT fiat payment reversed after confirmation; entitlement may already be \
-             released, route to the marketplace dispute flow"
+             released, inspect processor dashboard and handle manually"
         ),
         ReversalOutcome::Unchanged => {}
     }
     Ok(outcome)
+}
+
+/// Outcome of a processor pull together with its start and completion times.
+/// `started_at` precedes the processor read (so settlement-delay confirmation
+/// verifies the read started after the delay elapsed), while `observed_at` is
+/// sampled after the pull completes (so slow pulls never backdate `paid_at`,
+/// reversals, `last_polled_at`, or retry backoffs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PullObservation {
+    pub outcome: PullOutcome,
+    pub started_at: OffsetDateTime,
+    pub observed_at: OffsetDateTime,
 }
 
 /// Pulls the correlation's session/order from its bound processor and
@@ -140,34 +177,78 @@ pub async fn pull_and_apply(
     correlation: &Correlation,
     now: OffsetDateTime,
 ) -> PullOutcome {
+    pull_and_apply_with_clock(store, processors, correlation, &mut || now)
+        .await
+        .outcome
+}
+
+/// Like `pull_and_apply`, but samples `clock()` before and after the processor
+/// pull so callers can gate settlement-delay confirmation on `started_at`
+/// while using post-pull `observed_at` for writes and retry deadlines.
+pub async fn pull_and_apply_with_clock(
+    store: &Arc<dyn CorrelationStore>,
+    processors: &Processors,
+    correlation: &Correlation,
+    clock: &mut impl FnMut() -> OffsetDateTime,
+) -> PullObservation {
+    let started_at = clock();
     let Some(kind) = bound_processor(correlation) else {
-        return PullOutcome::Unpaid;
+        return PullObservation {
+            outcome: PullOutcome::Unpaid(UnpaidState::Pending),
+            started_at,
+            observed_at: started_at,
+        };
     };
     let pulled = match kind {
         ProcessorKind::Stripe => match processors.stripe.as_ref() {
             Some(stripe) => pull_stripe(stripe, correlation).await,
-            None => return PullOutcome::Unavailable,
+            None => {
+                return PullObservation {
+                    outcome: PullOutcome::Unavailable,
+                    started_at,
+                    observed_at: started_at,
+                };
+            }
         },
         ProcessorKind::Paypal => match processors.paypal.as_ref() {
             Some(paypal) => pull_paypal(paypal, correlation).await,
-            None => return PullOutcome::Unavailable,
+            None => {
+                return PullObservation {
+                    outcome: PullOutcome::Unavailable,
+                    started_at,
+                    observed_at: started_at,
+                };
+            }
         },
     };
+    let observed_at = clock();
     let (amount_matched, payment_reference) = match pulled {
         Pulled::Paid {
             amount_matched,
             payment_reference,
         } => (amount_matched, payment_reference),
-        Pulled::Unpaid => return PullOutcome::Unpaid,
-        Pulled::Unavailable => return PullOutcome::Unavailable,
+        Pulled::Unpaid(state) => {
+            return PullObservation {
+                outcome: PullOutcome::Unpaid(state),
+                started_at,
+                observed_at,
+            };
+        }
+        Pulled::Unavailable => {
+            return PullObservation {
+                outcome: PullOutcome::Unavailable,
+                started_at,
+                observed_at,
+            };
+        }
         Pulled::Reversed { payment_reference } => {
-            return match apply_reversal(
+            let outcome = match apply_reversal(
                 store,
                 &correlation.creator,
                 &correlation.bundle_id,
                 kind.as_str(),
                 payment_reference.as_deref(),
-                now,
+                observed_at,
             )
             .await
             {
@@ -176,6 +257,11 @@ pub async fn pull_and_apply(
                     tracing::error!(%error, "failed to persist reversal");
                     PullOutcome::Unavailable
                 }
+            };
+            return PullObservation {
+                outcome,
+                started_at,
+                observed_at,
             };
         }
     };
@@ -196,12 +282,16 @@ pub async fn pull_and_apply(
                 &correlation.bundle_id,
                 amount_matched,
                 payment_reference.as_deref(),
-                now,
+                observed_at,
             )
             .await
         {
             tracing::error!(%error, "failed to persist paid observation");
-            return PullOutcome::Unavailable;
+            return PullObservation {
+                outcome: PullOutcome::Unavailable,
+                started_at,
+                observed_at,
+            };
         }
         tracing::info!(
             creator = %correlation.creator,
@@ -211,7 +301,11 @@ pub async fn pull_and_apply(
             "fiat payment detected (verified by API pull)"
         );
     }
-    PullOutcome::Paid { amount_matched }
+    PullObservation {
+        outcome: PullOutcome::Paid { amount_matched },
+        started_at,
+        observed_at,
+    }
 }
 
 enum Pulled {
@@ -221,7 +315,7 @@ enum Pulled {
         /// Stripe payment intent id, PayPal capture id.
         payment_reference: Option<String>,
     },
-    Unpaid,
+    Unpaid(UnpaidState),
     Reversed {
         payment_reference: Option<String>,
     },
@@ -230,7 +324,7 @@ enum Pulled {
 
 async fn pull_stripe(stripe: &StripeProcessor, correlation: &Correlation) -> Pulled {
     let Some(session_id) = correlation.session_id.as_deref() else {
-        return Pulled::Unpaid;
+        return Pulled::Unpaid(UnpaidState::Pending);
     };
     let session = match stripe.retrieve_session(session_id).await {
         Ok(session) => session,
@@ -240,7 +334,58 @@ async fn pull_stripe(stripe: &StripeProcessor, correlation: &Correlation) -> Pul
         }
     };
     if session.payment_status.as_deref() != Some("paid") {
-        return Pulled::Unpaid;
+        // An expired session paired with an explicitly unpaid `payment_status`
+        // affirmatively confirms no payment. Unknown or missing `payment_status`
+        // fails safe as non-terminal pending.
+        if session.status.as_deref() == Some("expired")
+            && matches!(
+                session.payment_status.as_deref(),
+                Some("unpaid" | "no_payment_required")
+            )
+        {
+            return Pulled::Unpaid(UnpaidState::Terminal);
+        }
+        // Delayed payment methods (for example bank debits) move Checkout to
+        // `status == "complete"` with `payment_status == "unpaid"` while in
+        // flight and leave `payment_status == "unpaid"` if the debit fails.
+        // Inspect the PaymentIntent's latest charge so a failed charge retires
+        // as terminally unpaid rather than lingering to the 30-day alert.
+        if session.status.as_deref() == Some("complete")
+            && session.payment_status.as_deref() == Some("unpaid")
+        {
+            if let Some(payment_intent_id) = session.payment_intent.as_deref() {
+                let intent = match stripe.retrieve_payment_intent(payment_intent_id).await {
+                    Ok(intent) => intent,
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            payment_intent_id,
+                            "stripe payment intent pull failed for unpaid complete session"
+                        );
+                        return Pulled::Unavailable;
+                    }
+                };
+                if let Some(charge) = intent.latest_charge {
+                    if charge.is_reversed() {
+                        tracing::warn!(
+                            payment_intent_id,
+                            charge_id = charge.id.as_deref(),
+                            refunded = charge.refunded,
+                            amount_refunded = charge.amount_refunded,
+                            disputed = charge.disputed,
+                            "stripe pull shows a refund or dispute"
+                        );
+                        return Pulled::Reversed {
+                            payment_reference: Some(intent.id),
+                        };
+                    }
+                    if charge.status.as_deref() == Some("failed") {
+                        return Pulled::Unpaid(UnpaidState::Terminal);
+                    }
+                }
+            }
+        }
+        return Pulled::Unpaid(UnpaidState::Pending);
     }
     // `payment_status` stays `paid` through refunds and disputes: only the
     // charge shows them, so a paid session without a readable charge holds.
@@ -276,7 +421,16 @@ async fn pull_stripe(stripe: &StripeProcessor, correlation: &Correlation) -> Pul
         };
     }
     if charge.status.as_deref() != Some("succeeded") {
-        return Pulled::Unpaid;
+        // A pending charge can still clear; only a failed charge on a closed
+        // (expired or complete) checkout session is terminal non-payable.
+        let state = if charge.status.as_deref() == Some("failed")
+            && matches!(session.status.as_deref(), Some("expired" | "complete"))
+        {
+            UnpaidState::Terminal
+        } else {
+            UnpaidState::Pending
+        };
+        return Pulled::Unpaid(state);
     }
     let amount_matched = session.amount_total == Some(correlation.amount_minor)
         && session
@@ -291,7 +445,7 @@ async fn pull_stripe(stripe: &StripeProcessor, correlation: &Correlation) -> Pul
 
 async fn pull_paypal(paypal: &PaypalProcessor, correlation: &Correlation) -> Pulled {
     let Some(order_id) = correlation.session_id.as_deref() else {
-        return Pulled::Unpaid;
+        return Pulled::Unpaid(UnpaidState::Pending);
     };
     let order = match paypal.retrieve_order(order_id).await {
         Ok(order) => order,
@@ -320,7 +474,43 @@ async fn pull_paypal(paypal: &PaypalProcessor, correlation: &Correlation) -> Pul
                 }
             }
         }
-        _ => return Pulled::Unpaid,
+        Some("VOIDED") => {
+            if let Some(capture) = order.reversed_capture() {
+                return Pulled::Reversed {
+                    payment_reference: Some(capture.id.clone()),
+                };
+            }
+            let state = if !order.has_any_capture() || order.has_only_terminal_failed_captures() {
+                UnpaidState::Terminal
+            } else {
+                UnpaidState::Pending
+            };
+            return Pulled::Unpaid(state);
+        }
+        // PayPal does not auto-void unapproved orders after their approval
+        // window (default 3 hours, configurable up to 72 hours per merchant).
+        // Capture-free unapproved orders stay non-terminal in the aged tail
+        // until the full 72-hour merchant approval window plus grace elapses,
+        // then retire as verified unpaid. Any capture present fails safe as
+        // pending.
+        Some("CREATED" | "SAVED" | "PAYER_ACTION_REQUIRED") => {
+            if let Some(capture) = order.reversed_capture() {
+                return Pulled::Reversed {
+                    payment_reference: Some(capture.id.clone()),
+                };
+            }
+            let state = if order.has_any_capture() {
+                UnpaidState::Pending
+            } else {
+                let order_created_at = order
+                    .created_at_unix()
+                    .and_then(|ts| OffsetDateTime::from_unix_timestamp(ts).ok());
+                UnpaidState::Unapproved { order_created_at }
+            };
+            return Pulled::Unpaid(state);
+        }
+        // Unknown or missing status fails safe as non-terminal pending.
+        _ => return Pulled::Unpaid(UnpaidState::Pending),
     };
     if let Some(capture) = order.reversed_capture() {
         tracing::warn!(
@@ -336,7 +526,12 @@ async fn pull_paypal(paypal: &PaypalProcessor, correlation: &Correlation) -> Pul
     // Order COMPLETED alone is not payment: the capture object's own status
     // must be COMPLETED (design §3.3.3).
     let Some(capture) = order.completed_capture() else {
-        return Pulled::Unpaid;
+        let state = if !order.has_pending_capture() && order.has_only_terminal_failed_captures() {
+            UnpaidState::Terminal
+        } else {
+            UnpaidState::Pending
+        };
+        return Pulled::Unpaid(state);
     };
     // An open dispute leaves the capture COMPLETED; only the Disputes API
     // shows it.

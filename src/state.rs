@@ -91,6 +91,8 @@ mod tests {
             payment_intent: None,
             amount_matched: matches!(state, CorrelationState::Paid | CorrelationState::Confirmed),
             paid_at,
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            reversal_failures: 0,
         }
     }
 

@@ -42,6 +42,10 @@ pub struct CheckoutSession {
     pub id: String,
     /// Hosted checkout URL; present while the session is open.
     pub url: Option<String>,
+    /// `open` | `complete` | `expired`. Together with `payment_status`,
+    /// distinguishes a terminally expired unpaid session from an open or
+    /// async-pending (`status: complete`, `payment_status: unpaid`) session.
+    pub status: Option<String>,
     /// `paid` | `unpaid` | `no_payment_required`. THE payment fact —
     /// `status: complete` alone is not payment.
     pub payment_status: Option<String>,
@@ -394,6 +398,26 @@ mod tests {
             "payment_intent": "pi_1",
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn checkout_session_deserializes_status_and_payment_status() {
+        let complete_async: CheckoutSession = serde_json::from_value(serde_json::json!({
+            "id": "cs_1",
+            "status": "complete",
+            "payment_status": "unpaid"
+        }))
+        .unwrap();
+        assert_eq!(complete_async.status.as_deref(), Some("complete"));
+        assert_eq!(complete_async.payment_status.as_deref(), Some("unpaid"));
+
+        let expired: CheckoutSession = serde_json::from_value(serde_json::json!({
+            "id": "cs_2",
+            "status": "expired",
+            "payment_status": "unpaid"
+        }))
+        .unwrap();
+        assert_eq!(expired.status.as_deref(), Some("expired"));
     }
 
     #[test]
