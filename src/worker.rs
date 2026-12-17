@@ -25,7 +25,7 @@ use time::OffsetDateTime;
 use crate::store::{
     Correlation, CorrelationState, CorrelationStore, OpenPollWindow, REVERSAL_CHECK_BATCH_LIMIT,
 };
-use crate::verification::{pull_and_apply, Processors, PullOutcome, UnpaidState};
+use crate::verification::{pull_and_apply_with_clock, Processors, PullOutcome, UnpaidState};
 
 /// Grace period after `checkout_expires_at` during which an unpaid `created`
 /// checkout stays in the active slow-poll pool (covers late async settlement
@@ -135,28 +135,18 @@ pub async fn run(
 ) {
     let mut ticker = tokio::time::interval(poll_interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut clock = OffsetDateTime::now_utc;
     loop {
         ticker.tick().await;
-        poll_open(
-            &store,
-            &processors,
-            settlement_delay,
-            OffsetDateTime::now_utc(),
-        )
-        .await;
-        watch_confirmed(
-            &store,
-            &processors,
-            reversal_watch,
-            OffsetDateTime::now_utc(),
-        )
-        .await;
+        poll_open(&store, &processors, settlement_delay, &mut clock).await;
+        watch_confirmed(&store, &processors, reversal_watch, &mut clock).await;
     }
 }
 
 /// One deterministic poll pass at `now` for tests: open correlations first,
-/// then the reversal watch. Production `run()` refreshes `now_utc()` between
-/// phases so slow open-poll timeouts cannot expire the initial reversal backoff.
+/// then the reversal watch. Production `run()` samples `now_utc()` per
+/// selection phase and after each processor pull so slow earlier pulls never
+/// backdate `paid_at` or consume reversal retry backoffs.
 #[cfg(test)]
 pub async fn tick(
     store: &Arc<dyn CorrelationStore>,
@@ -165,8 +155,21 @@ pub async fn tick(
     reversal_watch: ReversalWatch,
     now: OffsetDateTime,
 ) {
-    poll_open(store, processors, settlement_delay, now).await;
-    watch_confirmed(store, processors, reversal_watch, now).await;
+    tick_with_clock(store, processors, settlement_delay, reversal_watch, || now).await;
+}
+
+/// One poll pass driven by a caller-supplied clock (for tests that advance the
+/// clock between individual processor pulls).
+#[cfg(test)]
+pub async fn tick_with_clock(
+    store: &Arc<dyn CorrelationStore>,
+    processors: &Processors,
+    settlement_delay: Duration,
+    reversal_watch: ReversalWatch,
+    mut clock: impl FnMut() -> OffsetDateTime,
+) {
+    poll_open(store, processors, settlement_delay, &mut clock).await;
+    watch_confirmed(store, processors, reversal_watch, &mut clock).await;
 }
 
 async fn process_open_row(
@@ -174,10 +177,11 @@ async fn process_open_row(
     processors: &Processors,
     correlation: &Correlation,
     settlement_delay: Duration,
-    now: OffsetDateTime,
+    clock: &mut impl FnMut() -> OffsetDateTime,
     aged_post_grace: bool,
 ) -> PullOutcome {
-    let outcome = pull_and_apply(store, processors, correlation, now).await;
+    let (outcome, observed_at) =
+        pull_and_apply_with_clock(store, processors, correlation, clock).await;
     let mut still_open = true;
     match outcome {
         PullOutcome::Reversed => {
@@ -186,16 +190,20 @@ async fn process_open_row(
         PullOutcome::Paid {
             amount_matched: true,
         } => {
-            // Re-read: pull_and_apply may have just set paid_at.
+            // Re-read: pull_and_apply_with_clock may have just set paid_at.
             if let Ok(Some(refreshed)) = store
                 .get(&correlation.creator, &correlation.bundle_id)
                 .await
             {
                 if refreshed.state == CorrelationState::Paid {
                     if let Some(paid_at) = refreshed.paid_at {
-                        if now >= paid_at + settlement_delay {
+                        if observed_at >= paid_at + settlement_delay {
                             match store
-                                .mark_confirmed(&refreshed.creator, &refreshed.bundle_id, now)
+                                .mark_confirmed(
+                                    &refreshed.creator,
+                                    &refreshed.bundle_id,
+                                    observed_at,
+                                )
                                 .await
                             {
                                 Ok(true) => {
@@ -247,7 +255,7 @@ async fn process_open_row(
                     &correlation.bundle_id,
                     session_id,
                     correlation.state,
-                    now,
+                    observed_at,
                     verified_unpaid,
                 )
                 .await
@@ -263,11 +271,14 @@ async fn poll_open(
     store: &Arc<dyn CorrelationStore>,
     processors: &Processors,
     settlement_delay: Duration,
-    now: OffsetDateTime,
+    clock: &mut impl FnMut() -> OffsetDateTime,
 ) {
-    let window = open_poll_window(now);
+    let active_window = open_poll_window(clock());
     match store
-        .open_fiat_correlations(window.expired_before_unix, window.legacy_created_after)
+        .open_fiat_correlations(
+            active_window.expired_before_unix,
+            active_window.legacy_created_after,
+        )
         .await
     {
         Ok(open) => {
@@ -277,7 +288,7 @@ async fn poll_open(
                     processors,
                     &correlation,
                     settlement_delay,
-                    now,
+                    clock,
                     false,
                 )
                 .await;
@@ -288,12 +299,22 @@ async fn poll_open(
         }
     }
 
-    match store.aged_unverified_created_correlations(window).await {
+    let aged_window = open_poll_window(clock());
+    match store
+        .aged_unverified_created_correlations(aged_window)
+        .await
+    {
         Ok(aged) => {
             for correlation in aged {
-                let _ =
-                    process_open_row(store, processors, &correlation, settlement_delay, now, true)
-                        .await;
+                let _ = process_open_row(
+                    store,
+                    processors,
+                    &correlation,
+                    settlement_delay,
+                    clock,
+                    true,
+                )
+                .await;
             }
         }
         Err(error) => {
@@ -304,7 +325,12 @@ async fn poll_open(
         }
     }
 
-    match store.alert_expired_unverified_horizon(window, now).await {
+    let alert_now = clock();
+    let alert_window = open_poll_window(alert_now);
+    match store
+        .alert_expired_unverified_horizon(alert_window, alert_now)
+        .await
+    {
         Ok(expired_unverified) => {
             for correlation in expired_unverified {
                 tracing::error!(
@@ -330,13 +356,14 @@ async fn watch_confirmed(
     store: &Arc<dyn CorrelationStore>,
     processors: &Processors,
     reversal_watch: ReversalWatch,
-    now: OffsetDateTime,
+    clock: &mut impl FnMut() -> OffsetDateTime,
 ) {
+    let selection_now = clock();
     let due = match store
         .confirmed_due_for_reversal_check(
-            checked_sub_duration(now, reversal_watch.window),
-            checked_sub_duration(now, reversal_watch.recheck_interval),
-            now,
+            checked_sub_duration(selection_now, reversal_watch.window),
+            checked_sub_duration(selection_now, reversal_watch.recheck_interval),
+            selection_now,
         )
         .await
     {
@@ -354,7 +381,9 @@ async fn watch_confirmed(
         );
     }
     for correlation in due {
-        match pull_and_apply(store, processors, &correlation, now).await {
+        let (outcome, observed_at) =
+            pull_and_apply_with_clock(store, processors, &correlation, clock).await;
+        match outcome {
             PullOutcome::Unavailable => {
                 let next_failures = correlation.reversal_failures.saturating_add(1);
                 let backoff = reversal_failure_backoff(
@@ -362,12 +391,12 @@ async fn watch_confirmed(
                     reversal_watch.failure_backoff_base,
                     reversal_watch.failure_backoff_max,
                 );
-                let retry_after = checked_add_duration(now, backoff).unwrap_or(now);
+                let retry_after = checked_add_duration(observed_at, backoff).unwrap_or(observed_at);
                 if let Err(error) = store
                     .mark_reversal_check_failed(
                         &correlation.creator,
                         &correlation.bundle_id,
-                        now,
+                        observed_at,
                         retry_after,
                     )
                     .await
@@ -387,7 +416,11 @@ async fn watch_confirmed(
             PullOutcome::Reversed => {}
             PullOutcome::Paid { .. } | PullOutcome::Unpaid(_) => {
                 if let Err(error) = store
-                    .mark_reversal_checked(&correlation.creator, &correlation.bundle_id, now)
+                    .mark_reversal_checked(
+                        &correlation.creator,
+                        &correlation.bundle_id,
+                        observed_at,
+                    )
                     .await
                 {
                     tracing::error!(%error, "poll worker failed to record a reversal check");

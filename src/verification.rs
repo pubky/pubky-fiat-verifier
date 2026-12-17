@@ -160,34 +160,50 @@ pub async fn pull_and_apply(
     correlation: &Correlation,
     now: OffsetDateTime,
 ) -> PullOutcome {
+    pull_and_apply_with_clock(store, processors, correlation, &mut || now)
+        .await
+        .0
+}
+
+/// Like `pull_and_apply`, but samples `clock()` after the processor pull
+/// completes so slow earlier or in-flight pulls never backdate `paid_at`,
+/// reversals, or follow-up worker timestamps. Returns the outcome along with
+/// the post-pull observation timestamp.
+pub async fn pull_and_apply_with_clock(
+    store: &Arc<dyn CorrelationStore>,
+    processors: &Processors,
+    correlation: &Correlation,
+    clock: &mut impl FnMut() -> OffsetDateTime,
+) -> (PullOutcome, OffsetDateTime) {
     let Some(kind) = bound_processor(correlation) else {
-        return PullOutcome::Unpaid(UnpaidState::Pending);
+        return (PullOutcome::Unpaid(UnpaidState::Pending), clock());
     };
     let pulled = match kind {
         ProcessorKind::Stripe => match processors.stripe.as_ref() {
             Some(stripe) => pull_stripe(stripe, correlation).await,
-            None => return PullOutcome::Unavailable,
+            None => return (PullOutcome::Unavailable, clock()),
         },
         ProcessorKind::Paypal => match processors.paypal.as_ref() {
             Some(paypal) => pull_paypal(paypal, correlation).await,
-            None => return PullOutcome::Unavailable,
+            None => return (PullOutcome::Unavailable, clock()),
         },
     };
+    let observed_at = clock();
     let (amount_matched, payment_reference) = match pulled {
         Pulled::Paid {
             amount_matched,
             payment_reference,
         } => (amount_matched, payment_reference),
-        Pulled::Unpaid(state) => return PullOutcome::Unpaid(state),
-        Pulled::Unavailable => return PullOutcome::Unavailable,
+        Pulled::Unpaid(state) => return (PullOutcome::Unpaid(state), observed_at),
+        Pulled::Unavailable => return (PullOutcome::Unavailable, observed_at),
         Pulled::Reversed { payment_reference } => {
-            return match apply_reversal(
+            let outcome = match apply_reversal(
                 store,
                 &correlation.creator,
                 &correlation.bundle_id,
                 kind.as_str(),
                 payment_reference.as_deref(),
-                now,
+                observed_at,
             )
             .await
             {
@@ -197,6 +213,7 @@ pub async fn pull_and_apply(
                     PullOutcome::Unavailable
                 }
             };
+            return (outcome, observed_at);
         }
     };
     if !amount_matched {
@@ -216,12 +233,12 @@ pub async fn pull_and_apply(
                 &correlation.bundle_id,
                 amount_matched,
                 payment_reference.as_deref(),
-                now,
+                observed_at,
             )
             .await
         {
             tracing::error!(%error, "failed to persist paid observation");
-            return PullOutcome::Unavailable;
+            return (PullOutcome::Unavailable, observed_at);
         }
         tracing::info!(
             creator = %correlation.creator,
@@ -231,7 +248,7 @@ pub async fn pull_and_apply(
             "fiat payment detected (verified by API pull)"
         );
     }
-    PullOutcome::Paid { amount_matched }
+    (PullOutcome::Paid { amount_matched }, observed_at)
 }
 
 enum Pulled {
@@ -260,20 +277,58 @@ async fn pull_stripe(stripe: &StripeProcessor, correlation: &Correlation) -> Pul
         }
     };
     if session.payment_status.as_deref() != Some("paid") {
-        // Only `status == "expired"` paired with an explicitly unpaid
-        // `payment_status` affirmatively confirms no payment (async methods
-        // can report `status == "complete"` while `payment_status == "unpaid"`,
-        // and unknown or missing `payment_status` fails safe as non-terminal).
-        let state = if session.status.as_deref() == Some("expired")
+        // An expired session paired with an explicitly unpaid `payment_status`
+        // affirmatively confirms no payment. Unknown or missing `payment_status`
+        // fails safe as non-terminal pending.
+        if session.status.as_deref() == Some("expired")
             && matches!(
                 session.payment_status.as_deref(),
                 Some("unpaid" | "no_payment_required")
-            ) {
-            UnpaidState::Terminal
-        } else {
-            UnpaidState::Pending
-        };
-        return Pulled::Unpaid(state);
+            )
+        {
+            return Pulled::Unpaid(UnpaidState::Terminal);
+        }
+        // Delayed payment methods (for example bank debits) move Checkout to
+        // `status == "complete"` with `payment_status == "unpaid"` while in
+        // flight and leave `payment_status == "unpaid"` if the debit fails.
+        // Inspect the PaymentIntent's latest charge so a failed charge retires
+        // as terminally unpaid rather than lingering to the 30-day alert.
+        if session.status.as_deref() == Some("complete")
+            && session.payment_status.as_deref() == Some("unpaid")
+        {
+            if let Some(payment_intent_id) = session.payment_intent.as_deref() {
+                let intent = match stripe.retrieve_payment_intent(payment_intent_id).await {
+                    Ok(intent) => intent,
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            payment_intent_id,
+                            "stripe payment intent pull failed for unpaid complete session"
+                        );
+                        return Pulled::Unavailable;
+                    }
+                };
+                if let Some(charge) = intent.latest_charge {
+                    if charge.is_reversed() {
+                        tracing::warn!(
+                            payment_intent_id,
+                            charge_id = charge.id.as_deref(),
+                            refunded = charge.refunded,
+                            amount_refunded = charge.amount_refunded,
+                            disputed = charge.disputed,
+                            "stripe pull shows a refund or dispute"
+                        );
+                        return Pulled::Reversed {
+                            payment_reference: Some(intent.id),
+                        };
+                    }
+                    if charge.status.as_deref() == Some("failed") {
+                        return Pulled::Unpaid(UnpaidState::Terminal);
+                    }
+                }
+            }
+        }
+        return Pulled::Unpaid(UnpaidState::Pending);
     }
     // `payment_status` stays `paid` through refunds and disputes: only the
     // charge shows them, so a paid session without a readable charge holds.

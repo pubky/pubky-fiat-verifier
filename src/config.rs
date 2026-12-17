@@ -436,9 +436,11 @@ fn checkout_lookup_wait(millis: u64) -> Result<Duration, ConfigError> {
     Ok(Duration::from_millis(millis))
 }
 
-/// Bounds `FIAT_REVERSAL_RECHECK_SECONDS` to `[1, watch_window_seconds]` so
-/// timestamp subtraction in the reversal watch can never overflow or disable
-/// checks inside the configured watch window.
+/// Bounds `FIAT_REVERSAL_RECHECK_SECONDS` to `[1, watch_window_seconds)` so
+/// timestamp subtraction in the reversal watch can never overflow and every
+/// confirmed payment stays eligible for at least one reversal check inside the
+/// configured watch window (`mark_confirmed` sets `reversal_checked_at =
+/// confirmed_at`, so equality would match only at the exact expiry instant).
 fn reversal_recheck_interval(
     seconds: u64,
     watch_window_seconds: u64,
@@ -449,10 +451,12 @@ fn reversal_recheck_interval(
             "must be positive".to_owned(),
         ));
     }
-    if seconds > watch_window_seconds {
+    if seconds >= watch_window_seconds {
         return Err(ConfigError::Invalid(
             "FIAT_REVERSAL_RECHECK_SECONDS",
-            format!("must be at most FIAT_REVERSAL_WATCH_DAYS ({watch_window_seconds}s)"),
+            format!(
+                "must be strictly less than FIAT_REVERSAL_WATCH_DAYS ({watch_window_seconds}s)"
+            ),
         ));
     }
     Ok(Duration::from_secs(seconds))
@@ -603,10 +607,11 @@ mod tests {
             Duration::from_secs(43_200)
         );
         assert_eq!(
-            reversal_recheck_interval(day, day).unwrap(),
-            Duration::from_secs(day)
+            reversal_recheck_interval(day - 1, day).unwrap(),
+            Duration::from_secs(day - 1)
         );
         assert!(reversal_recheck_interval(0, 180 * day).is_err());
+        assert!(reversal_recheck_interval(day, day).is_err());
         assert!(reversal_recheck_interval(day + 1, day).is_err());
         assert!(reversal_recheck_interval(u64::MAX, 180 * day).is_err());
     }

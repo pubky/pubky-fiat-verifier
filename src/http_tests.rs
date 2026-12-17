@@ -78,6 +78,8 @@ impl CriterionSource for StaticCriteria {
 
 // -- mock Stripe -------------------------------------------------------------
 
+type AdvancingClock = (Arc<Mutex<OffsetDateTime>>, Duration);
+
 #[derive(Clone, Default)]
 struct MockStripe {
     /// (idempotency_key, form_body) per create call.
@@ -87,6 +89,10 @@ struct MockStripe {
     charges: Arc<Mutex<std::collections::HashMap<String, Value>>>,
     /// When set, PaymentIntent reads answer 503 (processor outage).
     payment_intents_unavailable: Arc<Mutex<bool>>,
+    /// Specific PaymentIntent ids that answer 503.
+    failing_payment_intents: Arc<Mutex<std::collections::HashSet<String>>>,
+    /// Specific PaymentIntent ids that return 200 OK with `latest_charge: null`.
+    intents_without_charge: Arc<Mutex<std::collections::HashSet<String>>>,
     counter: Arc<Mutex<u32>>,
     /// Incremented when a create call ARRIVES (before any gate), so tests
     /// can wait for an in-flight mint without sleeps.
@@ -96,6 +102,11 @@ struct MockStripe {
     create_gate: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
     /// Checkout Session retrieve calls received.
     session_reads: Arc<std::sync::atomic::AtomicUsize>,
+    /// Session ids retrieved via `GET /v1/checkout/sessions/:id`.
+    session_read_ids: Arc<Mutex<Vec<String>>>,
+    /// Optional deterministic clock advanced on every session retrieve to
+    /// simulate slow processor pulls without sleeps.
+    session_read_clock: Arc<Mutex<Option<AdvancingClock>>>,
     /// When set, the next session created carries no `expires_at`.
     omit_next_expires_at: Arc<Mutex<bool>>,
 }
@@ -237,6 +248,10 @@ async fn mock_get_session(
 ) -> axum::response::Response {
     mock.session_reads
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    mock.session_read_ids.lock().unwrap().push(id.clone());
+    if let Some((clock, step)) = mock.session_read_clock.lock().unwrap().clone() {
+        *clock.lock().unwrap() += step;
+    }
     match mock.sessions.lock().unwrap().get(&id) {
         Some(session) => Json(session.clone()).into_response(),
         None => (
@@ -254,12 +269,23 @@ async fn mock_get_payment_intent(
     Path(id): Path<String>,
     axum::extract::RawQuery(query): axum::extract::RawQuery,
 ) -> axum::response::Response {
-    if *mock.payment_intents_unavailable.lock().unwrap() {
+    if *mock.payment_intents_unavailable.lock().unwrap()
+        || mock.failing_payment_intents.lock().unwrap().contains(&id)
+    {
         return (
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({"error": {"type": "api_error"}})),
         )
             .into_response();
+    }
+    if mock.intents_without_charge.lock().unwrap().contains(&id) {
+        return Json(json!({
+            "id": id,
+            "object": "payment_intent",
+            "status": "processing",
+            "latest_charge": null,
+        }))
+        .into_response();
     }
     let Some(session_id) = id.strip_prefix("pi_") else {
         return (
@@ -989,6 +1015,18 @@ impl Harness {
             self.settlement_delay,
             WATCH,
             now,
+        )
+        .await;
+    }
+
+    /// One poll-worker pass driven by a caller-supplied clock.
+    async fn tick_with_clock(&self, clock: impl FnMut() -> OffsetDateTime) {
+        crate::worker::tick_with_clock(
+            &self.store,
+            &self.processors,
+            self.settlement_delay,
+            WATCH,
+            clock,
         )
         .await;
     }
@@ -3170,6 +3208,347 @@ async fn worker_keeps_pending_stripe_async_and_pending_charge_in_aged_tail_until
     assert_eq!(
         harness.state("PENDINGCHARGE").await,
         CorrelationState::Confirmed
+    );
+}
+
+#[tokio::test]
+async fn worker_retires_failed_stripe_async_charge_without_horizon_alert() {
+    let harness = harness().await;
+
+    for bundle in [
+        "ASYNCFAIL",
+        "ASYNCPEND",
+        "ASYNCLATEFAIL",
+        "ASYNCNOCHG",
+        "ASYNCUNAVAIL",
+    ] {
+        assert_eq!(harness.invoice("usd", bundle).await.status().as_u16(), 204);
+    }
+
+    let expires_at = harness
+        .store
+        .get(CREATOR, "ASYNCFAIL")
+        .await
+        .unwrap()
+        .unwrap()
+        .checkout_expires_at
+        .unwrap();
+    let grace_end = OffsetDateTime::from_unix_timestamp(expires_at).unwrap()
+        + crate::worker::OPEN_CHECKOUT_EXPIRED_GRACE;
+
+    // Put all five sessions into Stripe async-submitted state (`status: complete`,
+    // `payment_status: unpaid`, `payment_intent: pi_<session>`).
+    for (idx, charge_status) in [
+        (1, Some("failed")),
+        (2, Some("pending")),
+        (3, Some("pending")),
+        (4, None),
+        (5, None),
+    ] {
+        let sid = format!("cs_test_{idx}");
+        let pi = format!("pi_{sid}");
+        let cid = format!("ch_{sid}");
+        {
+            let mut sessions = harness.stripe_mock.sessions.lock().unwrap();
+            let session = sessions.get_mut(&sid).unwrap();
+            session["status"] = json!("complete");
+            session["payment_status"] = json!("unpaid");
+            session["payment_intent"] = json!(pi);
+        }
+        if let Some(status) = charge_status {
+            harness.stripe_mock.charges.lock().unwrap().insert(
+                cid.clone(),
+                json!({
+                    "id": cid,
+                    "object": "charge",
+                    "status": status,
+                    "amount": 1999,
+                    "amount_refunded": 0,
+                    "refunded": false,
+                    "disputed": false,
+                    "payment_intent": pi,
+                }),
+            );
+        }
+    }
+    harness
+        .stripe_mock
+        .intents_without_charge
+        .lock()
+        .unwrap()
+        .insert("pi_cs_test_4".to_owned());
+    harness
+        .stripe_mock
+        .failing_payment_intents
+        .lock()
+        .unwrap()
+        .insert("pi_cs_test_5".to_owned());
+
+    // First post-grace tick: failed async charge retires immediately; pending,
+    // missing-charge, and unavailable intents remain unverified in the aged tail.
+    let first_post_grace = grace_end + Duration::from_secs(60);
+    harness.tick(first_post_grace).await;
+    assert_eq!(
+        harness.memory.meta(CREATOR, "ASYNCFAIL").unpaid_verified_at,
+        Some(first_post_grace),
+        "failed charge on complete+unpaid Stripe session must retire as verified unpaid"
+    );
+    for bundle in ["ASYNCPEND", "ASYNCLATEFAIL", "ASYNCNOCHG", "ASYNCUNAVAIL"] {
+        assert_eq!(
+            harness.memory.meta(CREATOR, bundle).unpaid_verified_at,
+            None,
+            "{bundle} must stay unverified in the aged reconciliation tail"
+        );
+    }
+
+    // 12 hours later: ASYNCLATEFAIL's charge transitions from pending to failed.
+    // ASYNCFAIL must not be re-polled; ASYNCLATEFAIL retires cleanly.
+    harness
+        .stripe_mock
+        .charges
+        .lock()
+        .unwrap()
+        .get_mut("ch_cs_test_3")
+        .unwrap()["status"] = json!("failed");
+    harness.stripe_mock.session_read_ids.lock().unwrap().clear();
+    let mid_tail = first_post_grace + crate::worker::AGED_OPEN_RECHECK_INTERVAL;
+    harness.tick(mid_tail).await;
+    let mid_reads = harness.stripe_mock.session_read_ids.lock().unwrap().clone();
+    assert!(
+        !mid_reads.iter().any(|id| id == "cs_test_1"),
+        "retired failed async session must not be re-polled"
+    );
+    assert_eq!(
+        harness
+            .memory
+            .meta(CREATOR, "ASYNCLATEFAIL")
+            .unpaid_verified_at,
+        Some(mid_tail),
+        "async session whose pending charge later fails must retire cleanly"
+    );
+
+    // Past the 30-day horizon: failed-charge rows must NOT raise a horizon ALERT;
+    // pending, missing-charge, and unavailable rows MUST all be alerted.
+    let horizon_tick =
+        grace_end + crate::worker::AGED_OPEN_RECONCILIATION_HORIZON + Duration::from_secs(60);
+    harness.tick(horizon_tick).await;
+    for bundle in ["ASYNCFAIL", "ASYNCLATEFAIL"] {
+        assert_eq!(
+            harness.memory.meta(CREATOR, bundle).aged_alerted_at,
+            None,
+            "retired failed Stripe async session {bundle} must not emit a horizon ALERT"
+        );
+    }
+    for bundle in ["ASYNCPEND", "ASYNCNOCHG", "ASYNCUNAVAIL"] {
+        assert_eq!(
+            harness.memory.meta(CREATOR, bundle).aged_alerted_at,
+            Some(horizon_tick),
+            "unverified Stripe async session {bundle} must emit a horizon ALERT"
+        );
+    }
+}
+
+#[tokio::test]
+async fn worker_timestamps_each_row_observation_with_advancing_clock() {
+    // Part A: slow earlier active pulls must not backdate paid_at or consume
+    // the settlement delay on subsequent active or aged checkouts.
+    let delay = Duration::from_secs(300);
+    let harness = harness_with_delay(delay).await;
+    let base = OffsetDateTime::now_utc();
+
+    for idx in 0..16 {
+        let bundle = format!("SLOW{idx:02}");
+        assert_eq!(harness.invoice("usd", &bundle).await.status().as_u16(), 204);
+        harness.memory.set_created_at(
+            CREATOR,
+            &bundle,
+            base - Duration::from_secs(1000 - idx as u64),
+        );
+    }
+    assert_eq!(
+        harness.invoice("usd", "LATEPAID").await.status().as_u16(),
+        204
+    );
+    harness
+        .memory
+        .set_created_at(CREATOR, "LATEPAID", base - Duration::from_secs(500));
+    harness.stripe_mock.set_payment_status("cs_test_17", "paid");
+
+    assert_eq!(
+        harness.invoice("usd", "AGEDLATE").await.status().as_u16(),
+        204
+    );
+    let aged_exp = (base - crate::worker::OPEN_CHECKOUT_EXPIRED_GRACE - Duration::from_secs(3600))
+        .unix_timestamp();
+    harness
+        .store
+        .set_session(
+            CREATOR,
+            "AGEDLATE",
+            "stripe",
+            "cs_test_18",
+            "https://checkout.stripe.test/c/pay/cs_test_18",
+            aged_exp,
+            2,
+            None,
+        )
+        .await
+        .unwrap();
+    harness.stripe_mock.set_payment_status("cs_test_18", "paid");
+
+    let clock = Arc::new(Mutex::new(base));
+    *harness.stripe_mock.session_read_clock.lock().unwrap() =
+        Some((clock.clone(), Duration::from_secs(20)));
+    harness.tick_with_clock(|| *clock.lock().unwrap()).await;
+    *harness.stripe_mock.session_read_clock.lock().unwrap() = None;
+
+    // 16 unpaid pulls (320s) + LATEPAID (340s) + AGEDLATE (360s).
+    let late_paid = harness
+        .store
+        .get(CREATOR, "LATEPAID")
+        .await
+        .unwrap()
+        .unwrap();
+    let aged_paid = harness
+        .store
+        .get(CREATOR, "AGEDLATE")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(late_paid.state, CorrelationState::Paid);
+    assert_eq!(aged_paid.state, CorrelationState::Paid);
+    assert_eq!(
+        late_paid.paid_at,
+        Some(base + Duration::from_secs(340)),
+        "LATEPAID paid_at must reflect post-pull observation time, not batch start"
+    );
+    assert_eq!(
+        aged_paid.paid_at,
+        Some(base + Duration::from_secs(360)),
+        "AGEDLATE paid_at must reflect post-pull observation time, not batch start"
+    );
+    // At base + 341s (> base + 300s settlement_delay), LATEPAID was observed
+    // only 1s ago, so report() must hold at Detected instead of promoting.
+    assert!(
+        matches!(
+            crate::state::report(&late_paid, base + Duration::from_secs(341), delay, 6),
+            crate::state::Report::Immediate(crate::wire::TransactionStatus {
+                status: crate::wire::StatusKind::Detected,
+                ..
+            })
+        ),
+        "slow earlier pulls must not consume the settlement delay"
+    );
+    harness.tick(base + Duration::from_secs(660)).await;
+    assert_eq!(harness.state("LATEPAID").await, CorrelationState::Confirmed);
+    assert_eq!(harness.state("AGEDLATE").await, CorrelationState::Confirmed);
+
+    // Part B: slow earlier reversal checks must not consume the retry backoff
+    // of a later Unavailable check.
+    let rev_harness = harness_with_delay(delay).await;
+    let t_confirm = base;
+    for idx in 0..8 {
+        let bundle = if idx < 7 {
+            format!("REV{idx:02}")
+        } else {
+            "REVFAIL".to_owned()
+        };
+        assert_eq!(
+            rev_harness.invoice("usd", &bundle).await.status().as_u16(),
+            204
+        );
+        let sid = format!("cs_test_{}", idx + 1);
+        rev_harness.stripe_mock.set_payment_status(&sid, "paid");
+        rev_harness
+            .store
+            .mark_paid(
+                CREATOR,
+                &bundle,
+                true,
+                Some(&format!("pi_{sid}")),
+                t_confirm,
+            )
+            .await
+            .unwrap();
+        assert!(rev_harness
+            .store
+            .mark_confirmed(CREATOR, &bundle, t_confirm)
+            .await
+            .unwrap());
+        rev_harness
+            .store
+            .mark_reversal_checked(
+                CREATOR,
+                &bundle,
+                t_confirm + Duration::from_secs(idx as u64 + 1),
+            )
+            .await
+            .unwrap();
+    }
+    rev_harness
+        .stripe_mock
+        .failing_payment_intents
+        .lock()
+        .unwrap()
+        .insert("pi_cs_test_8".to_owned());
+
+    let t_watch = t_confirm + WATCH.recheck_interval + Duration::from_secs(60);
+    let rev_clock = Arc::new(Mutex::new(t_watch));
+    *rev_harness.stripe_mock.session_read_clock.lock().unwrap() =
+        Some((rev_clock.clone(), Duration::from_secs(20)));
+    rev_harness
+        .tick_with_clock(|| *rev_clock.lock().unwrap())
+        .await;
+    *rev_harness.stripe_mock.session_read_clock.lock().unwrap() = None;
+
+    // 7 healthy checks take 140s (> 120s base backoff); REVFAIL fails at +160s.
+    assert_eq!(
+        rev_harness
+            .memory
+            .meta(CREATOR, "REV06")
+            .reversal_checked_at,
+        Some(t_watch + Duration::from_secs(140))
+    );
+    let rev_fail_meta = rev_harness.memory.meta(CREATOR, "REVFAIL");
+    assert_eq!(
+        rev_fail_meta.reversal_failed_at,
+        Some(t_watch + Duration::from_secs(160)),
+        "reversal_failed_at must record when the pull failed, not batch start"
+    );
+    assert_eq!(
+        rev_fail_meta.reversal_retry_after,
+        Some(t_watch + Duration::from_secs(280)),
+        "reversal_retry_after must grant the full 120s backoff from failure time"
+    );
+
+    let before_retry = t_watch + Duration::from_secs(200);
+    let due_early = rev_harness
+        .store
+        .confirmed_due_for_reversal_check(
+            before_retry - WATCH.window,
+            before_retry - WATCH.recheck_interval,
+            before_retry,
+        )
+        .await
+        .unwrap();
+    assert!(
+        !due_early.iter().any(|row| row.bundle_id == "REVFAIL"),
+        "REVFAIL must remain in backoff before observed_at + 120s"
+    );
+
+    let at_retry = t_watch + Duration::from_secs(280);
+    let due_now = rev_harness
+        .store
+        .confirmed_due_for_reversal_check(
+            at_retry - WATCH.window,
+            at_retry - WATCH.recheck_interval,
+            at_retry,
+        )
+        .await
+        .unwrap();
+    assert!(
+        due_now.iter().any(|row| row.bundle_id == "REVFAIL"),
+        "REVFAIL must become due once the full 120s backoff elapses"
     );
 }
 

@@ -3005,23 +3005,37 @@ pub(crate) mod postgres_tests {
         // Re-minting a session clears last_polled_at so the refreshed checkout
         // returns to the front of the queue.
         let remint_target = "LIVE_000";
+        let advanced_poll = base + Duration::from_secs(60);
         store
             .mark_open_polled(
                 &creator,
                 remint_target,
-                "cs_live_000",
+                "cs_live_0",
                 CorrelationState::Created,
-                base + Duration::from_secs(60),
+                advanced_poll,
                 true,
             )
             .await
             .unwrap();
+        let before_remint_polled: Option<OffsetDateTime> = sqlx::query_scalar(
+            "SELECT last_polled_at FROM correlations WHERE creator = $1 AND bundle_id = $2",
+        )
+        .bind(&creator)
+        .bind(remint_target)
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            before_remint_polled,
+            Some(advanced_poll),
+            "mark_open_polled must advance last_polled_at for matching session_id before remint"
+        );
         assert!(store
             .set_session(
                 &creator,
                 remint_target,
                 "stripe",
-                "cs_live_000_r2",
+                "cs_live_0_r2",
                 "https://checkout.test/live-r2",
                 base.unix_timestamp() + 7200,
                 2,
@@ -3029,6 +3043,18 @@ pub(crate) mod postgres_tests {
             )
             .await
             .unwrap());
+        let after_remint_polled: Option<OffsetDateTime> = sqlx::query_scalar(
+            "SELECT last_polled_at FROM correlations WHERE creator = $1 AND bundle_id = $2",
+        )
+        .bind(&creator)
+        .bind(remint_target)
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            after_remint_polled, None,
+            "re-minting via set_session must clear last_polled_at to NULL"
+        );
         let after_remint = store
             .open_fiat_correlations(expired_cutoff, legacy_cutoff)
             .await
