@@ -1,31 +1,16 @@
-mod auth;
-mod config;
-mod error;
-mod http;
-#[cfg(test)]
-mod http_tests;
-mod lock_fetch;
-mod paypal;
-mod proxy;
-mod rate_limit;
-mod state;
-mod store;
-mod stripe;
-mod verification;
-mod wire;
-mod worker;
-
 use std::sync::Arc;
 
-use crate::config::Config;
-use crate::http::{AppState, CheckoutDbGate, RefusalLog, StatusPullCache};
-use crate::lock_fetch::PubkyCriterionSource;
-use crate::paypal::PaypalProcessor;
-use crate::proxy::PaykitProxy;
-use crate::rate_limit::TokenBucket;
-use crate::store::{CheckoutPool, CorrelationStore, PostgresStore};
-use crate::stripe::StripeProcessor;
-use crate::verification::{ProcessorKind, Processors};
+use pubky_fiat_verifier::config::Config;
+use pubky_fiat_verifier::gate::SystemClock;
+use pubky_fiat_verifier::http::{self, AppState, CheckoutDbGate, RefusalLog, StatusPullCache};
+use pubky_fiat_verifier::lock_fetch::PubkyCriterionSource;
+use pubky_fiat_verifier::paypal::PaypalProcessor;
+use pubky_fiat_verifier::proxy::PaykitProxy;
+use pubky_fiat_verifier::rate_limit::TokenBucket;
+use pubky_fiat_verifier::store::{CheckoutPool, CorrelationStore, PostgresStore};
+use pubky_fiat_verifier::stripe::StripeProcessor;
+use pubky_fiat_verifier::verification::{ProcessorKind, Processors, PullContext};
+use pubky_fiat_verifier::worker;
 
 #[tokio::main]
 async fn main() {
@@ -81,11 +66,15 @@ async fn main() {
     let default_processor = processors.sole_configured().unwrap_or_else(|| {
         ProcessorKind::parse(&config.default_processor).expect("validated by Config::from_env")
     });
+    let clock: Arc<dyn pubky_fiat_verifier::gate::Clock> = Arc::new(SystemClock);
+    let pull_ctx = PullContext::production();
 
     if processors.any_configured() {
         tokio::spawn(worker::run(
             store.clone(),
             processors.clone(),
+            clock.clone(),
+            pull_ctx,
             config.poll_interval,
             config.settlement_delay,
             worker::ReversalWatch {
@@ -139,6 +128,9 @@ async fn main() {
             config.settlement_pull_rate_burst,
         ),
         pull_budget_refusals: RefusalLog::default(),
+        clock,
+        pull_ctx,
+        paypal_order_ttl_seconds: config.paypal_order_ttl_seconds,
     });
 
     tracing::info!(
@@ -147,6 +139,7 @@ async fn main() {
         stripe_enabled = stripe.is_some(),
         paypal_enabled = paypal.is_some(),
         default_processor = default_processor.as_str(),
+        paypal_order_ttl_seconds = config.paypal_order_ttl_seconds,
         settlement_delay_seconds = config.settlement_delay.as_secs(),
         synthesized_confirmations = config.synthesized_confirmations,
         reversal_watch_days = config.reversal_watch_window.as_secs() / 86_400,

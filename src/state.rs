@@ -91,6 +91,15 @@ mod tests {
             payment_intent: None,
             amount_matched: matches!(state, CorrelationState::Paid | CorrelationState::Confirmed),
             paid_at,
+            paid_session_id: None,
+            capture_claim: None,
+            capture_claimed_at: None,
+            capture_lease_token: None,
+            capture_lease_until: None,
+            reversal_seen_at: None,
+            mint_nonce: 0,
+            session_status: None,
+            retiring_at: None,
         }
     }
 

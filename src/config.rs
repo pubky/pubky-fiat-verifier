@@ -111,6 +111,9 @@ pub struct Config {
     /// confirmed payment or promote a paid one.
     pub settlement_pull_rate_per_second: u64,
     pub settlement_pull_rate_burst: u64,
+    /// PayPal Orders v2 redirect window (seconds), matching the PayPal
+    /// account's configured order lifetime (3, 24, 48, or 72 h; claim E6).
+    pub paypal_order_ttl_seconds: i64,
 }
 
 impl Config {
@@ -318,6 +321,10 @@ impl Config {
                 "FIAT_SETTLEMENT_PULL_RATE_BURST",
                 parse_u64("FIAT_SETTLEMENT_PULL_RATE_BURST", 20)?,
             )?,
+            paypal_order_ttl_seconds: paypal_order_ttl_seconds(parse_u64(
+                "FIAT_PAYPAL_ORDER_TTL_SECONDS",
+                crate::gate::DEFAULT_PAYPAL_ORDER_TTL_SECONDS,
+            )?)?,
         })
     }
 }
@@ -433,6 +440,19 @@ fn positive(name: &'static str, value: u64) -> Result<u64, ConfigError> {
     Ok(value)
 }
 
+/// Validates `FIAT_PAYPAL_ORDER_TTL_SECONDS` against PayPal's documented
+/// redirect-window settings (3, 24, 48, or 72 h; claim E6).
+fn paypal_order_ttl_seconds(seconds: u64) -> Result<i64, ConfigError> {
+    if !crate::gate::ALLOWED_PAYPAL_ORDER_TTL_SECONDS.contains(&seconds) {
+        return Err(ConfigError::Invalid(
+            "FIAT_PAYPAL_ORDER_TTL_SECONDS",
+            "must be one of 10800 (3h), 86400 (24h), 172800 (48h), or 259200 (72h)".to_owned(),
+        ));
+    }
+    i64::try_from(seconds)
+        .map_err(|_| ConfigError::Invalid("FIAT_PAYPAL_ORDER_TTL_SECONDS", "too large".into()))
+}
+
 fn parse_u64(name: &'static str, default: u64) -> Result<u64, ConfigError> {
     match std::env::var(name) {
         Ok(value) => value
@@ -544,5 +564,21 @@ mod tests {
             parse_return_origin("https://shop.pubky.app.evil.com").as_deref(),
             Some("https://shop.pubky.app.evil.com")
         );
+    }
+
+    #[test]
+    fn paypal_order_ttl_accepts_only_documented_account_windows() {
+        for valid in [10_800, 86_400, 172_800, 259_200] {
+            assert_eq!(
+                paypal_order_ttl_seconds(valid).unwrap(),
+                i64::try_from(valid).unwrap()
+            );
+        }
+        for invalid in [0, 3600, 10_799, 10_801, 43_200, 300_000] {
+            assert!(
+                paypal_order_ttl_seconds(invalid).is_err(),
+                "expected invalid TTL {invalid}"
+            );
+        }
     }
 }

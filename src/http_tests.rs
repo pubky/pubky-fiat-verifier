@@ -5,6 +5,7 @@
 //! over the transmission fields plus a digest of the exact forwarded event
 //! bytes, so a tampered body or a wrong signature yields FAILURE.
 
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -24,6 +25,7 @@ use sha2::Sha256;
 use time::OffsetDateTime;
 use tokio::net::TcpListener;
 
+use crate::gate::{CaptureOutcome, Clock, GateResults, DEFAULT_PAYPAL_ORDER_TTL_SECONDS};
 use crate::http::{router, AppState, CheckoutDbGate, RefusalLog, StatusPullCache};
 use crate::lock_fetch::{CriterionSource, LockCriterion, LockFetchError};
 use crate::paypal::PaypalProcessor;
@@ -31,24 +33,116 @@ use crate::proxy::PaykitProxy;
 use crate::rate_limit::TokenBucket;
 use crate::store::memory::MemoryStore;
 use crate::store::{
-    Correlation, CorrelationState, CorrelationStore, InsertOutcome, NewCorrelation,
-    ReversalOutcome, StoreError,
+    CaptureClaim, Correlation, CorrelationState, CorrelationStore, InsertOutcome, NewCorrelation,
+    OperatorAuditEntry, ReversalOutcome, SessionObservation, SessionPaid, SessionRecord,
+    StoreError,
 };
 use crate::stripe::StripeProcessor;
-use crate::verification::{ProcessorKind, Processors};
+use crate::verification::{ProcessorKind, Processors, PullContext};
 use crate::worker::ReversalWatch;
 
-const CREATOR: &str = "pubkytkrq8zmwb8a3m9k15csu3q17qmfgqnp9dskbrg9uq1rydpyxp7qy";
-const READER: &str = "pubky7ir1ttte48bcp4zjychjyscicrwi1j34mtt91ptsafdbjmr8g9eo";
-const BUNDLE: &str = "000G40R40M30E209185GR38E1W";
-const WEBHOOK_SECRET: &str = "whsec_unit_test";
-const PAYPAL_WEBHOOK_ID: &str = "WH-UNIT-TEST";
+pub(crate) const CREATOR: &str = "pubkytkrq8zmwb8a3m9k15csu3q17qmfgqnp9dskbrg9uq1rydpyxp7qy";
+pub(crate) const READER: &str = "pubky7ir1ttte48bcp4zjychjyscicrwi1j34mtt91ptsafdbjmr8g9eo";
+pub(crate) const BUNDLE: &str = "000G40R40M30E209185GR38E1W";
+pub(crate) const WEBHOOK_SECRET: &str = "whsec_unit_test";
+pub(crate) const PAYPAL_WEBHOOK_ID: &str = "WH-UNIT-TEST";
 /// Shared secret of the mock verification scheme (stands in for PayPal's
 /// cert-based transmission signature, which only PayPal can produce).
 const PAYPAL_MOCK_VERIFY_KEY: &str = "paypal_mock_transmission_key";
 /// Allowlisted buyer return origins used by the harness.
-const ORIGIN_A: &str = "https://shop.pubky.app";
-const ORIGIN_B: &str = "https://staging-shop.vercel.app";
+pub(crate) const ORIGIN_A: &str = "https://shop.pubky.app";
+pub(crate) const ORIGIN_B: &str = "https://staging-shop.vercel.app";
+
+/// Controllable clock shared by the router, mocks, and tests.
+/// Tracks an offset from wall-clock UTC so both real `tokio::time::sleep`
+/// tests and deterministic `advance(...)` jumps work seamlessly.
+#[derive(Clone)]
+pub(crate) struct TestClock(Arc<Mutex<time::Duration>>);
+
+impl Default for TestClock {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new(time::Duration::ZERO)))
+    }
+}
+
+impl TestClock {
+    pub(crate) fn now(&self) -> OffsetDateTime {
+        OffsetDateTime::now_utc() + *self.0.lock().unwrap()
+    }
+
+    pub(crate) fn advance(&self, by: Duration) {
+        let mut guard = self.0.lock().unwrap();
+        *guard += time::Duration::try_from(by).expect("duration fits time::Duration");
+    }
+}
+
+impl Clock for TestClock {
+    fn now(&self) -> OffsetDateTime {
+        TestClock::now(self)
+    }
+}
+
+/// Parallel-safe tracing event collector for asserting ALERT/WARN log emissions.
+#[derive(Clone, Default)]
+pub(crate) struct LogCapture {
+    entries: Arc<Mutex<Vec<(tracing::Level, String)>>>,
+}
+
+struct MessageVisitor(String);
+
+impl tracing::field::Visit for MessageVisitor {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if !self.0.is_empty() {
+            self.0.push(' ');
+        }
+        self.0.push_str(&format!("{}={value:?}", field.name()));
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if !self.0.is_empty() {
+            self.0.push(' ');
+        }
+        self.0.push_str(&format!("{}={value}", field.name()));
+    }
+}
+
+struct CaptureLayer(Arc<Mutex<Vec<(tracing::Level, String)>>>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CaptureLayer {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        let mut visitor = MessageVisitor(String::new());
+        event.record(&mut visitor);
+        self.0
+            .lock()
+            .unwrap()
+            .push((*event.metadata().level(), visitor.0));
+    }
+}
+
+impl LogCapture {
+    pub(crate) fn subscriber(&self) -> impl tracing::Subscriber + Send + Sync {
+        use tracing_subscriber::layer::SubscriberExt;
+        tracing_subscriber::registry().with(CaptureLayer(self.entries.clone()))
+    }
+
+    pub(crate) async fn capture<F: std::future::Future>(&self, fut: F) -> F::Output {
+        use tracing::instrument::WithSubscriber;
+        fut.with_subscriber(self.subscriber()).await
+    }
+
+    pub(crate) fn count(&self, level: tracing::Level, needle: &str) -> usize {
+        self.entries
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(lvl, msg)| *lvl == level && msg.contains(needle))
+            .count()
+    }
+}
 
 fn locks_key() -> SigningKey {
     SigningKey::from_bytes(&[9_u8; 32])
@@ -78,32 +172,66 @@ impl CriterionSource for StaticCriteria {
 
 // -- mock Stripe -------------------------------------------------------------
 
+#[derive(Clone, Debug)]
+pub(crate) enum StripeExpireScript {
+    Error(u16, Value),
+    /// Expires the session on Stripe first, then returns an error (lost response).
+    ExpireThenError(u16, Value),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum StripeCreateScript {
+    /// Saves a 500 keyed by Idempotency-Key so retries with the same key replay 500.
+    Saved500,
+    /// Returns a one-shot HTTP error without saving.
+    Error(u16, Value),
+}
+
 #[derive(Clone, Default)]
-struct MockStripe {
+pub(crate) struct MockStripe {
+    pub(crate) clock: TestClock,
     /// (idempotency_key, form_body) per create call.
-    creates: Arc<Mutex<Vec<(String, String)>>>,
+    pub(crate) creates: Arc<Mutex<Vec<(String, String)>>>,
     /// session id -> session object returned by retrieve.
-    sessions: Arc<Mutex<std::collections::HashMap<String, Value>>>,
-    charges: Arc<Mutex<std::collections::HashMap<String, Value>>>,
+    pub(crate) sessions: Arc<Mutex<HashMap<String, Value>>>,
+    pub(crate) charges: Arc<Mutex<HashMap<String, Value>>>,
+    /// Explicit PaymentIntent objects overriding the synthetic succeeded default.
+    pub(crate) payment_intents: Arc<Mutex<HashMap<String, Value>>>,
     /// When set, PaymentIntent reads answer 503 (processor outage).
-    payment_intents_unavailable: Arc<Mutex<bool>>,
-    counter: Arc<Mutex<u32>>,
+    pub(crate) payment_intents_unavailable: Arc<Mutex<bool>>,
+    /// When set, Checkout Session reads answer 503.
+    pub(crate) sessions_unavailable: Arc<Mutex<bool>>,
+    pub(crate) counter: Arc<Mutex<u32>>,
     /// Incremented when a create call ARRIVES (before any gate), so tests
     /// can wait for an in-flight mint without sleeps.
-    create_calls: Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) create_calls: Arc<std::sync::atomic::AtomicUsize>,
     /// One-shot gate: when armed, the next create call blocks until the
     /// test releases it (deterministic race windows, no sleeps).
-    create_gate: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
+    pub(crate) create_gate: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
+    /// Scripted create errors (popped in FIFO order).
+    pub(crate) create_scripts: Arc<Mutex<VecDeque<StripeCreateScript>>>,
+    /// Idempotency keys for which Stripe saved a 500 response (E9).
+    pub(crate) saved_500_keys: Arc<Mutex<std::collections::HashSet<String>>>,
     /// Checkout Session retrieve calls received.
-    session_reads: Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) session_reads: Arc<std::sync::atomic::AtomicUsize>,
+    /// One-shot gate on `GET /v1/checkout/sessions/:id` (for deterministic in-flight pull tests).
+    pub(crate) session_read_gate: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
+    /// Session IDs sent to `POST /v1/checkout/sessions/:id/expire`.
+    pub(crate) expire_calls: Arc<Mutex<Vec<String>>>,
+    /// Incremented when an expire call ARRIVES (before any gate).
+    pub(crate) expire_arrived: Arc<std::sync::atomic::AtomicUsize>,
+    /// One-shot gate for `expire`.
+    pub(crate) expire_gate: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
+    /// Scripted expire errors (popped in FIFO order).
+    pub(crate) expire_scripts: Arc<Mutex<VecDeque<StripeExpireScript>>>,
     /// When set, the next session created carries no `expires_at`.
-    omit_next_expires_at: Arc<Mutex<bool>>,
+    pub(crate) omit_next_expires_at: Arc<Mutex<bool>>,
 }
 
 impl MockStripe {
     /// Marking a session paid also creates its PaymentIntent (`pi_<session>`)
     /// and succeeded charge (`ch_<session>`), as Stripe does.
-    fn set_payment_status(&self, session_id: &str, payment_status: &str) {
+    pub(crate) fn set_payment_status(&self, session_id: &str, payment_status: &str) {
         let mut sessions = self.sessions.lock().unwrap();
         let session = sessions.get_mut(session_id).unwrap();
         session["payment_status"] = json!(payment_status);
@@ -127,9 +255,41 @@ impl MockStripe {
         }
     }
 
+    /// Sets a session's lifecycle `status` (`open`, `complete`, `expired`).
+    pub(crate) fn set_session_status(&self, session_id: &str, status: &str) {
+        self.sessions.lock().unwrap().get_mut(session_id).unwrap()["status"] = json!(status);
+    }
+
+    /// Sets a session `complete` + `unpaid` with an explicit PaymentIntent state (E12 / C2).
+    pub(crate) fn set_complete_unpaid_pi(
+        &self,
+        session_id: &str,
+        pi_status: &str,
+        last_payment_error: Option<Value>,
+    ) {
+        let pi_id = format!("pi_{session_id}");
+        {
+            let mut sessions = self.sessions.lock().unwrap();
+            let session = sessions.get_mut(session_id).unwrap();
+            session["status"] = json!("complete");
+            session["payment_status"] = json!("unpaid");
+            session["payment_intent"] = json!(pi_id);
+        }
+        let mut pi = json!({
+            "id": pi_id,
+            "object": "payment_intent",
+            "status": pi_status,
+            "latest_charge": Value::Null,
+        });
+        if let Some(err) = last_payment_error {
+            pi["last_payment_error"] = err;
+        }
+        self.payment_intents.lock().unwrap().insert(pi_id, pi);
+    }
+
     /// A refund of `amount` minor units against the session's charge. The
     /// session itself keeps `payment_status: paid`, exactly like Stripe.
-    fn refund(&self, session_id: &str, amount: i64) {
+    pub(crate) fn refund(&self, session_id: &str, amount: i64) {
         let mut charges = self.charges.lock().unwrap();
         let charge = charges.get_mut(&format!("ch_{session_id}")).unwrap();
         let refunded = charge["amount_refunded"].as_i64().unwrap() + amount;
@@ -139,7 +299,7 @@ impl MockStripe {
 
     /// A dispute (chargeback) against the session's charge; returns the
     /// dispute object Stripe would put in a `charge.dispute.created` event.
-    fn dispute(&self, session_id: &str) -> Value {
+    pub(crate) fn dispute(&self, session_id: &str) -> Value {
         let charge_id = format!("ch_{session_id}");
         self.charges.lock().unwrap().get_mut(&charge_id).unwrap()["disputed"] = json!(true);
         json!({
@@ -151,13 +311,17 @@ impl MockStripe {
         })
     }
 
-    fn set_expires_at(&self, session_id: &str, expires_at: i64) {
+    pub(crate) fn set_expires_at(&self, session_id: &str, expires_at: i64) {
         self.sessions.lock().unwrap().get_mut(session_id).unwrap()["expires_at"] =
             json!(expires_at);
     }
 
-    fn fail_payment_intent_reads(&self, fail: bool) {
+    pub(crate) fn fail_payment_intent_reads(&self, fail: bool) {
         *self.payment_intents_unavailable.lock().unwrap() = fail;
+    }
+
+    pub(crate) fn fail_session_reads(&self, fail: bool) {
+        *self.sessions_unavailable.lock().unwrap() = fail;
     }
 }
 
@@ -177,6 +341,32 @@ async fn mock_create_session(
         .and_then(|value| value.to_str().ok())
         .unwrap_or("")
         .to_owned();
+    if mock.saved_500_keys.lock().unwrap().contains(&idempotency) {
+        return (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": {"type": "api_error", "message": "replayed saved 500"}})),
+        )
+            .into_response();
+    }
+    if let Some(script) = mock.create_scripts.lock().unwrap().pop_front() {
+        match script {
+            StripeCreateScript::Saved500 => {
+                mock.saved_500_keys.lock().unwrap().insert(idempotency);
+                return (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": {"type": "api_error", "message": "saved 500"}})),
+                )
+                    .into_response();
+            }
+            StripeCreateScript::Error(status, body) => {
+                return (
+                    axum::http::StatusCode::from_u16(status).unwrap(),
+                    Json(body),
+                )
+                    .into_response();
+            }
+        }
+    }
     let form = String::from_utf8(body.to_vec()).unwrap();
     {
         let creates = mock.creates.lock().unwrap();
@@ -214,9 +404,10 @@ async fn mock_create_session(
         "url": format!("https://checkout.stripe.test/c/pay/{id}"),
         "status": "open",
         "payment_status": "unpaid",
+        "payment_method_types": ["card"],
         "amount_total": amount,
         "currency": "usd",
-        "expires_at": OffsetDateTime::now_utc().unix_timestamp() + 86_400,
+        "expires_at": mock.clock.now().unix_timestamp() + 86_400,
         "client_reference_id": format!("{CREATOR}_{BUNDLE}"),
         "livemode": false
     });
@@ -231,12 +422,79 @@ async fn mock_create_session(
     Json(session).into_response()
 }
 
+async fn mock_expire_session(
+    State(mock): State<MockStripe>,
+    Path(id): Path<String>,
+) -> axum::response::Response {
+    mock.expire_arrived
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let gate = mock.expire_gate.lock().unwrap().take();
+    if let Some(gate) = gate {
+        let _ = gate.await;
+    }
+    mock.expire_calls.lock().unwrap().push(id.clone());
+    if let Some(script) = mock.expire_scripts.lock().unwrap().pop_front() {
+        match script {
+            StripeExpireScript::Error(status, body) => {
+                return (
+                    axum::http::StatusCode::from_u16(status).unwrap(),
+                    Json(body),
+                )
+                    .into_response();
+            }
+            StripeExpireScript::ExpireThenError(status, body) => {
+                if let Some(session) = mock.sessions.lock().unwrap().get_mut(&id) {
+                    if session["status"] == json!("open") {
+                        session["status"] = json!("expired");
+                    }
+                }
+                return (
+                    axum::http::StatusCode::from_u16(status).unwrap(),
+                    Json(body),
+                )
+                    .into_response();
+            }
+        }
+    }
+    let mut sessions = mock.sessions.lock().unwrap();
+    let Some(session) = sessions.get_mut(&id) else {
+        return (
+            axum::http::StatusCode::NOT_FOUND,
+            Json(json!({"error": {"type": "invalid_request_error"}})),
+        )
+            .into_response();
+    };
+    if session["status"] != json!("open") {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(json!({"error": {
+                "type": "invalid_request_error",
+                "message": "This Checkout Session is no longer open."
+            }})),
+        )
+            .into_response();
+    }
+    session["status"] = json!("expired");
+    Json(session.clone()).into_response()
+}
+
 async fn mock_get_session(
     State(mock): State<MockStripe>,
     Path(id): Path<String>,
 ) -> axum::response::Response {
     mock.session_reads
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let gate = mock.session_read_gate.lock().unwrap().take();
+    if let Some(gate) = gate {
+        let _ = gate.await;
+    }
+    if *mock.sessions_unavailable.lock().unwrap() {
+        return (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": {"type": "api_error"}})),
+        )
+            .into_response();
+    }
     match mock.sessions.lock().unwrap().get(&id) {
         Some(session) => Json(session.clone()).into_response(),
         None => (
@@ -260,6 +518,9 @@ async fn mock_get_payment_intent(
             Json(json!({"error": {"type": "api_error"}})),
         )
             .into_response();
+    }
+    if let Some(pi) = mock.payment_intents.lock().unwrap().get(&id).cloned() {
+        return Json(pi).into_response();
     }
     let Some(session_id) = id.strip_prefix("pi_") else {
         return (
@@ -309,7 +570,7 @@ async fn mock_get_charge(
 /// `{transmission_id}|{transmission_time}|{webhook_id}|{sha256(event_bytes)}`.
 /// The verify endpoint recomputes it from the postback's own fields and the
 /// exact forwarded `webhook_event` bytes, so tampering is really detected.
-fn paypal_mock_signature(
+pub(crate) fn paypal_mock_signature(
     transmission_id: &str,
     transmission_time: &str,
     webhook_id: &str,
@@ -322,38 +583,88 @@ fn paypal_mock_signature(
     hex::encode(mac.finalize().into_bytes())
 }
 
+#[derive(Clone, Debug)]
+pub(crate) enum PaypalCaptureScript {
+    /// Return an HTTP error without mutating the order.
+    Error { status: u16, body: Value },
+    /// Create a capture on the order (status e.g. COMPLETED/PENDING/DECLINED),
+    /// optionally lagging GET /orders, then return an error (lost response).
+    CaptureThenError {
+        capture_status: String,
+        capture_id: Option<String>,
+        error_status: u16,
+        error_body: Value,
+        delayed_read: bool,
+    },
+    /// Succeed with a capture in the specified status (and optional read lag).
+    CaptureWithStatus {
+        order_status: String,
+        capture_status: String,
+        capture_id: Option<String>,
+        delayed_read: bool,
+        with_dispute: bool,
+    },
+    /// Sleep `Duration` before running normal capture (for deadline tests).
+    Delay(Duration),
+}
+
 #[derive(Clone, Default)]
-struct MockPaypal {
+pub(crate) struct MockPaypal {
+    pub(crate) clock: TestClock,
     /// (paypal_request_id, body) per create-order call.
-    creates: Arc<Mutex<Vec<(String, String)>>>,
+    pub(crate) creates: Arc<Mutex<Vec<(String, String)>>>,
     /// order id -> order object returned by retrieve.
-    orders: Arc<Mutex<std::collections::HashMap<String, Value>>>,
+    pub(crate) orders: Arc<Mutex<HashMap<String, Value>>>,
+    /// Optional stale view returned by `GET /v2/checkout/orders/:id` to simulate read lag.
+    pub(crate) delayed_orders: Arc<Mutex<HashMap<String, Value>>>,
+    /// Per-order scripted error for `GET /v2/checkout/orders/:id`.
+    pub(crate) order_get_errors: Arc<Mutex<HashMap<String, (u16, Value)>>>,
+    /// When set, all `GET /v2/checkout/orders/:id` answer 503.
+    pub(crate) orders_unavailable: Arc<Mutex<bool>>,
+    /// Count of `GET /v2/checkout/orders/:id` calls.
+    pub(crate) order_reads: Arc<std::sync::atomic::AtomicUsize>,
+    /// One-shot gate on `GET /v2/checkout/orders/:id` (for deterministic in-flight pull tests).
+    pub(crate) order_read_gate: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
+    /// When set, `POST /v1/oauth2/token` answers 503.
+    pub(crate) token_unavailable: Arc<Mutex<bool>>,
     /// capture id -> capture object (GET /v2/payments/captures/:id).
-    captures: Arc<Mutex<std::collections::HashMap<String, Value>>>,
+    pub(crate) captures: Arc<Mutex<HashMap<String, Value>>>,
     /// dispute id -> dispute object (GET /v1/customer/disputes/:id).
-    disputes: Arc<Mutex<std::collections::HashMap<String, Value>>>,
+    pub(crate) disputes: Arc<Mutex<HashMap<String, Value>>>,
     /// When set, the dispute list answers 503 (processor outage).
-    disputes_unavailable: Arc<Mutex<bool>>,
-    capture_calls: Arc<Mutex<u32>>,
-    counter: Arc<Mutex<u32>>,
+    pub(crate) disputes_unavailable: Arc<Mutex<bool>>,
+    pub(crate) capture_calls: Arc<Mutex<u32>>,
+    /// `(order_id, paypal_request_id)` recorded on every capture call.
+    pub(crate) capture_requests: Arc<Mutex<Vec<(String, String)>>>,
+    /// Saved capture responses keyed by `PayPal-Request-Id` (cleared by `expire_capture_request_ids`).
+    pub(crate) capture_idempotency: Arc<Mutex<HashMap<String, (u16, Value)>>>,
+    /// Incremented when a capture call ARRIVES (before any gate).
+    pub(crate) capture_arrived: Arc<std::sync::atomic::AtomicUsize>,
+    /// One-shot gate for `POST /v2/checkout/orders/:id/capture`.
+    pub(crate) capture_gate: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
+    /// Scripted capture behaviors (FIFO).
+    pub(crate) capture_scripts: Arc<Mutex<VecDeque<PaypalCaptureScript>>>,
+    /// Scripted create-order error (FIFO).
+    pub(crate) create_errors: Arc<Mutex<VecDeque<(u16, Value)>>>,
+    pub(crate) counter: Arc<Mutex<u32>>,
     /// Incremented when a create-order call ARRIVES (before any gate).
-    create_calls: Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) create_calls: Arc<std::sync::atomic::AtomicUsize>,
     /// One-shot gate: when armed, the next create-order call blocks until
     /// the test releases it (deterministic race windows, no sleeps).
-    create_gate: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
+    pub(crate) create_gate: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
     /// When set, the next order created carries no `create_time`.
-    omit_next_create_time: Arc<Mutex<bool>>,
+    pub(crate) omit_next_create_time: Arc<Mutex<bool>>,
     /// Seconds added to the next created order's `create_time` (a
     /// processor clock ahead of ours).
-    next_create_time_ahead: Arc<Mutex<i64>>,
+    pub(crate) next_create_time_ahead: Arc<Mutex<i64>>,
     /// When set, `create_gate` waits for the next call that creates an
     /// order and lets request-id replays through.
-    create_gate_skips_replays: Arc<Mutex<bool>>,
+    pub(crate) create_gate_skips_replays: Arc<Mutex<bool>>,
 }
 
 impl MockPaypal {
     /// Moves an order's `create_time` `by` into the past.
-    fn backdate(&self, order_id: &str, by: Duration) {
+    pub(crate) fn backdate(&self, order_id: &str, by: Duration) {
         let mut orders = self.orders.lock().unwrap();
         let order = orders.get_mut(order_id).unwrap();
         let created = OffsetDateTime::parse(
@@ -366,7 +677,7 @@ impl MockPaypal {
             .unwrap());
     }
 
-    fn created_at(&self, order_id: &str) -> i64 {
+    pub(crate) fn created_at(&self, order_id: &str) -> i64 {
         OffsetDateTime::parse(
             self.orders.lock().unwrap()[order_id]["create_time"]
                 .as_str()
@@ -377,14 +688,71 @@ impl MockPaypal {
         .unix_timestamp()
     }
 
-    fn approve(&self, order_id: &str) {
+    pub(crate) fn approve(&self, order_id: &str) {
         let mut orders = self.orders.lock().unwrap();
         orders.get_mut(order_id).unwrap()["status"] = json!("APPROVED");
     }
 
+    pub(crate) fn set_order_status(&self, order_id: &str, status: &str) {
+        self.orders.lock().unwrap().get_mut(order_id).unwrap()["status"] = json!(status);
+    }
+
+    pub(crate) fn delete_order(&self, order_id: &str) {
+        self.orders.lock().unwrap().remove(order_id);
+        self.delayed_orders.lock().unwrap().remove(order_id);
+    }
+
+    pub(crate) fn reveal_order(&self, order_id: &str) {
+        self.delayed_orders.lock().unwrap().remove(order_id);
+    }
+
+    pub(crate) fn expire_capture_request_ids(&self) {
+        self.capture_idempotency.lock().unwrap().clear();
+    }
+
+    /// Appends a capture directly onto an order (and into `captures`).
+    pub(crate) fn push_capture(
+        &self,
+        order_id: &str,
+        capture_id: &str,
+        status: &str,
+        order_status: Option<&str>,
+    ) {
+        let capture = {
+            let mut orders = self.orders.lock().unwrap();
+            let order = orders.get_mut(order_id).unwrap();
+            if let Some(os) = order_status {
+                order["status"] = json!(os);
+            }
+            let capture = json!({
+                "id": capture_id,
+                "status": status,
+                "amount": order["purchase_units"][0]["amount"].clone(),
+                "custom_id": order["purchase_units"][0]["custom_id"].clone(),
+            });
+            let captures_arr = order["purchase_units"][0]
+                .as_object_mut()
+                .unwrap()
+                .entry("payments")
+                .or_insert_with(|| json!({"captures": []}))
+                .as_object_mut()
+                .unwrap()
+                .entry("captures")
+                .or_insert_with(|| json!([]))
+                .as_array_mut()
+                .unwrap();
+            captures_arr.push(capture.clone());
+            capture
+        };
+        self.captures
+            .lock()
+            .unwrap()
+            .insert(capture_id.to_owned(), capture);
+    }
+
     /// Simulates PayPal's auto-capture (ORDER_COMPLETE_ON_PAYMENT_APPROVAL):
     /// the order jumps straight to COMPLETED with a COMPLETED capture.
-    fn complete(&self, order_id: &str) {
+    pub(crate) fn complete(&self, order_id: &str) {
         let capture = {
             let mut orders = self.orders.lock().unwrap();
             let order = orders.get_mut(order_id).unwrap();
@@ -404,7 +772,7 @@ impl MockPaypal {
             .insert(capture["id"].as_str().unwrap().to_owned(), capture);
     }
 
-    fn set_capture_amount(&self, order_id: &str, value: &str) {
+    pub(crate) fn set_capture_amount(&self, order_id: &str, value: &str) {
         let capture_id = format!("ppcap_{order_id}");
         {
             let mut orders = self.orders.lock().unwrap();
@@ -417,15 +785,26 @@ impl MockPaypal {
 
     /// Changes the capture's status everywhere PayPal reports it: the
     /// standalone capture and the copy embedded in the order.
-    fn set_capture_status(&self, order_id: &str, status: &str) {
-        let capture_id = format!("ppcap_{order_id}");
-        self.orders.lock().unwrap().get_mut(order_id).unwrap()["purchase_units"][0]["payments"]
-            ["captures"][0]["status"] = json!(status);
-        let mut captures = self.captures.lock().unwrap();
-        captures.get_mut(&capture_id).unwrap()["status"] = json!(status);
+    pub(crate) fn set_capture_status(&self, order_id: &str, status: &str) {
+        self.set_named_capture_status(order_id, &format!("ppcap_{order_id}"), status);
     }
 
-    fn set_dispute(&self, dispute_id: &str, capture_id: &str) {
+    pub(crate) fn set_named_capture_status(&self, order_id: &str, capture_id: &str, status: &str) {
+        if let Some(order) = self.orders.lock().unwrap().get_mut(order_id) {
+            if let Some(arr) = order["purchase_units"][0]["payments"]["captures"].as_array_mut() {
+                for cap in arr {
+                    if cap["id"] == json!(capture_id) {
+                        cap["status"] = json!(status);
+                    }
+                }
+            }
+        }
+        if let Some(cap) = self.captures.lock().unwrap().get_mut(capture_id) {
+            cap["status"] = json!(status);
+        }
+    }
+
+    pub(crate) fn set_dispute(&self, dispute_id: &str, capture_id: &str) {
         self.disputes.lock().unwrap().insert(
             dispute_id.to_owned(),
             json!({
@@ -437,19 +816,27 @@ impl MockPaypal {
     }
 }
 
-async fn mock_paypal_token() -> impl IntoResponse {
+async fn mock_paypal_token(State(mock): State<MockPaypal>) -> axum::response::Response {
+    if *mock.token_unavailable.lock().unwrap() {
+        return (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "temporarily_unavailable"})),
+        )
+            .into_response();
+    }
     Json(json!({
         "access_token": "mock_paypal_token",
         "token_type": "Bearer",
         "expires_in": 3600,
     }))
+    .into_response()
 }
 
 async fn mock_paypal_create_order(
     State(mock): State<MockPaypal>,
     headers: HeaderMap,
     body: Bytes,
-) -> impl IntoResponse {
+) -> axum::response::Response {
     mock.create_calls
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let request_id = headers
@@ -469,6 +856,13 @@ async fn mock_paypal_create_order(
             let _ = gate.await;
         }
     }
+    if let Some((status, err_body)) = mock.create_errors.lock().unwrap().pop_front() {
+        return (
+            axum::http::StatusCode::from_u16(status).unwrap(),
+            Json(err_body),
+        )
+            .into_response();
+    }
     let body_text = String::from_utf8(body.to_vec()).unwrap();
     {
         let creates = mock.creates.lock().unwrap();
@@ -477,7 +871,7 @@ async fn mock_paypal_create_order(
             if *key == request_id {
                 let id = format!("pporder_{}", index + 1);
                 let order = mock.orders.lock().unwrap().get(&id).cloned().unwrap();
-                return Json(order);
+                return Json(order).into_response();
             }
         }
     }
@@ -485,12 +879,12 @@ async fn mock_paypal_create_order(
     let mut counter = mock.counter.lock().unwrap();
     *counter += 1;
     let id = format!("pporder_{}", *counter);
-    let order = json!({
+    let mut order = json!({
         "id": id,
         "status": "CREATED",
         "intent": parsed["intent"],
         "processing_instruction": parsed["processing_instruction"],
-        "create_time": (OffsetDateTime::now_utc()
+        "create_time": (mock.clock.now()
             + time::Duration::seconds(std::mem::take(
                 &mut *mock.next_create_time_ahead.lock().unwrap()
             )))
@@ -507,7 +901,6 @@ async fn mock_paypal_create_order(
              "href": format!("https://sandbox.paypal.test/checkoutnow?token={id}")}
         ]
     });
-    let mut order = order;
     if std::mem::take(&mut *mock.omit_next_create_time.lock().unwrap()) {
         order.as_object_mut().unwrap().remove("create_time");
     }
@@ -516,13 +909,36 @@ async fn mock_paypal_create_order(
         .unwrap()
         .insert(id.clone(), order.clone());
     mock.creates.lock().unwrap().push((request_id, body_text));
-    Json(order)
+    Json(order).into_response()
 }
 
 async fn mock_paypal_get_order(
     State(mock): State<MockPaypal>,
     Path(id): Path<String>,
 ) -> axum::response::Response {
+    mock.order_reads
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let gate = mock.order_read_gate.lock().unwrap().take();
+    if let Some(gate) = gate {
+        let _ = gate.await;
+    }
+    if *mock.orders_unavailable.lock().unwrap() {
+        return (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"name": "INTERNAL_SERVICE_ERROR"})),
+        )
+            .into_response();
+    }
+    if let Some((status, body)) = mock.order_get_errors.lock().unwrap().get(&id).cloned() {
+        return (
+            axum::http::StatusCode::from_u16(status).unwrap(),
+            Json(body),
+        )
+            .into_response();
+    }
+    if let Some(delayed) = mock.delayed_orders.lock().unwrap().get(&id).cloned() {
+        return Json(delayed).into_response();
+    }
     match mock.orders.lock().unwrap().get(&id) {
         Some(order) => Json(order.clone()).into_response(),
         None => (
@@ -536,7 +952,118 @@ async fn mock_paypal_get_order(
 async fn mock_paypal_capture_order(
     State(mock): State<MockPaypal>,
     Path(id): Path<String>,
+    headers: HeaderMap,
 ) -> axum::response::Response {
+    mock.capture_arrived
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let gate = mock.capture_gate.lock().unwrap().take();
+    if let Some(gate) = gate {
+        let _ = gate.await;
+    }
+    let request_id = headers
+        .get("paypal-request-id")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    mock.capture_requests
+        .lock()
+        .unwrap()
+        .push((id.clone(), request_id.clone()));
+
+    if !request_id.is_empty() {
+        if let Some((status, body)) = mock
+            .capture_idempotency
+            .lock()
+            .unwrap()
+            .get(&request_id)
+            .cloned()
+        {
+            return (
+                axum::http::StatusCode::from_u16(status).unwrap(),
+                Json(body),
+            )
+                .into_response();
+        }
+    }
+
+    let script = mock.capture_scripts.lock().unwrap().pop_front();
+    if let Some(PaypalCaptureScript::Delay(dur)) = script {
+        tokio::time::sleep(dur).await;
+    } else if let Some(script) = script {
+        match script {
+            PaypalCaptureScript::Error { status, body } => {
+                *mock.capture_calls.lock().unwrap() += 1;
+                return (
+                    axum::http::StatusCode::from_u16(status).unwrap(),
+                    Json(body),
+                )
+                    .into_response();
+            }
+            PaypalCaptureScript::CaptureThenError {
+                capture_status,
+                capture_id,
+                error_status,
+                error_body,
+                delayed_read,
+            } => {
+                *mock.capture_calls.lock().unwrap() += 1;
+                let cap_id = capture_id.unwrap_or_else(|| format!("ppcap_{id}"));
+                let stale = mock.orders.lock().unwrap().get(&id).cloned();
+                if delayed_read {
+                    if let Some(stale) = stale {
+                        mock.delayed_orders
+                            .lock()
+                            .unwrap()
+                            .insert(id.clone(), stale);
+                    }
+                }
+                let os = if capture_status == "COMPLETED" || capture_status == "PENDING" {
+                    Some("COMPLETED")
+                } else {
+                    None
+                };
+                mock.push_capture(&id, &cap_id, &capture_status, os);
+                return (
+                    axum::http::StatusCode::from_u16(error_status).unwrap(),
+                    Json(error_body),
+                )
+                    .into_response();
+            }
+            PaypalCaptureScript::CaptureWithStatus {
+                order_status,
+                capture_status,
+                capture_id,
+                delayed_read,
+                with_dispute,
+            } => {
+                *mock.capture_calls.lock().unwrap() += 1;
+                let cap_id = capture_id.unwrap_or_else(|| format!("ppcap_{id}"));
+                let stale = mock.orders.lock().unwrap().get(&id).cloned();
+                if delayed_read {
+                    if let Some(stale) = stale {
+                        mock.delayed_orders
+                            .lock()
+                            .unwrap()
+                            .insert(id.clone(), stale);
+                    }
+                }
+                mock.push_capture(&id, &cap_id, &capture_status, Some(&order_status));
+                if with_dispute {
+                    mock.set_dispute(&format!("PP-D-{cap_id}"), &cap_id);
+                }
+                let resp = mock.orders.lock().unwrap().get(&id).cloned().unwrap();
+                if !request_id.is_empty() {
+                    mock.capture_idempotency
+                        .lock()
+                        .unwrap()
+                        .insert(request_id, (200, resp.clone()));
+                }
+                return Json(resp).into_response();
+            }
+            PaypalCaptureScript::Delay(_) => unreachable!(),
+        }
+    }
+
     let capture = {
         let mut orders = mock.orders.lock().unwrap();
         let Some(order) = orders.get_mut(&id) else {
@@ -546,6 +1073,16 @@ async fn mock_paypal_capture_order(
             )
                 .into_response();
         };
+        if order["status"] == json!("COMPLETED") {
+            return (
+                axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({
+                    "name": "UNPROCESSABLE_ENTITY",
+                    "details": [{"issue": "ORDER_ALREADY_CAPTURED"}]
+                })),
+            )
+                .into_response();
+        }
         if order["status"] != json!("APPROVED") {
             return (
                 axum::http::StatusCode::UNPROCESSABLE_ENTITY,
@@ -562,7 +1099,18 @@ async fn mock_paypal_capture_order(
             "amount": order["purchase_units"][0]["amount"].clone(),
             "custom_id": order["purchase_units"][0]["custom_id"].clone(),
         });
-        order["purchase_units"][0]["payments"] = json!({"captures": [capture.clone()]});
+        let captures_arr = order["purchase_units"][0]
+            .as_object_mut()
+            .unwrap()
+            .entry("payments")
+            .or_insert_with(|| json!({"captures": []}))
+            .as_object_mut()
+            .unwrap()
+            .entry("captures")
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .unwrap();
+        captures_arr.push(capture.clone());
         let response = order.clone();
         mock.captures
             .lock()
@@ -570,6 +1118,12 @@ async fn mock_paypal_capture_order(
             .insert(capture["id"].as_str().unwrap().to_owned(), capture);
         response
     };
+    if !request_id.is_empty() {
+        mock.capture_idempotency
+            .lock()
+            .unwrap()
+            .insert(request_id, (200, capture.clone()));
+    }
     Json(capture).into_response()
 }
 
@@ -679,8 +1233,8 @@ async fn mock_paypal_verify_webhook(body: Bytes) -> axum::response::Response {
 type CapturedForward = (String, Option<String>, Vec<u8>);
 
 #[derive(Clone, Default)]
-struct MockPaykit {
-    requests: Arc<Mutex<Vec<CapturedForward>>>,
+pub(crate) struct MockPaykit {
+    pub(crate) requests: Arc<Mutex<Vec<CapturedForward>>>,
 }
 
 async fn mock_paykit_invoices(
@@ -715,35 +1269,39 @@ async fn mock_paykit_status(
 
 // -- harness -------------------------------------------------------------------
 
-struct Harness {
-    base: String,
-    store: Arc<dyn CorrelationStore>,
-    memory: Arc<MemoryStore>,
-    processors: Arc<Processors>,
-    stripe_mock: MockStripe,
-    paypal_mock: MockPaypal,
-    paykit_mock: MockPaykit,
-    http: reqwest::Client,
-    settlement_delay: Duration,
-    app: Arc<AppState>,
+pub(crate) struct Harness {
+    pub(crate) base: String,
+    pub(crate) store: Arc<dyn CorrelationStore>,
+    pub(crate) memory: Arc<MemoryStore>,
+    pub(crate) processors: Arc<Processors>,
+    pub(crate) stripe_mock: MockStripe,
+    pub(crate) paypal_mock: MockPaypal,
+    pub(crate) paykit_mock: MockPaykit,
+    pub(crate) http: reqwest::Client,
+    pub(crate) settlement_delay: Duration,
+    pub(crate) clock: TestClock,
+    pub(crate) app: Arc<AppState>,
 }
 
 #[derive(Clone, Copy)]
-struct HarnessOptions {
-    settlement_delay: Duration,
-    with_stripe: bool,
-    with_paypal: bool,
-    paypal_webhook_id: bool,
+pub(crate) struct HarnessOptions {
+    pub(crate) settlement_delay: Duration,
+    pub(crate) with_stripe: bool,
+    pub(crate) with_paypal: bool,
+    pub(crate) paypal_webhook_id: bool,
     /// (permits, wait) of the checkout store-call gate.
-    checkout_db_gate: (usize, Duration),
+    pub(crate) checkout_db_gate: (usize, Duration),
     /// (rate per second, burst) of the checkout-session limiter.
-    checkout_bucket: (u64, u64),
-    status_pull_freshness: Duration,
+    pub(crate) checkout_bucket: (u64, u64),
+    pub(crate) status_pull_freshness: Duration,
     /// (rate per second, burst) of the status processor-pull limiter.
-    status_pull_bucket: (u64, u64),
+    pub(crate) status_pull_bucket: (u64, u64),
     /// (rate per second, burst) of the pull budget reserved for confirmed
     /// polls and promotion.
-    settlement_pull_bucket: (u64, u64),
+    pub(crate) settlement_pull_bucket: (u64, u64),
+    pub(crate) gate: GateResults,
+    pub(crate) pull_ctx: Option<PullContext>,
+    pub(crate) paypal_order_ttl_seconds: i64,
 }
 
 impl Default for HarnessOptions {
@@ -758,11 +1316,14 @@ impl Default for HarnessOptions {
             status_pull_freshness: Duration::from_secs(15),
             status_pull_bucket: (1000, 1000),
             settlement_pull_bucket: (1000, 1000),
+            gate: GateResults::COMPILED,
+            pull_ctx: None,
+            paypal_order_ttl_seconds: DEFAULT_PAYPAL_ORDER_TTL_SECONDS as i64,
         }
     }
 }
 
-async fn spawn(app: Router) -> String {
+pub(crate) async fn spawn(app: Router) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -771,13 +1332,13 @@ async fn spawn(app: Router) -> String {
     format!("http://{addr}")
 }
 
-async fn build_harness(options: HarnessOptions) -> Harness {
+pub(crate) async fn build_harness(options: HarnessOptions) -> Harness {
     build_harness_with_stores(options, None).await
 }
 
 /// `store` replaces the in-memory store the router and worker use, and also
 /// serves /checkout-sessions; the `memory` handle then stays empty.
-async fn build_harness_with_store(
+pub(crate) async fn build_harness_with_store(
     options: HarnessOptions,
     store: Arc<dyn CorrelationStore>,
 ) -> Harness {
@@ -785,22 +1346,33 @@ async fn build_harness_with_store(
 }
 
 /// `stores` is (main store, checkout store), replacing the in-memory store.
-async fn build_harness_with_stores(
+pub(crate) async fn build_harness_with_stores(
     options: HarnessOptions,
     stores: Option<(Arc<dyn CorrelationStore>, Arc<dyn CorrelationStore>)>,
 ) -> Harness {
-    let stripe_mock = MockStripe::default();
+    let clock = TestClock::default();
+    let stripe_mock = MockStripe {
+        clock: clock.clone(),
+        ..MockStripe::default()
+    };
     let stripe_url = spawn(
         Router::new()
             .route("/v1/checkout/sessions", post(mock_create_session))
             .route("/v1/checkout/sessions/{id}", get(mock_get_session))
+            .route(
+                "/v1/checkout/sessions/{id}/expire",
+                post(mock_expire_session),
+            )
             .route("/v1/charges/{id}", get(mock_get_charge))
             .route("/v1/payment_intents/{id}", get(mock_get_payment_intent))
             .with_state(stripe_mock.clone()),
     )
     .await;
 
-    let paypal_mock = MockPaypal::default();
+    let paypal_mock = MockPaypal {
+        clock: clock.clone(),
+        ..MockPaypal::default()
+    };
     let paypal_url = spawn(
         Router::new()
             .route("/v1/oauth2/token", post(mock_paypal_token))
@@ -891,6 +1463,8 @@ async fn build_harness_with_stores(
     let default_processor = processors
         .sole_configured()
         .unwrap_or(ProcessorKind::Stripe);
+    let mut pull_ctx = options.pull_ctx.unwrap_or_else(PullContext::production);
+    pull_ctx.gate = options.gate;
     let state = Arc::new(AppState {
         trusted_key: locks_key().verifying_key(),
         store: store.clone(),
@@ -905,6 +1479,9 @@ async fn build_harness_with_stores(
         checkout_success_url: "https://app.test/success".into(),
         checkout_cancel_url: "https://app.test/cancel".into(),
         buyer_return_origins: vec![ORIGIN_A.into(), ORIGIN_B.into()],
+        paypal_order_ttl_seconds: options.paypal_order_ttl_seconds,
+        clock: Arc::new(clock.clone()),
+        pull_ctx,
         checkout_db_gate: CheckoutDbGate::new(
             options.checkout_db_gate.0,
             options.checkout_db_gate.1,
@@ -934,10 +1511,11 @@ async fn build_harness_with_stores(
         paykit_mock,
         http: reqwest::Client::new(),
         settlement_delay: options.settlement_delay,
+        clock,
     }
 }
 
-async fn harness_with_delay(settlement_delay: Duration) -> Harness {
+pub(crate) async fn harness_with_delay(settlement_delay: Duration) -> Harness {
     build_harness(HarnessOptions {
         settlement_delay,
         ..HarnessOptions::default()
@@ -945,11 +1523,11 @@ async fn harness_with_delay(settlement_delay: Duration) -> Harness {
     .await
 }
 
-async fn harness() -> Harness {
+pub(crate) async fn harness() -> Harness {
     build_harness(HarnessOptions::default()).await
 }
 
-async fn harness_paypal_only(settlement_delay: Duration) -> Harness {
+pub(crate) async fn harness_paypal_only(settlement_delay: Duration) -> Harness {
     build_harness(HarnessOptions {
         settlement_delay,
         with_stripe: false,
@@ -959,7 +1537,7 @@ async fn harness_paypal_only(settlement_delay: Duration) -> Harness {
     .await
 }
 
-async fn harness_dual(settlement_delay: Duration) -> Harness {
+pub(crate) async fn harness_dual(settlement_delay: Duration) -> Harness {
     build_harness(HarnessOptions {
         settlement_delay,
         with_stripe: true,
@@ -970,17 +1548,18 @@ async fn harness_dual(settlement_delay: Duration) -> Harness {
 }
 
 /// The reversal watch the worker tests run with.
-const WATCH: ReversalWatch = ReversalWatch {
+pub(crate) const WATCH: ReversalWatch = ReversalWatch {
     window: Duration::from_secs(180 * 86_400),
     recheck_interval: Duration::from_secs(3600),
 };
 
 impl Harness {
     /// One poll-worker pass at `now`.
-    async fn tick(&self, now: OffsetDateTime) {
+    pub(crate) async fn tick(&self, now: OffsetDateTime) {
         crate::worker::tick(
             &self.store,
             &self.processors,
+            self.app.pull_ctx,
             self.settlement_delay,
             WATCH,
             now,
@@ -988,7 +1567,7 @@ impl Harness {
         .await;
     }
 
-    async fn state(&self, bundle: &str) -> CorrelationState {
+    pub(crate) async fn state(&self, bundle: &str) -> CorrelationState {
         self.store
             .get(CREATOR, bundle)
             .await
@@ -997,7 +1576,7 @@ impl Harness {
             .state
     }
 
-    async fn signed_post(&self, path: &str, body: &[u8]) -> reqwest::Response {
+    pub(crate) async fn signed_post(&self, path: &str, body: &[u8]) -> reqwest::Response {
         self.http
             .post(format!("{}{path}", self.base))
             .header("content-type", "application/json")
@@ -1008,7 +1587,7 @@ impl Harness {
             .unwrap()
     }
 
-    async fn invoice(&self, lock: &str, bundle: &str) -> reqwest::Response {
+    pub(crate) async fn invoice(&self, lock: &str, bundle: &str) -> reqwest::Response {
         let body = canonical(&json!({
             "bundle_id": bundle,
             "lock_resource": format!("{CREATOR}/pub/locks.app/{lock}.json"),
@@ -1017,7 +1596,7 @@ impl Harness {
         self.signed_post("/invoices", &body).await
     }
 
-    async fn status(&self, bundle: &str) -> Value {
+    pub(crate) async fn status(&self, bundle: &str) -> Value {
         let body = canonical(&json!({"bundle_id": bundle, "creator": CREATOR}));
         self.signed_post("/transactions/status", &body)
             .await
@@ -1037,7 +1616,7 @@ impl Harness {
         )
     }
 
-    async fn send_webhook(&self, event: &Value) -> reqwest::Response {
+    pub(crate) async fn send_webhook(&self, event: &Value) -> reqwest::Response {
         let payload = serde_json::to_vec(event).unwrap();
         let now = OffsetDateTime::now_utc().unix_timestamp();
         self.http
@@ -1052,7 +1631,7 @@ impl Harness {
     /// Delivers a PayPal webhook whose transmission signature covers
     /// `signed_over` — pass the payload itself for a valid delivery, or
     /// different bytes to simulate tampering.
-    async fn send_paypal_webhook_signed_over(
+    pub(crate) async fn send_paypal_webhook_signed_over(
         &self,
         payload: Vec<u8>,
         signed_over: &[u8],
@@ -1082,18 +1661,22 @@ impl Harness {
             .unwrap()
     }
 
-    async fn send_paypal_webhook(&self, event: &Value) -> reqwest::Response {
+    pub(crate) async fn send_paypal_webhook(&self, event: &Value) -> reqwest::Response {
         let payload = serde_json::to_vec(event).unwrap();
         let signed_over = payload.clone();
         self.send_paypal_webhook_signed_over(payload, &signed_over)
             .await
     }
 
-    async fn checkout(&self, bundle: &str, processor: Option<&str>) -> reqwest::Response {
+    pub(crate) async fn checkout(
+        &self,
+        bundle: &str,
+        processor: Option<&str>,
+    ) -> reqwest::Response {
         self.checkout_with_origin(bundle, processor, None).await
     }
 
-    async fn checkout_with_origin(
+    pub(crate) async fn checkout_with_origin(
         &self,
         bundle: &str,
         processor: Option<&str>,
@@ -1188,7 +1771,7 @@ async fn usd_invoice_creates_idempotent_checkout_session() {
     assert_eq!(harness.stripe_mock.creates.lock().unwrap().len(), 1);
 
     let (idempotency_key, form) = harness.stripe_mock.creates.lock().unwrap()[0].clone();
-    assert!(idempotency_key.starts_with("fiatv2-"));
+    assert!(idempotency_key.starts_with("fiatv3-"));
     assert!(form.contains("mode=payment"));
     assert!(form.contains("unit_amount%5D=1999"));
     assert!(form.contains("currency%5D=usd"));
@@ -1395,7 +1978,7 @@ async fn checkout_sessions_returns_url_and_reminting_only_after_expiry() {
     // Force expiry -> replacement is minted with a new idempotency key.
     harness
         .store
-        .set_session(
+        .record_session(
             CREATOR,
             BUNDLE,
             "stripe",
@@ -1404,6 +1987,7 @@ async fn checkout_sessions_returns_url_and_reminting_only_after_expiry() {
             1,
             1,
             None,
+            harness.clock.now(),
         )
         .await
         .unwrap();
@@ -1503,9 +2087,11 @@ async fn paypal_only_invoice_mints_order_eagerly_and_idempotently() {
     assert_eq!(harness.paypal_mock.creates.lock().unwrap().len(), 1);
 
     let (request_id, body) = harness.paypal_mock.creates.lock().unwrap()[0].clone();
-    assert!(request_id.starts_with("fiatv2-"));
+    assert!(request_id.starts_with("fiatv3-"));
     let body: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(body["intent"], "CAPTURE");
+    // Pre-gate default (`paypal_auto_capture = true`) keeps sending the instruction
+    // until FV-3 sandbox settles C10.
     assert_eq!(
         body["processing_instruction"],
         "ORDER_COMPLETE_ON_PAYMENT_APPROVAL"
@@ -1913,7 +2499,7 @@ async fn paypal_checkout_remints_on_the_same_processor_after_expiry() {
     // Force expiry -> replacement is minted, still on paypal.
     harness
         .store
-        .set_session(
+        .record_session(
             CREATOR,
             BUNDLE,
             "paypal",
@@ -1922,6 +2508,7 @@ async fn paypal_checkout_remints_on_the_same_processor_after_expiry() {
             1,
             1,
             None,
+            harness.clock.now(),
         )
         .await
         .unwrap();
@@ -2077,7 +2664,7 @@ async fn bound_origin_is_persistent_and_immutable() {
     // origin-less write over an origin-bound row.)
     harness
         .store
-        .set_session(
+        .record_session(
             CREATOR,
             BUNDLE,
             "stripe",
@@ -2086,6 +2673,7 @@ async fn bound_origin_is_persistent_and_immutable() {
             1,
             2,
             Some(ORIGIN_A),
+            harness.clock.now(),
         )
         .await
         .unwrap();
@@ -2113,7 +2701,7 @@ async fn bound_origin_is_persistent_and_immutable() {
 
 /// Polls until `expected` create calls have ARRIVED at the mock (they may
 /// still be parked on the one-shot gate) — no fixed sleeps in race tests.
-async fn wait_for_create_calls(calls: &std::sync::atomic::AtomicUsize, expected: usize) {
+pub(crate) async fn wait_for_create_calls(calls: &std::sync::atomic::AtomicUsize, expected: usize) {
     for _ in 0..1000 {
         if calls.load(std::sync::atomic::Ordering::SeqCst) >= expected {
             return;
@@ -2125,7 +2713,7 @@ async fn wait_for_create_calls(calls: &std::sync::atomic::AtomicUsize, expected:
 
 /// Fires a bare (no processor, no origin) checkout request in the
 /// background: the race loser in the concurrent-binding tests below.
-fn spawn_plain_checkout(base: &str) -> tokio::task::JoinHandle<reqwest::Response> {
+pub(crate) fn spawn_plain_checkout(base: &str) -> tokio::task::JoinHandle<reqwest::Response> {
     let url = format!("{base}/checkout-sessions");
     tokio::spawn(async move {
         reqwest::Client::new()
@@ -2139,14 +2727,9 @@ fn spawn_plain_checkout(base: &str) -> tokio::task::JoinHandle<reqwest::Response
 
 // Regression: a no-origin mint that read the row before a concurrent
 // origin-A mint persisted must never clobber the A binding with its
-// static-fallback session. The gate parks the no-origin mint inside the
-// mock create, guaranteeing the interleaving under test: loser read +
-// mint in flight -> winner mints and persists (binds A) -> loser's
-// fallback-URL mint persists last and is rejected by the conditional
-// UPDATE, so the loser is served the bound A session instead. Both mints
-// carry the same attempt and keys that differ only by redirect URLs, so
-// the origin guard and the equal-attempt session guard each refuse the
-// loser.
+// static-fallback session. Under C3, because the winning session's bound
+// origin (A) differs from the loser's effective origin (None), the loser
+// gets 409 `invoice_conflict` instead of being served another origin's URLs.
 #[tokio::test]
 async fn stripe_concurrent_fallback_mint_cannot_clobber_an_origin_binding() {
     let harness = harness().await;
@@ -2157,7 +2740,7 @@ async fn stripe_concurrent_fallback_mint_cannot_clobber_an_origin_binding() {
     assert!(
         harness
             .store
-            .set_session(
+            .record_session(
                 CREATOR,
                 BUNDLE,
                 "stripe",
@@ -2166,6 +2749,7 @@ async fn stripe_concurrent_fallback_mint_cannot_clobber_an_origin_binding() {
                 1,
                 1,
                 None,
+                harness.clock.now(),
             )
             .await
             .unwrap(),
@@ -2195,12 +2779,12 @@ async fn stripe_concurrent_fallback_mint_cannot_clobber_an_origin_binding() {
         "form was: {winner_form}"
     );
 
-    // The loser's fallback-URL mint now persists last — and must lose.
+    // The loser's fallback-URL mint now persists last — loses and gets 409 (C3).
     release.send(()).unwrap();
     let loser_response = loser.await.unwrap();
-    assert_eq!(loser_response.status().as_u16(), 200);
+    assert_eq!(loser_response.status().as_u16(), 409);
     let loser_body: Value = loser_response.json().await.unwrap();
-    assert_eq!(loser_body["checkout_url"], winner["checkout_url"]);
+    assert_eq!(loser_body["error"]["code"], "invoice_conflict");
 
     // The loser's mint really carried the static fallback URLs — it was
     // minted against them, yet never persisted and never served.
@@ -2231,7 +2815,7 @@ async fn stripe_concurrent_fallback_mint_over_expired_binding_conflicts() {
     let row = harness.store.get(CREATOR, BUNDLE).await.unwrap().unwrap();
     harness
         .store
-        .set_session(
+        .record_session(
             CREATOR,
             BUNDLE,
             "stripe",
@@ -2240,6 +2824,7 @@ async fn stripe_concurrent_fallback_mint_over_expired_binding_conflicts() {
             1,
             1,
             None,
+            harness.clock.now(),
         )
         .await
         .unwrap();
@@ -2260,7 +2845,7 @@ async fn stripe_concurrent_fallback_mint_over_expired_binding_conflicts() {
     assert!(
         harness
             .store
-            .set_session(
+            .record_session(
                 CREATOR,
                 BUNDLE,
                 "stripe",
@@ -2269,6 +2854,7 @@ async fn stripe_concurrent_fallback_mint_over_expired_binding_conflicts() {
                 1,
                 2,
                 Some(ORIGIN_A),
+                harness.clock.now(),
             )
             .await
             .unwrap(),
@@ -2291,7 +2877,8 @@ async fn stripe_concurrent_fallback_mint_over_expired_binding_conflicts() {
 }
 
 // Same race on the PayPal leg: the gated loser's fallback-URL order mints
-// last, loses the conditional persist, and is served the bound A order.
+// last, loses the conditional persist, and gets 409 under C3 because the
+// winning order's bound origin (A) differs from the loser's effective origin.
 #[tokio::test]
 async fn paypal_concurrent_fallback_mint_cannot_clobber_an_origin_binding() {
     let harness = harness_paypal_only(Duration::from_secs(300)).await;
@@ -2300,7 +2887,7 @@ async fn paypal_concurrent_fallback_mint_cannot_clobber_an_origin_binding() {
     let row = harness.store.get(CREATOR, BUNDLE).await.unwrap().unwrap();
     harness
         .store
-        .set_session(
+        .record_session(
             CREATOR,
             BUNDLE,
             "paypal",
@@ -2309,6 +2896,7 @@ async fn paypal_concurrent_fallback_mint_cannot_clobber_an_origin_binding() {
             1,
             1,
             None,
+            harness.clock.now(),
         )
         .await
         .unwrap();
@@ -2337,9 +2925,9 @@ async fn paypal_concurrent_fallback_mint_cannot_clobber_an_origin_binding() {
 
     release.send(()).unwrap();
     let loser_response = loser.await.unwrap();
-    assert_eq!(loser_response.status().as_u16(), 200);
+    assert_eq!(loser_response.status().as_u16(), 409);
     let loser_body: Value = loser_response.json().await.unwrap();
-    assert_eq!(loser_body["checkout_url"], winner["checkout_url"]);
+    assert_eq!(loser_body["error"]["code"], "invoice_conflict");
 
     // The loser's minted order carried the static fallback URLs.
     let loser_mint: Value =
@@ -2450,7 +3038,24 @@ async fn dispute_before_detection_never_marks_paid() {
     harness.stripe_mock.set_payment_status("cs_test_1", "paid");
     harness.stripe_mock.dispute("cs_test_1");
     assert_eq!(harness.status(BUNDLE).await["status"], "undetected");
-    assert_eq!(harness.state(BUNDLE).await, CorrelationState::Reversed);
+    // C6: a reversal seen before any payment leaves the row `created` with
+    // `reversal_seen_at` set and marks only that session `reversed`.
+    let row = harness.store.get(CREATOR, BUNDLE).await.unwrap().unwrap();
+    assert_eq!(row.state, CorrelationState::Created);
+    assert!(row.reversal_seen_at.is_some());
+    assert_eq!(
+        harness
+            .store
+            .find_session("stripe", "cs_test_1")
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .status,
+        crate::store::SessionStatus::Reversed
+    );
+    // FV-4 b: checkout refuses to mint a new session after a reversal seen before detection.
+    assert_eq!(harness.checkout(BUNDLE, None).await.status().as_u16(), 409);
 }
 
 #[tokio::test]
@@ -2988,7 +3593,7 @@ async fn a_lost_race_re_read_beyond_the_wait_gets_503_without_a_store_call() {
     // The Stripe persist loses to the PayPal binding and pauses inside the
     // store call, holding the only permit. A waiter queued now gets that
     // permit next, so the re-read that follows has to wait.
-    let (reached, resume) = harness.memory.pause_next_set_session();
+    let (reached, resume) = harness.memory.pause_next_record_session();
     release.send(()).unwrap();
     reached.await.unwrap();
     let semaphore = harness.app.checkout_db_gate.semaphore();
@@ -3259,139 +3864,550 @@ async fn a_refund_seen_after_the_freshness_window_flips_the_status() {
 /// promotion: the interleaving in which a webhook or the poll worker records
 /// a refund between a clean promotion pull and the `paid -> confirmed`
 /// update.
+macro_rules! impl_delegating_store {
+    ($ty:ty, $on_call:expr, { $($custom:item)* }) => {
+        #[async_trait]
+        impl CorrelationStore for $ty {
+            $($custom)*
+            async fn insert_new(&self, new: NewCorrelation) -> Result<InsertOutcome, StoreError> {
+            ($on_call)(self, "insert_new");
+            self.inner.insert_new(new).await
+        }
+        async fn record_session(
+            &self,
+            creator: &str,
+            bundle_id: &str,
+            processor: &str,
+            session_id: &str,
+            checkout_url: &str,
+            checkout_expires_at: i64,
+            session_attempt: i32,
+            return_origin: Option<&str>,
+            now: OffsetDateTime,
+        ) -> Result<bool, StoreError> {
+            ($on_call)(self, "record_session");
+            self.inner
+                .record_session(
+                    creator,
+                    bundle_id,
+                    processor,
+                    session_id,
+                    checkout_url,
+                    checkout_expires_at,
+                    session_attempt,
+                    return_origin,
+                    now,
+                )
+                .await
+        }
+        async fn adopt_current_session(
+            &self,
+            creator: &str,
+            bundle_id: &str,
+            now: OffsetDateTime,
+        ) -> Result<(), StoreError> {
+            ($on_call)(self, "adopt_current_session");
+            self.inner
+                .adopt_current_session(creator, bundle_id, now)
+                .await
+        }
+        async fn unadopted_correlations(
+            &self,
+            limit: i64,
+        ) -> Result<Vec<(String, String)>, StoreError> {
+            ($on_call)(self, "unadopted_correlations");
+            self.inner.unadopted_correlations(limit).await
+        }
+        async fn legacy_rows_awaiting_repair(
+            &self,
+            limit: i64,
+        ) -> Result<Vec<Correlation>, StoreError> {
+            ($on_call)(self, "legacy_rows_awaiting_repair");
+            self.inner.legacy_rows_awaiting_repair(limit).await
+        }
+        async fn mark_legacy_repair_warned(
+            &self,
+            creator: &str,
+            bundle_id: &str,
+            at: OffsetDateTime,
+        ) -> Result<bool, StoreError> {
+            ($on_call)(self, "mark_legacy_repair_warned");
+            self.inner
+                .mark_legacy_repair_warned(creator, bundle_id, at)
+                .await
+        }
+        async fn skip_session_attempt(
+            &self,
+            creator: &str,
+            bundle_id: &str,
+            session_attempt: i32,
+        ) -> Result<(), StoreError> {
+            ($on_call)(self, "skip_session_attempt");
+            self.inner
+                .skip_session_attempt(creator, bundle_id, session_attempt)
+                .await
+        }
+        async fn bump_mint_nonce(
+            &self,
+            creator: &str,
+            bundle_id: &str,
+        ) -> Result<(), StoreError> {
+            ($on_call)(self, "bump_mint_nonce");
+            self.inner.bump_mint_nonce(creator, bundle_id).await
+        }
+        async fn begin_retire(
+            &self,
+            creator: &str,
+            bundle_id: &str,
+            processor: &str,
+            session_id: &str,
+            at: OffsetDateTime,
+        ) -> Result<bool, StoreError> {
+            ($on_call)(self, "begin_retire");
+            self.inner
+                .begin_retire(creator, bundle_id, processor, session_id, at)
+                .await
+        }
+        async fn end_retire(
+            &self,
+            creator: &str,
+            bundle_id: &str,
+            processor: &str,
+            session_id: &str,
+        ) -> Result<(), StoreError> {
+            ($on_call)(self, "end_retire");
+            self.inner
+                .end_retire(creator, bundle_id, processor, session_id)
+                .await
+        }
+        async fn mark_session_paid(
+            &self,
+            creator: &str,
+            bundle_id: &str,
+            processor: &str,
+            session_id: &str,
+            amount_matched: bool,
+            reference: Option<&str>,
+            paid_at: OffsetDateTime,
+        ) -> Result<SessionPaid, StoreError> {
+            ($on_call)(self, "mark_session_paid");
+            self.inner
+                .mark_session_paid(
+                    creator,
+                    bundle_id,
+                    processor,
+                    session_id,
+                    amount_matched,
+                    reference,
+                    paid_at,
+                )
+                .await
+        }
+        async fn mark_reversed(
+            &self,
+            creator: &str,
+            bundle_id: &str,
+            processor: &str,
+            session_id: &str,
+            reference: &str,
+            reversed_at: OffsetDateTime,
+        ) -> Result<ReversalOutcome, StoreError> {
+            ($on_call)(self, "mark_reversed");
+            self.inner
+                .mark_reversed(
+                    creator,
+                    bundle_id,
+                    processor,
+                    session_id,
+                    reference,
+                    reversed_at,
+                )
+                .await
+        }
+        async fn close_session(
+            &self,
+            creator: &str,
+            bundle_id: &str,
+            processor: &str,
+            session_id: &str,
+            at: OffsetDateTime,
+        ) -> Result<bool, StoreError> {
+            ($on_call)(self, "close_session");
+            self.inner
+                .close_session(creator, bundle_id, processor, session_id, at)
+                .await
+        }
+        async fn mark_session_unresolved(
+            &self,
+            creator: &str,
+            bundle_id: &str,
+            processor: &str,
+            session_id: &str,
+        ) -> Result<bool, StoreError> {
+            ($on_call)(self, "mark_session_unresolved");
+            self.inner
+                .mark_session_unresolved(creator, bundle_id, processor, session_id)
+                .await
+        }
+        async fn mark_session_seen(
+            &self,
+            processor: &str,
+            session_id: &str,
+            observation: SessionObservation,
+        ) -> Result<(), StoreError> {
+            ($on_call)(self, "mark_session_seen");
+            self.inner
+                .mark_session_seen(processor, session_id, observation)
+                .await
+        }
+        async fn claim_capture(
+            &self,
+            creator: &str,
+            bundle_id: &str,
+            session_id: &str,
+            now: OffsetDateTime,
+            lease_duration: Duration,
+            approval_window: Duration,
+        ) -> Result<Option<CaptureClaim>, StoreError> {
+            ($on_call)(self, "claim_capture");
+            self.inner
+                .claim_capture(
+                    creator,
+                    bundle_id,
+                    session_id,
+                    now,
+                    lease_duration,
+                    approval_window,
+                )
+                .await
+        }
+        async fn record_capture_outcome(
+            &self,
+            creator: &str,
+            bundle_id: &str,
+            session_id: &str,
+            lease_token: &str,
+            outcome: CaptureOutcome,
+            known_capture_id: Option<&str>,
+            now: OffsetDateTime,
+        ) -> Result<bool, StoreError> {
+            ($on_call)(self, "record_capture_outcome");
+            self.inner
+                .record_capture_outcome(
+                    creator,
+                    bundle_id,
+                    session_id,
+                    lease_token,
+                    outcome,
+                    known_capture_id,
+                    now,
+                )
+                .await
+        }
+        async fn end_capture_attempt(
+            &self,
+            creator: &str,
+            bundle_id: &str,
+            session_id: &str,
+            lease_token: &str,
+            release_claim: bool,
+            now: OffsetDateTime,
+        ) -> Result<bool, StoreError> {
+            ($on_call)(self, "end_capture_attempt");
+            self.inner
+                .end_capture_attempt(
+                    creator,
+                    bundle_id,
+                    session_id,
+                    lease_token,
+                    release_claim,
+                    now,
+                )
+                .await
+        }
+        async fn release_claim_outside_attempt(
+            &self,
+            creator: &str,
+            bundle_id: &str,
+            session_id: &str,
+            close_order: bool,
+            now: OffsetDateTime,
+        ) -> Result<bool, StoreError> {
+            ($on_call)(self, "release_claim_outside_attempt");
+            self.inner
+                .release_claim_outside_attempt(creator, bundle_id, session_id, close_order, now)
+                .await
+        }
+        async fn open_sessions(
+            &self,
+            limit: i64,
+        ) -> Result<Vec<(Correlation, SessionRecord)>, StoreError> {
+            ($on_call)(self, "open_sessions");
+            self.inner.open_sessions(limit).await
+        }
+        async fn mark_session_polled(
+            &self,
+            processor: &str,
+            session_id: &str,
+            polled_at: OffsetDateTime,
+        ) -> Result<(), StoreError> {
+            ($on_call)(self, "mark_session_polled");
+            self.inner
+                .mark_session_polled(processor, session_id, polled_at)
+                .await
+        }
+        async fn paid_correlations(&self, limit: i64) -> Result<Vec<Correlation>, StoreError> {
+            ($on_call)(self, "paid_correlations");
+            self.inner.paid_correlations(limit).await
+        }
+        async fn sessions_for(
+            &self,
+            creator: &str,
+            bundle_id: &str,
+        ) -> Result<Vec<SessionRecord>, StoreError> {
+            ($on_call)(self, "sessions_for");
+            self.inner.sessions_for(creator, bundle_id).await
+        }
+        async fn find_by_payment_reference(
+            &self,
+            reference: &str,
+        ) -> Result<Option<(Correlation, SessionRecord)>, StoreError> {
+            ($on_call)(self, "find_by_payment_reference");
+            self.inner.find_by_payment_reference(reference).await
+        }
+        async fn find_legacy_by_payment_intent(
+            &self,
+            payment_intent: &str,
+        ) -> Result<Option<Correlation>, StoreError> {
+            ($on_call)(self, "find_legacy_by_payment_intent");
+            self.inner.find_legacy_by_payment_intent(payment_intent).await
+        }
+        async fn find_session(
+            &self,
+            processor: &str,
+            session_id: &str,
+        ) -> Result<Option<(Correlation, SessionRecord)>, StoreError> {
+            ($on_call)(self, "find_session");
+            self.inner.find_session(processor, session_id).await
+        }
+        async fn record_webhook_event(
+            &self,
+            event_id: &str,
+            event_type: &str,
+        ) -> Result<bool, StoreError> {
+            ($on_call)(self, "record_webhook_event");
+            self.inner.record_webhook_event(event_id, event_type).await
+        }
+        async fn forget_webhook_event(&self, event_id: &str) -> Result<(), StoreError> {
+            ($on_call)(self, "forget_webhook_event");
+            self.inner.forget_webhook_event(event_id).await
+        }
+        async fn confirmed_due_for_reversal_check(
+            &self,
+            confirmed_after: OffsetDateTime,
+            checked_before: OffsetDateTime,
+        ) -> Result<Vec<Correlation>, StoreError> {
+            ($on_call)(self, "confirmed_due_for_reversal_check");
+            self.inner
+                .confirmed_due_for_reversal_check(confirmed_after, checked_before)
+                .await
+        }
+        async fn mark_reversal_checked(
+            &self,
+            creator: &str,
+            bundle_id: &str,
+            checked_at: OffsetDateTime,
+        ) -> Result<(), StoreError> {
+            ($on_call)(self, "mark_reversal_checked");
+            self.inner
+                .mark_reversal_checked(creator, bundle_id, checked_at)
+                .await
+        }
+        async fn duplicates_due_for_reversal_check(
+            &self,
+            paid_after: OffsetDateTime,
+            checked_before: OffsetDateTime,
+            limit: i64,
+        ) -> Result<Vec<(Correlation, SessionRecord)>, StoreError> {
+            ($on_call)(self, "duplicates_due_for_reversal_check");
+            self.inner
+                .duplicates_due_for_reversal_check(paid_after, checked_before, limit)
+                .await
+        }
+        async fn duplicates_past_watch_window_unalerted(
+            &self,
+            paid_before: OffsetDateTime,
+            limit: i64,
+        ) -> Result<Vec<(Correlation, SessionRecord)>, StoreError> {
+            ($on_call)(self, "duplicates_past_watch_window_unalerted");
+            self.inner
+                .duplicates_past_watch_window_unalerted(paid_before, limit)
+                .await
+        }
+        async fn mark_duplicate_watch_alerted(
+            &self,
+            processor: &str,
+            session_id: &str,
+            at: OffsetDateTime,
+        ) -> Result<bool, StoreError> {
+            ($on_call)(self, "mark_duplicate_watch_alerted");
+            self.inner
+                .mark_duplicate_watch_alerted(processor, session_id, at)
+                .await
+        }
+        async fn mark_session_reversal_checked(
+            &self,
+            processor: &str,
+            session_id: &str,
+            checked_at: OffsetDateTime,
+        ) -> Result<(), StoreError> {
+            ($on_call)(self, "mark_session_reversal_checked");
+            self.inner
+                .mark_session_reversal_checked(processor, session_id, checked_at)
+                .await
+        }
+        async fn unresolved_due_for_recheck(
+            &self,
+            checked_before: OffsetDateTime,
+            limit: i64,
+        ) -> Result<Vec<(Correlation, SessionRecord)>, StoreError> {
+            ($on_call)(self, "unresolved_due_for_recheck");
+            self.inner
+                .unresolved_due_for_recheck(checked_before, limit)
+                .await
+        }
+        async fn closed_attempted_due_for_recheck(
+            &self,
+            closed_after: OffsetDateTime,
+            checked_before: OffsetDateTime,
+            limit: i64,
+        ) -> Result<Vec<(Correlation, SessionRecord)>, StoreError> {
+            ($on_call)(self, "closed_attempted_due_for_recheck");
+            self.inner
+                .closed_attempted_due_for_recheck(closed_after, checked_before, limit)
+                .await
+        }
+        async fn stuck_capture_claims(
+            &self,
+            now: OffsetDateTime,
+            settle_offset: Duration,
+            limit: i64,
+        ) -> Result<Vec<(Correlation, SessionRecord)>, StoreError> {
+            ($on_call)(self, "stuck_capture_claims");
+            self.inner
+                .stuck_capture_claims(now, settle_offset, limit)
+                .await
+        }
+        async fn unlogged_operator_releases(
+            &self,
+            limit: i64,
+        ) -> Result<Vec<OperatorAuditEntry>, StoreError> {
+            ($on_call)(self, "unlogged_operator_releases");
+            self.inner.unlogged_operator_releases(limit).await
+        }
+        async fn mark_operator_audit_logged(
+            &self,
+            id: i64,
+            at: OffsetDateTime,
+        ) -> Result<bool, StoreError> {
+            ($on_call)(self, "mark_operator_audit_logged");
+            self.inner.mark_operator_audit_logged(id, at).await
+        }
+        async fn active_capture_claims(
+            &self,
+        ) -> Result<Vec<(Correlation, SessionRecord)>, StoreError> {
+            ($on_call)(self, "active_capture_claims");
+            self.inner.active_capture_claims().await
+        }
+        async fn rollback_reconcile_scope(
+            &self,
+            gate: GateResults,
+        ) -> Result<Vec<(Correlation, SessionRecord)>, StoreError> {
+            ($on_call)(self, "rollback_reconcile_scope");
+            self.inner.rollback_reconcile_scope(gate).await
+        }
+        async fn rollback_precondition_query_a(
+            &self,
+            gate: GateResults,
+            now: OffsetDateTime,
+        ) -> Result<Vec<(Correlation, SessionRecord)>, StoreError> {
+            ($on_call)(self, "rollback_precondition_query_a");
+            self.inner.rollback_precondition_query_a(gate, now).await
+        }
+        async fn legacy_no_payer_reversed_rows(&self) -> Result<Vec<Correlation>, StoreError> {
+            ($on_call)(self, "legacy_no_payer_reversed_rows");
+            self.inner.legacy_no_payer_reversed_rows().await
+        }
+        async fn unrefunded_duplicates_and_no_payer(
+            &self,
+        ) -> Result<Vec<(Correlation, SessionRecord)>, StoreError> {
+            ($on_call)(self, "unrefunded_duplicates_and_no_payer");
+            self.inner.unrefunded_duplicates_and_no_payer().await
+        }
+        async fn healthy(&self) -> bool {
+            ($on_call)(self, "healthy");
+            self.inner.healthy().await
+        }
+        }
+    };
+}
+
 struct ReversalBeforeConfirm {
     inner: Arc<dyn CorrelationStore>,
 }
 
-#[async_trait]
-impl CorrelationStore for ReversalBeforeConfirm {
-    async fn insert_new(&self, new: NewCorrelation) -> Result<InsertOutcome, StoreError> {
-        self.inner.insert_new(new).await
+impl_delegating_store!(
+    ReversalBeforeConfirm,
+    |_this: &Self, _name: &'static str| {},
+    {
+        async fn get(
+            &self,
+            creator: &str,
+            bundle_id: &str,
+        ) -> Result<Option<Correlation>, StoreError> {
+            self.inner.get(creator, bundle_id).await
+        }
+        async fn mark_confirmed(
+            &self,
+            creator: &str,
+            bundle_id: &str,
+            session_id: &str,
+            confirmed_at: OffsetDateTime,
+        ) -> Result<bool, StoreError> {
+            self.inner
+                .mark_reversed(
+                    creator,
+                    bundle_id,
+                    "stripe",
+                    session_id,
+                    &format!("pi_{session_id}"),
+                    confirmed_at,
+                )
+                .await?;
+            self.inner
+                .mark_confirmed(creator, bundle_id, session_id, confirmed_at)
+                .await
+        }
     }
-    async fn get(&self, creator: &str, bundle_id: &str) -> Result<Option<Correlation>, StoreError> {
-        self.inner.get(creator, bundle_id).await
-    }
-    async fn set_session(
-        &self,
-        creator: &str,
-        bundle_id: &str,
-        processor: &str,
-        session_id: &str,
-        checkout_url: &str,
-        checkout_expires_at: i64,
-        session_attempt: i32,
-        return_origin: Option<&str>,
-    ) -> Result<bool, StoreError> {
-        self.inner
-            .set_session(
-                creator,
-                bundle_id,
-                processor,
-                session_id,
-                checkout_url,
-                checkout_expires_at,
-                session_attempt,
-                return_origin,
-            )
-            .await
-    }
-    async fn skip_session_attempt(
-        &self,
-        creator: &str,
-        bundle_id: &str,
-        session_attempt: i32,
-    ) -> Result<(), StoreError> {
-        self.inner
-            .skip_session_attempt(creator, bundle_id, session_attempt)
-            .await
-    }
-    async fn mark_paid(
-        &self,
-        creator: &str,
-        bundle_id: &str,
-        amount_matched: bool,
-        payment_intent: Option<&str>,
-        paid_at: OffsetDateTime,
-    ) -> Result<(), StoreError> {
-        self.inner
-            .mark_paid(creator, bundle_id, amount_matched, payment_intent, paid_at)
-            .await
-    }
-    async fn mark_confirmed(
-        &self,
-        creator: &str,
-        bundle_id: &str,
-        confirmed_at: OffsetDateTime,
-    ) -> Result<bool, StoreError> {
-        self.inner
-            .mark_reversed(creator, bundle_id, confirmed_at)
-            .await?;
-        self.inner
-            .mark_confirmed(creator, bundle_id, confirmed_at)
-            .await
-    }
-    async fn mark_reversed(
-        &self,
-        creator: &str,
-        bundle_id: &str,
-        reversed_at: OffsetDateTime,
-    ) -> Result<ReversalOutcome, StoreError> {
-        self.inner
-            .mark_reversed(creator, bundle_id, reversed_at)
-            .await
-    }
-    async fn find_by_payment_intent(
-        &self,
-        payment_intent: &str,
-    ) -> Result<Option<Correlation>, StoreError> {
-        self.inner.find_by_payment_intent(payment_intent).await
-    }
-    async fn record_webhook_event(
-        &self,
-        event_id: &str,
-        event_type: &str,
-    ) -> Result<bool, StoreError> {
-        self.inner.record_webhook_event(event_id, event_type).await
-    }
-    async fn forget_webhook_event(&self, event_id: &str) -> Result<(), StoreError> {
-        self.inner.forget_webhook_event(event_id).await
-    }
-    async fn open_fiat_correlations(&self) -> Result<Vec<Correlation>, StoreError> {
-        self.inner.open_fiat_correlations().await
-    }
-    async fn confirmed_due_for_reversal_check(
-        &self,
-        confirmed_after: OffsetDateTime,
-        checked_before: OffsetDateTime,
-    ) -> Result<Vec<Correlation>, StoreError> {
-        self.inner
-            .confirmed_due_for_reversal_check(confirmed_after, checked_before)
-            .await
-    }
-    async fn mark_reversal_checked(
-        &self,
-        creator: &str,
-        bundle_id: &str,
-        checked_at: OffsetDateTime,
-    ) -> Result<(), StoreError> {
-        self.inner
-            .mark_reversal_checked(creator, bundle_id, checked_at)
-            .await
-    }
-    async fn healthy(&self) -> bool {
-        self.inner.healthy().await
-    }
-}
+);
 
 /// A Stripe purchase recorded paid long enough ago that the next status
 /// request is due for promotion.
 async fn paid_past_settlement_delay(harness: &Harness, bundle: &str) {
     assert_eq!(harness.invoice("usd", bundle).await.status().as_u16(), 204);
     harness.stripe_mock.set_payment_status("cs_test_1", "paid");
-    let paid_at = OffsetDateTime::now_utc() - harness.settlement_delay - Duration::from_secs(60);
+    let paid_at = harness.clock.now() - harness.settlement_delay - Duration::from_secs(60);
     harness
         .store
-        .mark_paid(CREATOR, bundle, true, Some("pi_cs_test_1"), paid_at)
+        .mark_session_paid(
+            CREATOR,
+            bundle,
+            "stripe",
+            "cs_test_1",
+            true,
+            Some("pi_cs_test_1"),
+            paid_at,
+        )
         .await
         .unwrap();
     assert_eq!(harness.state(bundle).await, CorrelationState::Paid);
@@ -3424,7 +4440,8 @@ async fn a_reversal_written_during_promotion_is_never_confirmed_memory_store() {
 
 #[tokio::test]
 async fn a_reversal_written_during_promotion_is_never_confirmed_postgres_store() {
-    let Some(store) = crate::store::postgres_tests::store().await else {
+    let Some((store, _schema)) = crate::store::postgres_tests::isolated_store("promo_race").await
+    else {
         return;
     };
     let bundle = format!(
@@ -3519,30 +4536,34 @@ async fn stripe_row(harness: &Harness, bundle: &str, state: CorrelationState) {
             .unwrap(),
         InsertOutcome::Inserted
     );
-    let expires_at = OffsetDateTime::now_utc().unix_timestamp() + 3600;
+    let expires_at = harness.clock.now().unix_timestamp() + 3600;
+    let sid = format!("cs_{bundle}");
     assert!(harness
         .store
-        .set_session(
+        .record_session(
             CREATOR,
             bundle,
             "stripe",
-            &format!("cs_{bundle}"),
+            &sid,
             "https://checkout.stripe.com/c/pay/disabled",
             expires_at,
             1,
             None,
+            harness.clock.now(),
         )
         .await
         .unwrap());
     if state == CorrelationState::Created {
         return;
     }
-    let paid_at = OffsetDateTime::now_utc() - harness.settlement_delay - Duration::from_secs(60);
+    let paid_at = harness.clock.now() - harness.settlement_delay - Duration::from_secs(60);
     harness
         .store
-        .mark_paid(
+        .mark_session_paid(
             CREATOR,
             bundle,
+            "stripe",
+            &sid,
             true,
             Some(&format!("pi_{bundle}")),
             paid_at,
@@ -3552,7 +4573,7 @@ async fn stripe_row(harness: &Harness, bundle: &str, state: CorrelationState) {
     if state == CorrelationState::Confirmed {
         assert!(harness
             .store
-            .mark_confirmed(CREATOR, bundle, OffsetDateTime::now_utc())
+            .mark_confirmed(CREATOR, bundle, &sid, harness.clock.now())
             .await
             .unwrap());
     }
@@ -3580,12 +4601,14 @@ async fn polls_of_a_disabled_processor_leave_the_pull_budget_to_the_enabled_one(
         204
     );
     harness.paypal_mock.complete("pporder_2");
-    let paid_at = OffsetDateTime::now_utc() - harness.settlement_delay - Duration::from_secs(60);
+    let paid_at = harness.clock.now() - harness.settlement_delay - Duration::from_secs(60);
     harness
         .store
-        .mark_paid(
+        .mark_session_paid(
             CREATOR,
             "PAYPALPROMOTE1",
+            "paypal",
+            "pporder_2",
             true,
             Some("ppcap_pporder_2"),
             paid_at,
@@ -3630,11 +4653,7 @@ struct HoldingReads {
     release: tokio::sync::watch::Receiver<bool>,
 }
 
-#[async_trait]
-impl CorrelationStore for HoldingReads {
-    async fn insert_new(&self, new: NewCorrelation) -> Result<InsertOutcome, StoreError> {
-        self.inner.insert_new(new).await
-    }
+impl_delegating_store!(HoldingReads, |_this: &Self, _name: &'static str| {}, {
     async fn get(&self, creator: &str, bundle_id: &str) -> Result<Option<Correlation>, StoreError> {
         use std::sync::atomic::Ordering;
         if !bundle_id.starts_with("HOLD") {
@@ -3656,114 +4675,18 @@ impl CorrelationStore for HoldingReads {
         assert!(row.is_none(), "HOLD bundles are never invoiced");
         Ok(None)
     }
-    async fn set_session(
-        &self,
-        creator: &str,
-        bundle_id: &str,
-        processor: &str,
-        session_id: &str,
-        checkout_url: &str,
-        checkout_expires_at: i64,
-        session_attempt: i32,
-        return_origin: Option<&str>,
-    ) -> Result<bool, StoreError> {
-        self.inner
-            .set_session(
-                creator,
-                bundle_id,
-                processor,
-                session_id,
-                checkout_url,
-                checkout_expires_at,
-                session_attempt,
-                return_origin,
-            )
-            .await
-    }
-    async fn skip_session_attempt(
-        &self,
-        creator: &str,
-        bundle_id: &str,
-        session_attempt: i32,
-    ) -> Result<(), StoreError> {
-        self.inner
-            .skip_session_attempt(creator, bundle_id, session_attempt)
-            .await
-    }
-    async fn mark_paid(
-        &self,
-        creator: &str,
-        bundle_id: &str,
-        amount_matched: bool,
-        payment_intent: Option<&str>,
-        paid_at: OffsetDateTime,
-    ) -> Result<(), StoreError> {
-        self.inner
-            .mark_paid(creator, bundle_id, amount_matched, payment_intent, paid_at)
-            .await
-    }
     async fn mark_confirmed(
         &self,
         creator: &str,
         bundle_id: &str,
+        session_id: &str,
         confirmed_at: OffsetDateTime,
     ) -> Result<bool, StoreError> {
         self.inner
-            .mark_confirmed(creator, bundle_id, confirmed_at)
+            .mark_confirmed(creator, bundle_id, session_id, confirmed_at)
             .await
     }
-    async fn mark_reversed(
-        &self,
-        creator: &str,
-        bundle_id: &str,
-        reversed_at: OffsetDateTime,
-    ) -> Result<ReversalOutcome, StoreError> {
-        self.inner
-            .mark_reversed(creator, bundle_id, reversed_at)
-            .await
-    }
-    async fn find_by_payment_intent(
-        &self,
-        payment_intent: &str,
-    ) -> Result<Option<Correlation>, StoreError> {
-        self.inner.find_by_payment_intent(payment_intent).await
-    }
-    async fn record_webhook_event(
-        &self,
-        event_id: &str,
-        event_type: &str,
-    ) -> Result<bool, StoreError> {
-        self.inner.record_webhook_event(event_id, event_type).await
-    }
-    async fn forget_webhook_event(&self, event_id: &str) -> Result<(), StoreError> {
-        self.inner.forget_webhook_event(event_id).await
-    }
-    async fn open_fiat_correlations(&self) -> Result<Vec<Correlation>, StoreError> {
-        self.inner.open_fiat_correlations().await
-    }
-    async fn confirmed_due_for_reversal_check(
-        &self,
-        confirmed_after: OffsetDateTime,
-        checked_before: OffsetDateTime,
-    ) -> Result<Vec<Correlation>, StoreError> {
-        self.inner
-            .confirmed_due_for_reversal_check(confirmed_after, checked_before)
-            .await
-    }
-    async fn mark_reversal_checked(
-        &self,
-        creator: &str,
-        bundle_id: &str,
-        checked_at: OffsetDateTime,
-    ) -> Result<(), StoreError> {
-        self.inner
-            .mark_reversal_checked(creator, bundle_id, checked_at)
-            .await
-    }
-    async fn healthy(&self) -> bool {
-        self.inner.healthy().await
-    }
-}
+});
 
 #[tokio::test]
 async fn saturated_checkout_leaves_status_polls_answering_postgres_store() {
@@ -4409,136 +5332,32 @@ impl RecordingStore {
     }
 }
 
-#[async_trait]
-impl CorrelationStore for RecordingStore {
-    async fn insert_new(&self, new: NewCorrelation) -> Result<InsertOutcome, StoreError> {
-        self.record("insert_new");
-        self.inner.insert_new(new).await
+impl_delegating_store!(
+    RecordingStore,
+    |this: &Self, name: &'static str| this.record(name),
+    {
+        async fn get(
+            &self,
+            creator: &str,
+            bundle_id: &str,
+        ) -> Result<Option<Correlation>, StoreError> {
+            self.record("get");
+            self.inner.get(creator, bundle_id).await
+        }
+        async fn mark_confirmed(
+            &self,
+            creator: &str,
+            bundle_id: &str,
+            session_id: &str,
+            confirmed_at: OffsetDateTime,
+        ) -> Result<bool, StoreError> {
+            self.record("mark_confirmed");
+            self.inner
+                .mark_confirmed(creator, bundle_id, session_id, confirmed_at)
+                .await
+        }
     }
-    async fn get(&self, creator: &str, bundle_id: &str) -> Result<Option<Correlation>, StoreError> {
-        self.record("get");
-        self.inner.get(creator, bundle_id).await
-    }
-    async fn set_session(
-        &self,
-        creator: &str,
-        bundle_id: &str,
-        processor: &str,
-        session_id: &str,
-        checkout_url: &str,
-        checkout_expires_at: i64,
-        session_attempt: i32,
-        return_origin: Option<&str>,
-    ) -> Result<bool, StoreError> {
-        self.record("set_session");
-        self.inner
-            .set_session(
-                creator,
-                bundle_id,
-                processor,
-                session_id,
-                checkout_url,
-                checkout_expires_at,
-                session_attempt,
-                return_origin,
-            )
-            .await
-    }
-    async fn skip_session_attempt(
-        &self,
-        creator: &str,
-        bundle_id: &str,
-        session_attempt: i32,
-    ) -> Result<(), StoreError> {
-        self.record("skip_session_attempt");
-        self.inner
-            .skip_session_attempt(creator, bundle_id, session_attempt)
-            .await
-    }
-    async fn mark_paid(
-        &self,
-        creator: &str,
-        bundle_id: &str,
-        amount_matched: bool,
-        payment_intent: Option<&str>,
-        paid_at: OffsetDateTime,
-    ) -> Result<(), StoreError> {
-        self.record("mark_paid");
-        self.inner
-            .mark_paid(creator, bundle_id, amount_matched, payment_intent, paid_at)
-            .await
-    }
-    async fn mark_confirmed(
-        &self,
-        creator: &str,
-        bundle_id: &str,
-        confirmed_at: OffsetDateTime,
-    ) -> Result<bool, StoreError> {
-        self.record("mark_confirmed");
-        self.inner
-            .mark_confirmed(creator, bundle_id, confirmed_at)
-            .await
-    }
-    async fn mark_reversed(
-        &self,
-        creator: &str,
-        bundle_id: &str,
-        reversed_at: OffsetDateTime,
-    ) -> Result<ReversalOutcome, StoreError> {
-        self.record("mark_reversed");
-        self.inner
-            .mark_reversed(creator, bundle_id, reversed_at)
-            .await
-    }
-    async fn find_by_payment_intent(
-        &self,
-        payment_intent: &str,
-    ) -> Result<Option<Correlation>, StoreError> {
-        self.record("find_by_payment_intent");
-        self.inner.find_by_payment_intent(payment_intent).await
-    }
-    async fn record_webhook_event(
-        &self,
-        event_id: &str,
-        event_type: &str,
-    ) -> Result<bool, StoreError> {
-        self.record("record_webhook_event");
-        self.inner.record_webhook_event(event_id, event_type).await
-    }
-    async fn forget_webhook_event(&self, event_id: &str) -> Result<(), StoreError> {
-        self.record("forget_webhook_event");
-        self.inner.forget_webhook_event(event_id).await
-    }
-    async fn open_fiat_correlations(&self) -> Result<Vec<Correlation>, StoreError> {
-        self.record("open_fiat_correlations");
-        self.inner.open_fiat_correlations().await
-    }
-    async fn confirmed_due_for_reversal_check(
-        &self,
-        confirmed_after: OffsetDateTime,
-        checked_before: OffsetDateTime,
-    ) -> Result<Vec<Correlation>, StoreError> {
-        self.record("confirmed_due_for_reversal_check");
-        self.inner
-            .confirmed_due_for_reversal_check(confirmed_after, checked_before)
-            .await
-    }
-    async fn mark_reversal_checked(
-        &self,
-        creator: &str,
-        bundle_id: &str,
-        checked_at: OffsetDateTime,
-    ) -> Result<(), StoreError> {
-        self.record("mark_reversal_checked");
-        self.inner
-            .mark_reversal_checked(creator, bundle_id, checked_at)
-            .await
-    }
-    async fn healthy(&self) -> bool {
-        self.record("healthy");
-        self.inner.healthy().await
-    }
-}
+);
 
 /// Every store call a checkout makes, including the persist, the skip of
 /// an expired replayed attempt and the re-read after a lost race, runs on
@@ -4575,7 +5394,7 @@ async fn checkout_persists_skips_and_re_reads_only_on_the_checkout_store() {
     assert_eq!(retry.status().as_u16(), 200);
     let calls = checkout.take();
     assert!(calls.contains(&"skip_session_attempt"), "{calls:?}");
-    assert!(calls.contains(&"set_session"), "{calls:?}");
+    assert!(calls.contains(&"record_session"), "{calls:?}");
     assert_eq!(main.take(), Vec::<&str>::new());
 
     // A Stripe mint loses the binding race to a PayPal persist and re-reads
@@ -4601,13 +5420,13 @@ async fn checkout_persists_skips_and_re_reads_only_on_the_checkout_store() {
     assert_eq!(slow.status().as_u16(), 200);
     let slow: Value = slow.json().await.unwrap();
     assert_eq!(slow["checkout_url"], winner["checkout_url"]);
-    assert_eq!(checkout.take(), vec!["set_session", "get"]);
+    assert_eq!(checkout.take(), vec!["record_session", "get"]);
     assert_eq!(main.take(), Vec::<&str>::new());
 }
 
 /// Fires an origin-A checkout request in the background: it parks on the
 /// mock's create gate after reading the row.
-fn spawn_origin_checkout(base: &str) -> tokio::task::JoinHandle<reqwest::Response> {
+pub(crate) fn spawn_origin_checkout(base: &str) -> tokio::task::JoinHandle<reqwest::Response> {
     let url = format!("{base}/checkout-sessions");
     tokio::spawn(async move {
         reqwest::Client::new()
@@ -4621,11 +5440,11 @@ fn spawn_origin_checkout(base: &str) -> tokio::task::JoinHandle<reqwest::Respons
 
 /// Expires the eager attempt-1 session so the next checkouts re-mint at
 /// attempt 2 while the row has no bound origin.
-async fn expire_eager_session(harness: &Harness, processor: &str) {
+pub(crate) async fn expire_eager_session(harness: &Harness, processor: &str) {
     let row = harness.store.get(CREATOR, BUNDLE).await.unwrap().unwrap();
     assert!(harness
         .store
-        .set_session(
+        .record_session(
             CREATOR,
             BUNDLE,
             processor,
@@ -4634,6 +5453,7 @@ async fn expire_eager_session(harness: &Harness, processor: &str) {
             1,
             1,
             None,
+            harness.clock.now(),
         )
         .await
         .unwrap());
@@ -4643,7 +5463,8 @@ async fn expire_eager_session(harness: &Harness, processor: &str) {
 // no-origin mint persisted shares attempt 2 under a distinct key (the key
 // covers the redirect URLs). The no-origin buyer is served first; the
 // origin-A persist at the same attempt must lose instead of replacing the
-// served session, and the origin-A buyer is served the live winner.
+// served session, and under C3 gets 409 because the winner's origin (None)
+// differs from the loser's effective origin (ORIGIN_A).
 #[tokio::test]
 async fn stripe_equal_attempt_persist_never_replaces_a_served_session() {
     let harness = harness().await;
@@ -4665,9 +5486,9 @@ async fn stripe_equal_attempt_persist_never_replaces_a_served_session() {
 
     release.send(()).unwrap();
     let origin_response = origin_buyer.await.unwrap();
-    assert_eq!(origin_response.status().as_u16(), 200);
+    assert_eq!(origin_response.status().as_u16(), 409);
     let origin_body: Value = origin_response.json().await.unwrap();
-    assert_eq!(origin_body["checkout_url"], plain["checkout_url"]);
+    assert_eq!(origin_body["error"]["code"], "invoice_conflict");
 
     // The origin-A mint really happened, with A-derived URLs, and was
     // never persisted or served.
@@ -4688,7 +5509,7 @@ async fn stripe_equal_attempt_persist_never_replaces_a_served_session() {
 }
 
 // Same interleaving on the PayPal leg: the served order is never replaced
-// by the origin-A order minted at the same attempt.
+// by the origin-A order minted at the same attempt, and C3 answers 409.
 #[tokio::test]
 async fn paypal_equal_attempt_persist_never_replaces_a_served_order() {
     let harness = harness_paypal_only(Duration::from_secs(300)).await;
@@ -4710,9 +5531,9 @@ async fn paypal_equal_attempt_persist_never_replaces_a_served_order() {
 
     release.send(()).unwrap();
     let origin_response = origin_buyer.await.unwrap();
-    assert_eq!(origin_response.status().as_u16(), 200);
+    assert_eq!(origin_response.status().as_u16(), 409);
     let origin_body: Value = origin_response.json().await.unwrap();
-    assert_eq!(origin_body["checkout_url"], plain["checkout_url"]);
+    assert_eq!(origin_body["error"]["code"], "invoice_conflict");
 
     let origin_mint: Value =
         serde_json::from_str(&harness.paypal_mock.creates.lock().unwrap()[2].1).unwrap();
@@ -4755,7 +5576,7 @@ async fn same_key_concurrent_replay_persists_idempotently() {
     let live_expiry = row.checkout_expires_at.unwrap();
     assert!(harness
         .store
-        .set_session(
+        .record_session(
             CREATOR,
             BUNDLE,
             "stripe",
@@ -4764,6 +5585,7 @@ async fn same_key_concurrent_replay_persists_idempotently() {
             1,
             2,
             None,
+            harness.clock.now(),
         )
         .await
         .unwrap());

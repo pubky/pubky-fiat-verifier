@@ -1,0 +1,844 @@
+//! Worker legacy-repair, rollback-check, and FV-3 claim-probe tests (design §7, §8).
+
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use serde_json::json;
+
+use crate::gate::{
+    GateResults, CAPTURE_READ_SETTLE, DEFAULT_PAYPAL_ORDER_TTL_SECONDS, PAYPAL_APPROVAL_WINDOW,
+    WEBHOOK_REDELIVERY_HORIZON,
+};
+use crate::http_tests::{
+    build_harness, Harness, HarnessOptions, LogCapture, PaypalCaptureScript, BUNDLE, CREATOR,
+    ORIGIN_A, ORIGIN_B,
+};
+use crate::rollback::run_rollback_check;
+use crate::store::{CorrelationState, NewCorrelation, SessionObservation, SessionStatus};
+
+const NO_AUTO_CAPTURE: GateResults = GateResults {
+    paypal_auto_capture: false,
+    decline_final: false,
+    completed_order_readable: false,
+    terminal_rule_enabled: false,
+    redelivery_horizon: false,
+};
+
+async fn paypal_harness(gate: GateResults) -> Harness {
+    build_harness(HarnessOptions {
+        settlement_delay: Duration::from_secs(60),
+        with_stripe: false,
+        with_paypal: true,
+        gate,
+        ..HarnessOptions::default()
+    })
+    .await
+}
+
+async fn dual_harness(gate: GateResults) -> Harness {
+    build_harness(HarnessOptions {
+        settlement_delay: Duration::from_secs(60),
+        with_stripe: true,
+        with_paypal: true,
+        gate,
+        ..HarnessOptions::default()
+    })
+    .await
+}
+
+#[tokio::test]
+async fn worker_adopts_polls_superseded_sessions_and_promotes_by_the_paying_session() {
+    let harness = dual_harness(GateResults::COMPILED).await;
+    let t0 = harness.clock.now();
+    let exp = t0.unix_timestamp() + 3600;
+
+    // 1) Bundle A: ledgerless current Stripe session (pre-ledger row).
+    harness
+        .store
+        .insert_new(NewCorrelation {
+            creator: CREATOR.into(),
+            bundle_id: "adopt_a".into(),
+            lock_resource: "/pub/test/adopt_a".into(),
+            reader: "reader1".into(),
+            asset: "usd".into(),
+            amount_minor: 1999,
+        })
+        .await
+        .unwrap();
+    harness.memory.set_legacy_session_without_ledger(
+        CREATOR,
+        "adopt_a",
+        Some("stripe"),
+        "cs_adopt_1",
+        "https://checkout.stripe.test/cs_adopt_1",
+        exp,
+        0,
+        Some(ORIGIN_A),
+    );
+    harness.stripe_mock.sessions.lock().unwrap().insert(
+        "cs_adopt_1".into(),
+        json!({
+            "id": "cs_adopt_1",
+            "status": "open",
+            "payment_status": "unpaid",
+            "amount_total": 1999,
+            "currency": "usd",
+            "client_reference_id": format!("{CREATOR}_adopt_a"),
+            "expires_at": exp,
+            "url": "https://checkout.stripe.test/cs_adopt_1",
+        }),
+    );
+    harness.stripe_mock.set_payment_status("cs_adopt_1", "paid");
+
+    // 2) Bundle B: two PayPal orders (pporder_1 superseded, pporder_2 current unpaid).
+    harness
+        .store
+        .insert_new(NewCorrelation {
+            creator: CREATOR.into(),
+            bundle_id: BUNDLE.into(),
+            lock_resource: "/pub/test/adopt_b".into(),
+            reader: "reader1".into(),
+            asset: "usd".into(),
+            amount_minor: 1999,
+        })
+        .await
+        .unwrap();
+    let r1 = harness
+        .checkout_with_origin(BUNDLE, Some("paypal"), None)
+        .await;
+    assert_eq!(r1.status().as_u16(), 200);
+    let r2 = harness
+        .checkout_with_origin(BUNDLE, Some("paypal"), Some(ORIGIN_A))
+        .await;
+    assert_eq!(r2.status().as_u16(), 200);
+    harness.paypal_mock.complete("pporder_1");
+
+    // Tick 1: adopts cs_adopt_1, polls superseded pporder_1, marks both Paid.
+    harness.tick(t0).await;
+    let row_a = harness
+        .store
+        .get(CREATOR, "adopt_a")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row_a.state, CorrelationState::Paid);
+    assert_eq!(row_a.paid_session_id.as_deref(), Some("cs_adopt_1"));
+
+    let row_b = harness.store.get(CREATOR, BUNDLE).await.unwrap().unwrap();
+    assert_eq!(row_b.state, CorrelationState::Paid);
+    assert_eq!(row_b.paid_session_id.as_deref(), Some("pporder_1"));
+    assert_eq!(row_b.session_id.as_deref(), Some("pporder_1"));
+
+    // Even if cached session_id pointed elsewhere, promotion rechecks the paying session.
+    harness
+        .memory
+        .set_cached_session_id(CREATOR, BUNDLE, "pporder_2");
+    harness.clock.advance(Duration::from_secs(700));
+    harness.tick(harness.clock.now()).await;
+    assert_eq!(
+        harness
+            .store
+            .get(CREATOR, "adopt_a")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        CorrelationState::Confirmed
+    );
+    assert_eq!(
+        harness
+            .store
+            .get(CREATOR, BUNDLE)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        CorrelationState::Confirmed
+    );
+}
+
+#[tokio::test]
+async fn legacy_writes_after_boot_are_recorded_not_duplicated() {
+    let harness = dual_harness(GateResults::COMPILED).await;
+    let t0 = harness.clock.now();
+    let exp = t0.unix_timestamp() + 3600;
+
+    harness
+        .store
+        .insert_new(NewCorrelation {
+            creator: CREATOR.into(),
+            bundle_id: BUNDLE.into(),
+            lock_resource: "/pub/test/legacy_write".into(),
+            reader: "reader1".into(),
+            asset: "usd".into(),
+            amount_minor: 1999,
+        })
+        .await
+        .unwrap();
+    harness.memory.set_legacy_session_without_ledger(
+        CREATOR,
+        BUNDLE,
+        Some("stripe"),
+        "cs_legacy_1",
+        "https://checkout.stripe.test/cs_legacy_1",
+        exp,
+        0,
+        Some(ORIGIN_A),
+    );
+    harness
+        .memory
+        .legacy_mark_paid(CREATOR, BUNDLE, true, Some("pi_cs_legacy_1"), t0);
+    harness.stripe_mock.sessions.lock().unwrap().insert(
+        "cs_legacy_1".into(),
+        json!({
+            "id": "cs_legacy_1",
+            "status": "open",
+            "payment_status": "unpaid",
+            "amount_total": 1999,
+            "currency": "usd",
+            "client_reference_id": format!("{CREATOR}_{BUNDLE}"),
+            "expires_at": exp,
+            "url": "https://checkout.stripe.test/cs_legacy_1",
+        }),
+    );
+    harness
+        .stripe_mock
+        .set_payment_status("cs_legacy_1", "paid");
+
+    let logs = LogCapture::default();
+    logs.capture(harness.tick(t0)).await;
+
+    let row = harness.store.get(CREATOR, BUNDLE).await.unwrap().unwrap();
+    assert_eq!(row.state, CorrelationState::Paid);
+    assert_eq!(row.paid_session_id.as_deref(), Some("cs_legacy_1"));
+    assert_eq!(
+        logs.count(tracing::Level::ERROR, "ALERT duplicate fiat payment"),
+        0,
+        "legacy write with matching payment_intent must be Recorded, not alerted as duplicate"
+    );
+    assert_eq!(
+        logs.count(
+            tracing::Level::ERROR,
+            "ALERT second fiat payment on a legacy row"
+        ),
+        0
+    );
+}
+
+#[tokio::test]
+async fn post_rollback_race_row_is_repaired_to_the_session_that_paid() {
+    let harness = paypal_harness(GateResults::COMPILED).await;
+    assert_eq!(harness.invoice("usd", BUNDLE).await.status().as_u16(), 204);
+    let r2 = harness
+        .checkout_with_origin(BUNDLE, None, Some(ORIGIN_B))
+        .await;
+    assert_eq!(r2.status().as_u16(), 200);
+
+    // Rolled-back pre-ledger code observed payment on superseded pporder_1 (ppcap_pporder_1)
+    // and wrote state=Paid, payment_intent=ppcap_pporder_1, paid_session_id=NULL while
+    // correlations.session_id still points to unpaid pporder_2.
+    harness.paypal_mock.complete("pporder_1");
+    harness.memory.legacy_mark_paid(
+        CREATOR,
+        BUNDLE,
+        true,
+        Some("ppcap_pporder_1"),
+        harness.clock.now(),
+    );
+
+    let row_before = harness.store.get(CREATOR, BUNDLE).await.unwrap().unwrap();
+    assert_eq!(row_before.session_id.as_deref(), Some("pporder_2"));
+    assert!(row_before.paid_session_id.is_none());
+
+    harness.tick(harness.clock.now()).await;
+
+    let row_after = harness.store.get(CREATOR, BUNDLE).await.unwrap().unwrap();
+    assert_eq!(row_after.paid_session_id.as_deref(), Some("pporder_1"));
+    assert_eq!(
+        row_after.session_id.as_deref(),
+        Some("pporder_1"),
+        "served session_id must be repaired to the session that actually paid"
+    );
+}
+
+#[tokio::test]
+async fn legacy_repair_step_pulls_non_open_ledger_sessions() {
+    let harness = paypal_harness(GateResults::COMPILED).await;
+    assert_eq!(harness.invoice("usd", BUNDLE).await.status().as_u16(), 204);
+    let r2 = harness
+        .checkout_with_origin(BUNDLE, None, Some(ORIGIN_B))
+        .await;
+    assert_eq!(r2.status().as_u16(), 200);
+
+    // Close pporder_1 in the ledger, then simulate legacy rollback marking row Paid by ppcap_pporder_1.
+    harness
+        .store
+        .close_session(CREATOR, BUNDLE, "paypal", "pporder_1", harness.clock.now())
+        .await
+        .unwrap();
+    assert_eq!(
+        harness
+            .store
+            .find_session("paypal", "pporder_1")
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .status,
+        SessionStatus::Closed
+    );
+    harness.paypal_mock.complete("pporder_1");
+    harness.memory.legacy_mark_paid(
+        CREATOR,
+        BUNDLE,
+        true,
+        Some("ppcap_pporder_1"),
+        harness.clock.now(),
+    );
+
+    // Worker step 2 (`legacy_rows_awaiting_repair`) must pull non-open sessions too and repair!
+    harness.tick(harness.clock.now()).await;
+    let row = harness.store.get(CREATOR, BUNDLE).await.unwrap().unwrap();
+    assert_eq!(row.paid_session_id.as_deref(), Some("pporder_1"));
+    assert_eq!(row.session_id.as_deref(), Some("pporder_1"));
+    assert_eq!(
+        harness
+            .store
+            .find_session("paypal", "pporder_1")
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .status,
+        SessionStatus::Paid
+    );
+}
+
+#[tokio::test]
+async fn payment_on_a_legacy_row_reversed_before_any_payment_is_alerted_for_refund() {
+    let harness = paypal_harness(GateResults::COMPILED).await;
+    assert_eq!(harness.invoice("usd", BUNDLE).await.status().as_u16(), 204);
+    // Simulate legacy pre-ledger row reversed before any payment was recorded
+    // (state = Reversed, paid_session_id = NULL, payment_intent = NULL).
+    harness
+        .memory
+        .legacy_mark_reversed(CREATOR, BUNDLE, harness.clock.now());
+
+    // Later, pporder_1 completes anyway.
+    harness.paypal_mock.complete("pporder_1");
+    let logs = LogCapture::default();
+    logs.capture(harness.tick(harness.clock.now())).await;
+
+    assert_eq!(
+        logs.count(
+            tracing::Level::ERROR,
+            "ALERT fiat payment on a purchase reversed before any payment was recorded; refund it in the processor dashboard"
+        ),
+        1
+    );
+    assert_eq!(
+        logs.count(
+            tracing::Level::ERROR,
+            "ALERT second fiat payment on a legacy row"
+        ),
+        0
+    );
+    let row = harness.store.get(CREATOR, BUNDLE).await.unwrap().unwrap();
+    assert_eq!(row.state, CorrelationState::Reversed);
+    assert!(row.paid_session_id.is_none());
+    let dups = harness
+        .store
+        .unrefunded_duplicates_and_no_payer()
+        .await
+        .unwrap();
+    assert_eq!(dups.len(), 1);
+    assert_eq!(dups[0].1.session_id, "pporder_1");
+}
+
+#[tokio::test]
+async fn rollback_check_selects_the_query_form_from_the_gate_results() {
+    let harness = paypal_harness(NO_AUTO_CAPTURE).await;
+    let t0 = harness.clock.now();
+    let old = t0 - WEBHOOK_REDELIVERY_HORIZON - Duration::from_secs(3600);
+    let exp = t0.unix_timestamp() - 86_400; // well past window + settle
+
+    // Seed two non-paying PayPal orders:
+    //  - pp_decl_old: capture_seen_at + captures_final_at older than 7d, NOT refunded (declined).
+    //  - pp_ref_old: capture_seen_at + captures_final_at + captures_refunded_at older than 7d.
+    for (bundle, oid, refunded) in [
+        ("rb_decl", "pp_decl_old", false),
+        ("rb_ref", "pp_ref_old", true),
+    ] {
+        harness
+            .store
+            .insert_new(NewCorrelation {
+                creator: CREATOR.into(),
+                bundle_id: bundle.into(),
+                lock_resource: format!("/pub/test/{bundle}"),
+                reader: "reader1".into(),
+                asset: "usd".into(),
+                amount_minor: 1999,
+            })
+            .await
+            .unwrap();
+        harness
+            .store
+            .record_session(
+                CREATOR,
+                bundle,
+                "paypal",
+                oid,
+                "https://www.sandbox.paypal.com/checkoutnow",
+                exp,
+                0,
+                Some(ORIGIN_A),
+                old,
+            )
+            .await
+            .unwrap();
+        harness
+            .store
+            .mark_session_seen(
+                "paypal",
+                oid,
+                SessionObservation {
+                    capture_seen: Some(old),
+                    captures_final: Some(Some(old)),
+                    captures_refunded: if refunded { Some(Some(old)) } else { None },
+                    rechecked_at: Some(old),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        harness.paypal_mock.orders.lock().unwrap().insert(
+            oid.into(),
+            json!({
+                "id": oid,
+                "status": "COMPLETED",
+                "intent": "CAPTURE",
+                "purchase_units": [{
+                    "custom_id": format!("{CREATOR}_{bundle}"),
+                    "amount": {"currency_code": "USD", "value": "19.99"},
+                    "payments": {"captures": [{
+                        "id": format!("cap_{oid}"),
+                        "status": if refunded { "REFUNDED" } else { "DECLINED" },
+                        "amount": {"currency_code": "USD", "value": "19.99"}
+                    }]}
+                }]
+            }),
+        );
+    }
+
+    let paypal = harness.processors.paypal.as_deref();
+
+    // Form 1 (E10=false, E19=false): BOTH orders block rollback!
+    let r1 = run_rollback_check(&harness.store, paypal, NO_AUTO_CAPTURE, t0)
+        .await
+        .unwrap();
+    assert!(!r1.is_clean());
+    let ids1: Vec<_> = r1
+        .blocking_captures
+        .iter()
+        .map(|b| b.session_id.as_str())
+        .collect();
+    assert!(ids1.contains(&"pp_decl_old"));
+    assert!(ids1.contains(&"pp_ref_old"));
+
+    // Form 2 (E10=false, E19=true): pp_ref_old clears, pp_decl_old STILL blocks!
+    let gate_e19 = GateResults {
+        redelivery_horizon: true,
+        ..NO_AUTO_CAPTURE
+    };
+    let r2 = run_rollback_check(&harness.store, paypal, gate_e19, t0)
+        .await
+        .unwrap();
+    let ids2: Vec<_> = r2
+        .blocking_captures
+        .iter()
+        .map(|b| b.session_id.as_str())
+        .collect();
+    assert!(ids2.contains(&"pp_decl_old"));
+    assert!(!ids2.contains(&"pp_ref_old"));
+
+    // Form 3 (E10=true, E19=true): BOTH clear -> clean report!
+    let gate_both = GateResults {
+        decline_final: true,
+        redelivery_horizon: true,
+        ..NO_AUTO_CAPTURE
+    };
+    let r3 = run_rollback_check(&harness.store, paypal, gate_both, t0)
+        .await
+        .unwrap();
+    assert!(
+        r3.is_clean(),
+        "expected clean report: {}",
+        r3.format_summary()
+    );
+}
+
+#[tokio::test]
+async fn rollback_check_reconciles_paypal_orders_the_ledger_has_not_seen() {
+    let harness = paypal_harness(GateResults::COMPILED).await;
+    assert_eq!(harness.invoice("usd", BUNDLE).await.status().as_u16(), 204);
+    // Replace pporder_1 with pporder_2 so pporder_1 is superseded (not followed by the row).
+    let r2 = harness
+        .checkout_with_origin(BUNDLE, None, Some(ORIGIN_B))
+        .await;
+    assert_eq!(r2.status().as_u16(), 200);
+    // PayPal auto-captured superseded pporder_1, but the verifier has NEVER pulled it (`capture_seen_at = NULL`).
+    harness.paypal_mock.complete("pporder_1");
+    let paypal = harness.processors.paypal.as_deref();
+
+    // 1) Inside window + CAPTURE_READ_SETTLE: refuses BEFORE issuing any HTTP read!
+    let reads_before = harness.paypal_mock.order_reads.load(Ordering::SeqCst);
+    let early = run_rollback_check(
+        &harness.store,
+        paypal,
+        GateResults::COMPILED,
+        harness.clock.now(),
+    )
+    .await
+    .unwrap();
+    assert!(!early.is_clean());
+    assert_eq!(early.unsettled_orders.len(), 1);
+    assert_eq!(early.orders_read, 0);
+    assert_eq!(
+        harness.paypal_mock.order_reads.load(Ordering::SeqCst),
+        reads_before,
+        "rollback check must not read orders still inside window + CAPTURE_READ_SETTLE"
+    );
+
+    // 2) Past window + CAPTURE_READ_SETTLE: issues GET only (zero POST /capture),
+    //    records capture_seen_at, and blocks rollback!
+    let settled_now = harness.clock.now()
+        + Duration::from_secs(DEFAULT_PAYPAL_ORDER_TTL_SECONDS)
+        + PAYPAL_APPROVAL_WINDOW
+        + CAPTURE_READ_SETTLE
+        + Duration::from_secs(60);
+    let after = run_rollback_check(&harness.store, paypal, GateResults::COMPILED, settled_now)
+        .await
+        .unwrap();
+    assert!(!after.is_clean());
+    assert!(after.unsettled_orders.is_empty());
+    assert_eq!(after.orders_read, 1);
+    assert_eq!(after.blocking_captures.len(), 1);
+    assert_eq!(after.blocking_captures[0].session_id, "pporder_1");
+    assert_eq!(*harness.paypal_mock.capture_calls.lock().unwrap(), 0);
+    let (_, sess) = harness
+        .store
+        .find_session("paypal", "pporder_1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(sess.capture_seen_at.is_some());
+    // Row itself is NOT marked Paid by rollback_check (read-only observation).
+    assert_eq!(
+        harness
+            .store
+            .get(CREATOR, BUNDLE)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        CorrelationState::Created
+    );
+}
+
+#[tokio::test]
+async fn rollback_check_reads_a_terminal_released_capture_before_its_recheck() {
+    let terminal_on = GateResults {
+        paypal_auto_capture: false,
+        terminal_rule_enabled: true,
+        ..NO_AUTO_CAPTURE
+    };
+    let harness = paypal_harness(terminal_on).await;
+    assert_eq!(harness.invoice("usd", BUNDLE).await.status().as_u16(), 204);
+    harness.paypal_mock.approve("pporder_1");
+    // Capture lands on PayPal, returns 500, and GET /orders lags past settle bound.
+    harness
+        .paypal_mock
+        .capture_scripts
+        .lock()
+        .unwrap()
+        .push_back(PaypalCaptureScript::CaptureThenError {
+            capture_status: "COMPLETED".into(),
+            capture_id: Some("ppcap_late_rb_1".into()),
+            error_status: 500,
+            error_body: json!({"name": "INTERNAL_SERVER_ERROR"}),
+            delayed_read: true,
+        });
+    harness.tick(harness.clock.now()).await;
+
+    // Terminal rule releases the claim & closes pporder_1 while GET /orders is still lagging.
+    harness.clock.advance(
+        Duration::from_secs(DEFAULT_PAYPAL_ORDER_TTL_SECONDS)
+            + PAYPAL_APPROVAL_WINDOW
+            + CAPTURE_READ_SETTLE
+            + Duration::from_secs(120),
+    );
+    harness.tick(harness.clock.now()).await;
+    assert!(harness
+        .store
+        .get(CREATOR, BUNDLE)
+        .await
+        .unwrap()
+        .unwrap()
+        .capture_claim
+        .is_none());
+    let (_, sess_before) = harness
+        .store
+        .find_session("paypal", "pporder_1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sess_before.status, SessionStatus::Closed);
+    assert!(sess_before.capture_seen_at.is_none());
+
+    // Now PayPal reveals the capture BEFORE the worker's hourly closed-order recheck runs!
+    // `run_rollback_check` (even with `paypal_auto_capture: false`) must include scope (i),
+    // read pporder_1, observe the capture, and block rollback!
+    harness.paypal_mock.reveal_order("pporder_1");
+    let report = run_rollback_check(
+        &harness.store,
+        harness.processors.paypal.as_deref(),
+        terminal_on,
+        harness.clock.now(),
+    )
+    .await
+    .unwrap();
+    assert!(!report.is_clean());
+    assert_eq!(report.orders_read, 1);
+    assert_eq!(report.blocking_captures.len(), 1);
+    assert_eq!(report.blocking_captures[0].session_id, "pporder_1");
+    let (_, sess_after) = harness
+        .store
+        .find_session("paypal", "pporder_1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(sess_after.capture_seen_at.is_some());
+
+    // Conversely, once a closed-order recheck AFTER the settle bound sees no capture
+    // (`rechecked_at` set, `capture_seen_at` NULL), rollback_check skips reading it and exits clean.
+    let harness2 = paypal_harness(terminal_on).await;
+    assert_eq!(harness2.invoice("usd", BUNDLE).await.status().as_u16(), 204);
+    harness2.paypal_mock.approve("pporder_1");
+    harness2
+        .paypal_mock
+        .capture_scripts
+        .lock()
+        .unwrap()
+        .push_back(PaypalCaptureScript::Error {
+            status: 500,
+            body: json!({"name": "INTERNAL_SERVER_ERROR"}),
+        });
+    harness2.tick(harness2.clock.now()).await;
+    harness2.clock.advance(
+        Duration::from_secs(DEFAULT_PAYPAL_ORDER_TTL_SECONDS)
+            + PAYPAL_APPROVAL_WINDOW
+            + CAPTURE_READ_SETTLE
+            + Duration::from_secs(120),
+    );
+    harness2.tick(harness2.clock.now()).await;
+    // Wait one recheck interval so step 6e rechecks the closed order and sets rechecked_at.
+    harness2
+        .clock
+        .advance(crate::http_tests::WATCH.recheck_interval + Duration::from_secs(60));
+    harness2.tick(harness2.clock.now()).await;
+    let (_, s2) = harness2
+        .store
+        .find_session("paypal", "pporder_1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(s2.rechecked_at.is_some());
+    assert!(s2.capture_seen_at.is_none());
+
+    let clean = run_rollback_check(
+        &harness2.store,
+        harness2.processors.paypal.as_deref(),
+        terminal_on,
+        harness2.clock.now(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        clean.is_clean(),
+        "expected clean report: {}",
+        clean.format_summary()
+    );
+    assert_eq!(clean.orders_read, 0);
+}
+
+#[test]
+fn claim_probe_catalog_and_fail_closed_validation() {
+    use crate::probes::{
+        validate_paypal_probe_target, validate_stripe_probe_target, CLAIM_CATALOG,
+    };
+
+    // Catalog covers all 19 claims E1..=E19 with no gaps.
+    let ids: Vec<&str> = CLAIM_CATALOG.iter().map(|c| c.id).collect();
+    for n in 1..=19 {
+        let expected = format!("E{n}");
+        assert!(
+            ids.contains(&expected.as_str()),
+            "CLAIM_CATALOG missing {expected}"
+        );
+    }
+
+    // Stripe fail-closed validation rejects live keys and non-test/non-loopback hosts.
+    assert!(validate_stripe_probe_target("sk_live_abc123", "https://api.stripe.com").is_err());
+    assert!(validate_stripe_probe_target("rk_live_abc123", "https://api.stripe.com").is_err());
+    assert!(validate_stripe_probe_target("sk_test_abc123", "https://api.stripe.com").is_ok());
+    assert!(validate_stripe_probe_target("rk_test_abc123", "http://127.0.0.1:9999").is_ok());
+    assert!(validate_stripe_probe_target("sk_test_abc123", "https://evil.example.com").is_err());
+
+    // PayPal fail-closed validation rejects production host and accepts sandbox or loopback.
+    assert!(validate_paypal_probe_target("https://api-m.paypal.com").is_err());
+    assert!(validate_paypal_probe_target("https://api-m.sandbox.paypal.com").is_ok());
+    assert!(validate_paypal_probe_target("http://127.0.0.1:9999").is_ok());
+    assert!(validate_paypal_probe_target("http://localhost:9999").is_ok());
+}
+
+#[tokio::test]
+async fn claim_probes_pass_against_mock_stripe_and_mock_paypal() {
+    use crate::probes::{
+        run_paypal_probes, run_stripe_probes, GateSummary, PaypalProbeOptions, ProbeReport,
+        ProbeStatus, StripeProbeOptions,
+    };
+
+    let harness = dual_harness(NO_AUTO_CAPTURE).await;
+    let exp = harness.clock.now().unix_timestamp() + 3600;
+
+    // Seed optional Stripe artifacts for E1 (complete session) and E12 (failed async PI).
+    harness.stripe_mock.sessions.lock().unwrap().insert(
+        "cs_probe_complete".into(),
+        json!({
+            "id": "cs_probe_complete",
+            "status": "complete",
+            "payment_status": "paid",
+            "payment_intent": "pi_probe_complete",
+            "amount_total": 1999,
+            "currency": "usd",
+            "client_reference_id": "probe_complete",
+            "expires_at": exp,
+            "url": "https://checkout.stripe.test/cs_probe_complete",
+        }),
+    );
+    harness.stripe_mock.sessions.lock().unwrap().insert(
+        "cs_probe_failed_async".into(),
+        json!({
+            "id": "cs_probe_failed_async",
+            "status": "complete",
+            "payment_status": "unpaid",
+            "payment_intent": "pi_probe_failed_async",
+            "amount_total": 1999,
+            "currency": "usd",
+            "client_reference_id": "probe_failed",
+            "expires_at": exp,
+            "url": "https://checkout.stripe.test/cs_probe_failed_async",
+        }),
+    );
+    harness.stripe_mock.payment_intents.lock().unwrap().insert(
+        "pi_probe_failed_async".into(),
+        json!({
+            "id": "pi_probe_failed_async",
+            "status": "requires_payment_method",
+            "last_payment_error": {"code": "payment_intent_payment_attempt_failed"}
+        }),
+    );
+
+    let stripe_outcomes = run_stripe_probes(
+        harness.processors.stripe.as_deref().unwrap(),
+        "mockrun",
+        &StripeProbeOptions {
+            complete_session_id: Some("cs_probe_complete".into()),
+            failed_async_session_id: Some("cs_probe_failed_async".into()),
+        },
+    )
+    .await;
+    for o in &stripe_outcomes {
+        assert_ne!(
+            o.status,
+            ProbeStatus::Failed,
+            "Stripe probe {} failed: {}",
+            o.claim,
+            o.detail
+        );
+    }
+    assert!(stripe_outcomes
+        .iter()
+        .any(|o| o.claim == "E1" && o.status == ProbeStatus::Passed));
+    assert!(stripe_outcomes
+        .iter()
+        .any(|o| o.claim == "E12" && o.status == ProbeStatus::Passed));
+
+    // Seed optional PayPal artifacts: approved order (E16/E17), completed order (E14), expired (E7 = 404).
+    harness.paypal_mock.orders.lock().unwrap().insert(
+        "pp_probe_approved".into(),
+        json!({
+            "id": "pp_probe_approved",
+            "status": "APPROVED",
+            "intent": "CAPTURE",
+            "purchase_units": [{
+                "custom_id": "probe_approved",
+                "amount": {"currency_code": "USD", "value": "19.99"}
+            }]
+        }),
+    );
+    harness.paypal_mock.orders.lock().unwrap().insert(
+        "pp_probe_completed".into(),
+        json!({
+            "id": "pp_probe_completed",
+            "status": "COMPLETED",
+            "intent": "CAPTURE",
+            "purchase_units": [{
+                "custom_id": "probe_completed",
+                "amount": {"currency_code": "USD", "value": "19.99"},
+                "payments": {"captures": [{
+                    "id": "ppcap_probe_completed",
+                    "status": "COMPLETED",
+                    "amount": {"currency_code": "USD", "value": "19.99"}
+                }]}
+            }]
+        }),
+    );
+
+    let paypal_outcomes = run_paypal_probes(
+        harness.processors.paypal.as_deref().unwrap(),
+        "mockrun",
+        &PaypalProbeOptions {
+            approved_order_id: Some("pp_probe_approved".into()),
+            expired_order_id: Some("pp_probe_expired_404".into()),
+            completed_order_id: Some("pp_probe_completed".into()),
+            settle_probe_reads: 2,
+        },
+    )
+    .await;
+    for o in &paypal_outcomes {
+        assert_ne!(
+            o.status,
+            ProbeStatus::Failed,
+            "PayPal probe {} failed: {}",
+            o.claim,
+            o.detail
+        );
+    }
+    for claim in ["E7", "E8", "E9", "E13", "E14", "E16", "E17"] {
+        assert!(
+            paypal_outcomes
+                .iter()
+                .any(|o| o.claim == claim && o.status == ProbeStatus::Passed),
+            "expected PayPal claim {claim} to Pass: {paypal_outcomes:?}"
+        );
+    }
+
+    let mut all = stripe_outcomes;
+    all.extend(paypal_outcomes);
+    let report = ProbeReport {
+        compiled_gate_defaults: GateSummary::from(GateResults::COMPILED),
+        outcomes: all,
+    };
+    assert!(!report.has_failures());
+}

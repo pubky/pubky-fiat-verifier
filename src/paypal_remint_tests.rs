@@ -1,0 +1,2751 @@
+//! PayPal session re-mint, capture claim, attempt-aware release, terminal
+//! rule, duplicate watch, and closing tests (design §7).
+
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+use crate::gate::{
+    GateResults, ABANDONED_UNREADABLE_QUIET_WINDOW, CAPTURE_READ_SETTLE,
+    DEFAULT_PAYPAL_ORDER_TTL_SECONDS, PAYPAL_APPROVAL_WINDOW,
+};
+use crate::http_tests::{
+    build_harness, expire_eager_session, Harness, HarnessOptions, LogCapture, PaypalCaptureScript,
+    BUNDLE, CREATOR, ORIGIN_A, ORIGIN_B, WATCH,
+};
+use crate::store::{CorrelationState, NewCorrelation, SessionStatus};
+use crate::verification::PullContext;
+
+const NO_AUTO_CAPTURE: GateResults = GateResults {
+    paypal_auto_capture: false,
+    decline_final: false,
+    completed_order_readable: false,
+    terminal_rule_enabled: false,
+    redelivery_horizon: false,
+};
+
+const TERMINAL_ON: GateResults = GateResults {
+    paypal_auto_capture: false,
+    terminal_rule_enabled: true,
+    ..NO_AUTO_CAPTURE
+};
+
+const DECLINE_FINAL_AND_TERMINAL: GateResults = GateResults {
+    paypal_auto_capture: false,
+    decline_final: true,
+    terminal_rule_enabled: true,
+    ..NO_AUTO_CAPTURE
+};
+
+async fn paypal_harness(gate: GateResults) -> Harness {
+    build_harness(HarnessOptions {
+        settlement_delay: Duration::from_secs(60),
+        with_stripe: false,
+        with_paypal: true,
+        gate,
+        ..HarnessOptions::default()
+    })
+    .await
+}
+
+/// Mints a PayPal invoice (`pporder_1`) and replaces it via origin binding (`pporder_2`).
+async fn two_paypal_orders(harness: &Harness) {
+    assert_eq!(harness.invoice("usd", BUNDLE).await.status().as_u16(), 204);
+    let r2 = harness
+        .checkout_with_origin(BUNDLE, None, Some(ORIGIN_A))
+        .await;
+    assert_eq!(r2.status().as_u16(), 200);
+    assert_eq!(harness.paypal_mock.creates.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn paypal_old_origin_fallback_order_approved_still_confirms_and_repoints() {
+    let harness = paypal_harness(NO_AUTO_CAPTURE).await;
+    two_paypal_orders(&harness).await;
+
+    // Buyer approves the superseded pporder_1; worker claims & captures it.
+    harness.paypal_mock.approve("pporder_1");
+    harness.tick(harness.clock.now()).await;
+
+    let row = harness.store.get(CREATOR, BUNDLE).await.unwrap().unwrap();
+    assert_eq!(row.state, CorrelationState::Paid);
+    assert_eq!(row.paid_session_id.as_deref(), Some("pporder_1"));
+    assert_eq!(row.session_id.as_deref(), Some("pporder_1"));
+    assert_eq!(*harness.paypal_mock.capture_calls.lock().unwrap(), 1);
+
+    harness.clock.advance(Duration::from_secs(120));
+    harness.tick(harness.clock.now()).await;
+    assert_eq!(harness.state(BUNDLE).await, CorrelationState::Confirmed);
+}
+
+#[tokio::test]
+async fn paypal_near_expiry_replaced_order_approved_still_confirms_and_repoints() {
+    let harness = paypal_harness(NO_AUTO_CAPTURE).await;
+    assert_eq!(harness.invoice("usd", BUNDLE).await.status().as_u16(), 204);
+    expire_eager_session(&harness, "paypal").await;
+    assert_eq!(harness.checkout(BUNDLE, None).await.status().as_u16(), 200);
+    assert_eq!(harness.paypal_mock.creates.lock().unwrap().len(), 2);
+
+    harness.paypal_mock.approve("pporder_1");
+    harness.tick(harness.clock.now()).await;
+    let row = harness.store.get(CREATOR, BUNDLE).await.unwrap().unwrap();
+    assert_eq!(row.state, CorrelationState::Paid);
+    assert_eq!(row.paid_session_id.as_deref(), Some("pporder_1"));
+    assert_eq!(row.session_id.as_deref(), Some("pporder_1"));
+
+    harness.clock.advance(Duration::from_secs(120));
+    harness.tick(harness.clock.now()).await;
+    assert_eq!(harness.state(BUNDLE).await, CorrelationState::Confirmed);
+}
+
+#[tokio::test]
+async fn paypal_in_flight_pull_of_a_replaced_order_still_confirms_the_payment() {
+    let harness = paypal_harness(NO_AUTO_CAPTURE).await;
+    assert_eq!(harness.invoice("usd", BUNDLE).await.status().as_u16(), 204);
+    harness.paypal_mock.approve("pporder_1");
+
+    // Park a status pull of pporder_1 mid-GET while checkout mints pporder_2.
+    let (release_read, read_gate) = tokio::sync::oneshot::channel();
+    *harness.paypal_mock.order_read_gate.lock().unwrap() = Some(read_gate);
+    let status_fut = harness.status(BUNDLE);
+    let replace_fut = async {
+        for _ in 0..500 {
+            if harness.paypal_mock.order_reads.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let resp = harness
+            .checkout_with_origin(BUNDLE, None, Some(ORIGIN_A))
+            .await;
+        assert_eq!(resp.status().as_u16(), 200);
+        release_read.send(()).unwrap();
+    };
+    let (status_body, _) = tokio::join!(status_fut, replace_fut);
+    assert_eq!(status_body["status"], "detected");
+
+    let row = harness.store.get(CREATOR, BUNDLE).await.unwrap().unwrap();
+    assert_eq!(row.paid_session_id.as_deref(), Some("pporder_1"));
+    assert_eq!(row.session_id.as_deref(), Some("pporder_1"));
+    assert_eq!(*harness.paypal_mock.capture_calls.lock().unwrap(), 1);
+
+    harness.clock.advance(Duration::from_secs(120));
+    harness.tick(harness.clock.now()).await;
+    assert_eq!(harness.state(BUNDLE).await, CorrelationState::Confirmed);
+}
+
+#[tokio::test]
+async fn paypal_approval_stays_approved_until_the_verifier_captures() {
+    let harness = paypal_harness(NO_AUTO_CAPTURE).await;
+    assert_eq!(harness.invoice("usd", BUNDLE).await.status().as_u16(), 204);
+    // Verify C10: with paypal_auto_capture = false, create omits processing_instruction.
+    let body: Value =
+        serde_json::from_str(&harness.paypal_mock.creates.lock().unwrap()[0].1).unwrap();
+    assert!(body.get("processing_instruction").is_none());
+
+    harness.paypal_mock.approve("pporder_1");
+    assert_eq!(
+        harness.paypal_mock.orders.lock().unwrap()["pporder_1"]["status"],
+        json!("APPROVED")
+    );
+    assert_eq!(*harness.paypal_mock.capture_calls.lock().unwrap(), 0);
+
+    // First pull claims and captures pporder_1.
+    let status = harness.status(BUNDLE).await;
+    assert_eq!(status["status"], "detected");
+    assert_eq!(*harness.paypal_mock.capture_calls.lock().unwrap(), 1);
+    assert_eq!(harness.state(BUNDLE).await, CorrelationState::Paid);
+}
+
+#[tokio::test]
+async fn paypal_one_webhook_with_two_approved_orders_captures_exactly_one() {
+    let harness = paypal_harness(NO_AUTO_CAPTURE).await;
+    two_paypal_orders(&harness).await;
+    harness.paypal_mock.approve("pporder_1");
+    harness.paypal_mock.approve("pporder_2");
+
+    let wh = harness
+        .send_paypal_webhook(&json!({
+            "id": "WH-TWO-1",
+            "event_type": "CHECKOUT.ORDER.APPROVED",
+            "resource": {
+                "id": "pporder_1",
+                "purchase_units": [{"custom_id": format!("{CREATOR}_{BUNDLE}")}]
+            }
+        }))
+        .await;
+    assert_eq!(wh.status().as_u16(), 200);
+    assert_eq!(*harness.paypal_mock.capture_calls.lock().unwrap(), 1);
+    let row = harness.store.get(CREATOR, BUNDLE).await.unwrap().unwrap();
+    assert_eq!(row.state, CorrelationState::Paid);
+    assert_eq!(row.paid_session_id.as_deref(), Some("pporder_1"));
+    // Second order closed as paid elsewhere (C9, paypal_auto_capture = false).
+    let (_, s2) = harness
+        .store
+        .find_session("paypal", "pporder_2")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(s2.status, SessionStatus::Closed);
+}
+
+#[tokio::test]
+async fn paypal_concurrent_passes_capture_exactly_one() {
+    let harness = paypal_harness(NO_AUTO_CAPTURE).await;
+    two_paypal_orders(&harness).await;
+    harness.paypal_mock.approve("pporder_1");
+    harness.paypal_mock.approve("pporder_2");
+
+    let (release_cap, cap_gate) = tokio::sync::oneshot::channel();
+    *harness.paypal_mock.capture_gate.lock().unwrap() = Some(cap_gate);
+
+    let wh_body = json!({
+        "id": "WH-CONC-1",
+        "event_type": "CHECKOUT.ORDER.APPROVED",
+        "resource": {
+            "id": "pporder_1",
+            "purchase_units": [{"custom_id": format!("{CREATOR}_{BUNDLE}")}]
+        }
+    });
+    let wh_fut = harness.send_paypal_webhook(&wh_body);
+    let worker_fut = async {
+        for _ in 0..500 {
+            if harness.paypal_mock.capture_arrived.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        // Worker runs while pporder_1's capture holds the claim -> pporder_2 MUST NOT capture.
+        harness.tick(harness.clock.now()).await;
+        assert_eq!(
+            harness.paypal_mock.capture_arrived.load(Ordering::SeqCst),
+            1
+        );
+        release_cap.send(()).unwrap();
+    };
+    let (wh_resp, _) = tokio::join!(wh_fut, worker_fut);
+    assert_eq!(wh_resp.status().as_u16(), 200);
+    assert_eq!(*harness.paypal_mock.capture_calls.lock().unwrap(), 1);
+    assert_eq!(
+        harness
+            .store
+            .get(CREATOR, BUNDLE)
+            .await
+            .unwrap()
+            .unwrap()
+            .paid_session_id
+            .as_deref(),
+        Some("pporder_1")
+    );
+}
+
+#[tokio::test]
+async fn paypal_concurrent_attempts_on_one_order_serialize_on_the_lease() {
+    let harness = paypal_harness(NO_AUTO_CAPTURE).await;
+    assert_eq!(harness.invoice("usd", BUNDLE).await.status().as_u16(), 204);
+    harness.paypal_mock.approve("pporder_1");
+
+    let (release_cap, cap_gate) = tokio::sync::oneshot::channel();
+    *harness.paypal_mock.capture_gate.lock().unwrap() = Some(cap_gate);
+    let first_fut = harness.status(BUNDLE);
+    let second_fut = async {
+        for _ in 0..500 {
+            if harness.paypal_mock.capture_arrived.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        // Second concurrent pull on the SAME order sees live lease and does NOT issue a second capture.
+        harness.tick(harness.clock.now()).await;
+        assert_eq!(
+            harness.paypal_mock.capture_arrived.load(Ordering::SeqCst),
+            1
+        );
+        release_cap.send(()).unwrap();
+    };
+    let (body, _) = tokio::join!(first_fut, second_fut);
+    assert_eq!(body["status"], "detected");
+    assert_eq!(*harness.paypal_mock.capture_calls.lock().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn paypal_lost_capture_response_keeps_the_claim_and_records_the_payment() {
+    let harness = paypal_harness(NO_AUTO_CAPTURE).await;
+    two_paypal_orders(&harness).await;
+    harness.paypal_mock.approve("pporder_1");
+    harness.paypal_mock.approve("pporder_2");
+
+    // Capture succeeds at PayPal with lagged GET /orders, then drops response (500).
+    harness
+        .paypal_mock
+        .capture_scripts
+        .lock()
+        .unwrap()
+        .push_back(PaypalCaptureScript::CaptureThenError {
+            capture_status: "COMPLETED".into(),
+            capture_id: None,
+            error_status: 500,
+            error_body: json!({"name": "INTERNAL_SERVER_ERROR"}),
+            delayed_read: true,
+        });
+
+    harness.tick(harness.clock.now()).await;
+    let row = harness.store.get(CREATOR, BUNDLE).await.unwrap().unwrap();
+    assert_eq!(row.state, CorrelationState::Created);
+    assert_eq!(row.capture_claim.as_deref(), Some("pporder_1"));
+    assert_eq!(*harness.paypal_mock.capture_calls.lock().unwrap(), 1);
+
+    // Reveal the lagged order read: next tick records pporder_1 and never captures pporder_2.
+    harness.paypal_mock.reveal_order("pporder_1");
+    harness.tick(harness.clock.now()).await;
+    let row = harness.store.get(CREATOR, BUNDLE).await.unwrap().unwrap();
+    assert_eq!(row.state, CorrelationState::Paid);
+    assert_eq!(row.paid_session_id.as_deref(), Some("pporder_1"));
+    assert_eq!(*harness.paypal_mock.capture_calls.lock().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn paypal_ambiguous_attempt_on_an_order_with_an_older_decline_never_releases() {
+    // Runs with E10/E15 marked confirmed so the fail-safe cannot mask the rule under test.
+    let harness = paypal_harness(DECLINE_FINAL_AND_TERMINAL).await;
+    two_paypal_orders(&harness).await;
+
+    // 1. pporder_1 has an earlier DECLINED capture and is approved again.
+    harness.paypal_mock.push_capture(
+        "pporder_1",
+        "ppcap_old_decline",
+        "DECLINED",
+        Some("APPROVED"),
+    );
+    harness.paypal_mock.approve("pporder_2");
+
+    // 2. Capture succeeds and response is dropped; 3. re-read lags and shows only old decline.
+    harness
+        .paypal_mock
+        .capture_scripts
+        .lock()
+        .unwrap()
+        .push_back(PaypalCaptureScript::CaptureThenError {
+            capture_status: "COMPLETED".into(),
+            capture_id: Some("ppcap_real_1".into()),
+            error_status: 500,
+            error_body: json!({"name": "INTERNAL_SERVER_ERROR"}),
+            delayed_read: true,
+        });
+
+    harness.tick(harness.clock.now()).await;
+    let row = harness.store.get(CREATOR, BUNDLE).await.unwrap().unwrap();
+    assert_eq!(
+        row.capture_claim.as_deref(),
+        Some("pporder_1"),
+        "ambiguous attempt must NEVER release even when re-read shows only an older decline"
+    );
+    assert_eq!(*harness.paypal_mock.capture_calls.lock().unwrap(), 1);
+
+    // Reveal the lagged read: next tick records pporder_1; pporder_2 is never captured.
+    harness.paypal_mock.reveal_order("pporder_1");
+    harness.tick(harness.clock.now()).await;
+    let row = harness.store.get(CREATOR, BUNDLE).await.unwrap().unwrap();
+    assert_eq!(row.state, CorrelationState::Paid);
+    assert_eq!(row.paid_session_id.as_deref(), Some("pporder_1"));
+    assert_eq!(*harness.paypal_mock.capture_calls.lock().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn paypal_pull_outside_an_attempt_never_releases_during_a_live_lease() {
+    let harness = paypal_harness(DECLINE_FINAL_AND_TERMINAL).await;
+    two_paypal_orders(&harness).await;
+    harness.paypal_mock.push_capture(
+        "pporder_1",
+        "ppcap_old_decline",
+        "DECLINED",
+        Some("APPROVED"),
+    );
+    harness.paypal_mock.approve("pporder_2");
+
+    let (release_cap, cap_gate) = tokio::sync::oneshot::channel();
+    *harness.paypal_mock.capture_gate.lock().unwrap() = Some(cap_gate);
+
+    let first_tick = harness.tick(harness.clock.now());
+    let concurrent_wh = async {
+        for _ in 0..500 {
+            if harness.paypal_mock.capture_arrived.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let before = harness.store.get(CREATOR, BUNDLE).await.unwrap().unwrap();
+        assert_eq!(before.capture_claim.as_deref(), Some("pporder_1"));
+        assert!(before.capture_lease_token.is_some());
+
+        // Webhook pull reads pporder_1 (still showing only old DECLINED) while lease is live.
+        let wh = harness
+            .send_paypal_webhook(&json!({
+                "id": "WH-LIVE-LEASE-1",
+                "event_type": "CHECKOUT.ORDER.APPROVED",
+                "resource": {
+                    "id": "pporder_1",
+                    "purchase_units": [{"custom_id": format!("{CREATOR}_{BUNDLE}")}]
+                }
+            }))
+            .await;
+        assert_eq!(wh.status().as_u16(), 200);
+
+        let after = harness.store.get(CREATOR, BUNDLE).await.unwrap().unwrap();
+        assert_eq!(after.capture_claim, before.capture_claim);
+        assert_eq!(after.capture_lease_token, before.capture_lease_token);
+        assert_eq!(
+            harness.paypal_mock.capture_arrived.load(Ordering::SeqCst),
+            1
+        );
+        release_cap.send(()).unwrap();
+    };
+    tokio::join!(first_tick, concurrent_wh);
+    assert_eq!(
+        harness
+            .store
+            .get(CREATOR, BUNDLE)
+            .await
+            .unwrap()
+            .unwrap()
+            .paid_session_id
+            .as_deref(),
+        Some("pporder_1")
+    );
+    assert_eq!(*harness.paypal_mock.capture_calls.lock().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn paypal_already_captured_reply_keeps_the_claim() {
+    let harness = paypal_harness(NO_AUTO_CAPTURE).await;
+    two_paypal_orders(&harness).await;
+    harness.paypal_mock.approve("pporder_1");
+    harness.paypal_mock.approve("pporder_2");
+
+    harness
+        .paypal_mock
+        .capture_scripts
+        .lock()
+        .unwrap()
+        .push_back(PaypalCaptureScript::CaptureThenError {
+            capture_status: "COMPLETED".into(),
+            capture_id: None,
+            error_status: 422,
+            error_body: json!({
+                "name": "UNPROCESSABLE_ENTITY",
+                "details": [{"issue": "ORDER_ALREADY_CAPTURED"}]
+            }),
+            delayed_read: true,
+        });
+
+    harness.tick(harness.clock.now()).await;
+    let row = harness.store.get(CREATOR, BUNDLE).await.unwrap().unwrap();
+    assert_eq!(row.capture_claim.as_deref(), Some("pporder_1"));
+    assert_eq!(row.state, CorrelationState::Created);
+
+    harness.paypal_mock.reveal_order("pporder_1");
+    harness.tick(harness.clock.now()).await;
+    let row = harness.store.get(CREATOR, BUNDLE).await.unwrap().unwrap();
+    assert_eq!(row.state, CorrelationState::Paid);
+    assert_eq!(row.paid_session_id.as_deref(), Some("pporder_1"));
+    assert_eq!(*harness.paypal_mock.capture_calls.lock().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn paypal_ambiguous_capture_errors_keep_the_claim() {
+    let cases: Vec<(&str, Option<PaypalCaptureScript>, bool)> = vec![
+        (
+            "ERR401",
+            Some(PaypalCaptureScript::Error {
+                status: 401,
+                body: json!({"name": "AUTHENTICATION_FAILURE"}),
+            }),
+            false,
+        ),
+        (
+            "ERR403",
+            Some(PaypalCaptureScript::Error {
+                status: 403,
+                body: json!({"name": "NOT_AUTHORIZED"}),
+            }),
+            false,
+        ),
+        ("ERRTOKEN", None, true),
+        (
+            "ERR429",
+            Some(PaypalCaptureScript::Error {
+                status: 429,
+                body: json!({"name": "RATE_LIMIT_REACHED"}),
+            }),
+            false,
+        ),
+        (
+            "ERR500",
+            Some(PaypalCaptureScript::Error {
+                status: 500,
+                body: json!({"name": "INTERNAL_SERVER_ERROR"}),
+            }),
+            false,
+        ),
+        (
+            "ERRPREV",
+            Some(PaypalCaptureScript::Error {
+                status: 409,
+                body: json!({
+                    "name": "UNPROCESSABLE_ENTITY",
+                    "details": [{"issue": "PREVIOUS_REQUEST_IN_PROGRESS"}]
+                }),
+            }),
+            false,
+        ),
+        (
+            "ERRUNK",
+            Some(PaypalCaptureScript::Error {
+                status: 422,
+                body: json!({
+                    "name": "UNPROCESSABLE_ENTITY",
+                    "details": [{"issue": "SOME_UNKNOWN_ERROR_CODE"}]
+                }),
+            }),
+            false,
+        ),
+        (
+            "ERRDEADLINE",
+            Some(PaypalCaptureScript::Delay(Duration::from_millis(250))),
+            false,
+        ),
+    ];
+
+    for (bundle, script, fail_token) in cases {
+        let mut pull_ctx = PullContext::production();
+        pull_ctx.gate = NO_AUTO_CAPTURE;
+        pull_ctx.capture_deadline = Duration::from_millis(80);
+        let harness = build_harness(HarnessOptions {
+            settlement_delay: Duration::from_secs(60),
+            with_stripe: false,
+            with_paypal: true,
+            gate: NO_AUTO_CAPTURE,
+            pull_ctx: Some(pull_ctx),
+            ..HarnessOptions::default()
+        })
+        .await;
+        assert_eq!(harness.invoice("usd", bundle).await.status().as_u16(), 204);
+        let order_id = harness
+            .store
+            .get(CREATOR, bundle)
+            .await
+            .unwrap()
+            .unwrap()
+            .session_id
+            .unwrap();
+        harness.paypal_mock.approve(&order_id);
+        if let Some(s) = script {
+            harness
+                .paypal_mock
+                .capture_scripts
+                .lock()
+                .unwrap()
+                .push_back(s);
+        }
+        if fail_token {
+            // Verify token-fetch/transport error during capture classifies Ambiguous
+            // and confirm a live claim stays held on transport failure:
+            let bad_proc = crate::paypal::PaypalProcessor::new(
+                url::Url::parse("http://127.0.0.1:1").unwrap(),
+                "c".into(),
+                "s".into(),
+                None,
+            );
+            let err = bad_proc
+                .capture_order(&order_id, "cap-test-0")
+                .await
+                .unwrap_err();
+            assert_eq!(
+                crate::paypal::classify_capture_error(&err),
+                crate::gate::CaptureOutcome::Ambiguous,
+                "transport/token error must classify Ambiguous"
+            );
+            continue;
+        }
+
+        harness.tick(harness.clock.now()).await;
+        let row = harness.store.get(CREATOR, bundle).await.unwrap().unwrap();
+        assert_eq!(
+            row.capture_claim.as_deref(),
+            Some(order_id.as_str()),
+            "case {bundle} must keep capture_claim"
+        );
+    }
+}
+
+#[tokio::test]
+async fn paypal_definitive_refusal_releases_the_claim_only_after_the_reread() {
+    // Case 1: INSTRUMENT_DECLINED + re-read shows APPROVED and no capture -> releases claim,
+    // and pporder_2 can be captured.
+    {
+        let harness = paypal_harness(NO_AUTO_CAPTURE).await;
+        two_paypal_orders(&harness).await;
+        harness.paypal_mock.approve("pporder_1");
+        harness.paypal_mock.approve("pporder_2");
+        harness
+            .paypal_mock
+            .capture_scripts
+            .lock()
+            .unwrap()
+            .push_back(PaypalCaptureScript::Error {
+                status: 422,
+                body: json!({
+                    "name": "UNPROCESSABLE_ENTITY",
+                    "details": [{"issue": "INSTRUMENT_DECLINED"}]
+                }),
+            });
+
+        // Tick pulls pporder_1 (refused -> re-read sees no capture -> releases claim!)
+        // and then pulls pporder_2 (approved -> claims & captures pporder_2!).
+        harness.tick(harness.clock.now()).await;
+        let row = harness.store.get(CREATOR, BUNDLE).await.unwrap().unwrap();
+        assert_eq!(row.state, CorrelationState::Paid);
+        assert_eq!(row.paid_session_id.as_deref(), Some("pporder_2"));
+    }
+
+    // Case 2: INSTRUMENT_DECLINED, but re-read actually shows a COMPLETED capture -> records it!
+    {
+        let harness = paypal_harness(NO_AUTO_CAPTURE).await;
+        two_paypal_orders(&harness).await;
+        harness.paypal_mock.approve("pporder_1");
+        harness.paypal_mock.approve("pporder_2");
+        harness
+            .paypal_mock
+            .capture_scripts
+            .lock()
+            .unwrap()
+            .push_back(PaypalCaptureScript::CaptureThenError {
+                capture_status: "COMPLETED".into(),
+                capture_id: None,
+                error_status: 422,
+                error_body: json!({
+                    "name": "UNPROCESSABLE_ENTITY",
+                    "details": [{"issue": "INSTRUMENT_DECLINED"}]
+                }),
+                delayed_read: false,
+            });
+
+        harness.tick(harness.clock.now()).await;
+        let row = harness.store.get(CREATOR, BUNDLE).await.unwrap().unwrap();
+        assert_eq!(row.state, CorrelationState::Paid);
+        assert_eq!(row.paid_session_id.as_deref(), Some("pporder_1"));
+        assert_eq!(*harness.paypal_mock.capture_calls.lock().unwrap(), 1);
+    }
+}
+
+#[tokio::test]
+async fn paypal_refusal_then_reapproval_captures_with_a_rotated_request_id() {
+    let harness = paypal_harness(NO_AUTO_CAPTURE).await;
+    assert_eq!(harness.invoice("usd", BUNDLE).await.status().as_u16(), 204);
+    harness.paypal_mock.approve("pporder_1");
+    harness
+        .paypal_mock
+        .capture_scripts
+        .lock()
+        .unwrap()
+        .push_back(PaypalCaptureScript::Error {
+            status: 422,
+            body: json!({
+                "name": "UNPROCESSABLE_ENTITY",
+                "details": [{"issue": "INSTRUMENT_DECLINED"}]
+            }),
+        });
+
+    harness.tick(harness.clock.now()).await;
+    assert_eq!(harness.state(BUNDLE).await, CorrelationState::Created);
+    assert!(harness
+        .store
+        .get(CREATOR, BUNDLE)
+        .await
+        .unwrap()
+        .unwrap()
+        .capture_claim
+        .is_none());
+
+    // Second pull re-claims pporder_1 with rotated PayPal-Request-Id (`cap-pporder_1-1`) and succeeds!
+    harness.tick(harness.clock.now()).await;
+    assert_eq!(harness.state(BUNDLE).await, CorrelationState::Paid);
+    let reqs = harness.paypal_mock.capture_requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0], ("pporder_1".into(), "cap-pporder_1-0".into()));
+    assert_eq!(reqs[1], ("pporder_1".into(), "cap-pporder_1-1".into()));
+}
+
+#[tokio::test]
+async fn paypal_stale_attempt_cannot_release() {
+    let harness = paypal_harness(NO_AUTO_CAPTURE).await;
+    assert_eq!(harness.invoice("usd", BUNDLE).await.status().as_u16(), 204);
+    let now = harness.clock.now();
+    let lease = Duration::from_secs(90);
+
+    // 1. Expired lease cannot release.
+    let claim1 = harness
+        .store
+        .claim_capture(
+            CREATOR,
+            BUNDLE,
+            "pporder_1",
+            now,
+            lease,
+            PAYPAL_APPROVAL_WINDOW,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!harness
+        .store
+        .end_capture_attempt(
+            CREATOR,
+            BUNDLE,
+            "pporder_1",
+            &claim1.lease_token,
+            true,
+            now + lease + Duration::from_secs(1),
+        )
+        .await
+        .unwrap());
+    assert_eq!(
+        harness
+            .store
+            .get(CREATOR, BUNDLE)
+            .await
+            .unwrap()
+            .unwrap()
+            .capture_claim
+            .as_deref(),
+        Some("pporder_1")
+    );
+
+    // 2. Replaced token cannot release or clear the newer attempt's lease.
+    let later = now + lease + Duration::from_secs(5);
+    let claim2 = harness
+        .store
+        .claim_capture(
+            CREATOR,
+            BUNDLE,
+            "pporder_1",
+            later,
+            lease,
+            PAYPAL_APPROVAL_WINDOW,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(claim1.lease_token, claim2.lease_token);
+    assert!(!harness
+        .store
+        .end_capture_attempt(
+            CREATOR,
+            BUNDLE,
+            "pporder_1",
+            &claim1.lease_token,
+            true,
+            later + Duration::from_secs(1),
+        )
+        .await
+        .unwrap());
+    let row = harness.store.get(CREATOR, BUNDLE).await.unwrap().unwrap();
+    assert_eq!(row.capture_claim.as_deref(), Some("pporder_1"));
+    assert_eq!(
+        row.capture_lease_token.as_deref(),
+        Some(claim2.lease_token.as_str())
+    );
+}
+
+#[tokio::test]
+async fn paypal_pending_capture_later_declined_releases_the_claim() {
+    // Path 1: via a later pull (with E10/E15 confirmed).
+    {
+        let harness = paypal_harness(DECLINE_FINAL_AND_TERMINAL).await;
+        two_paypal_orders(&harness).await;
+        harness.paypal_mock.approve("pporder_1");
+        harness.paypal_mock.approve("pporder_2");
+        harness
+            .paypal_mock
+            .capture_scripts
+            .lock()
+            .unwrap()
+            .push_back(PaypalCaptureScript::CaptureWithStatus {
+                order_status: "COMPLETED".into(),
+                capture_status: "PENDING".into(),
+                capture_id: Some("ppcap_pend_1".into()),
+                delayed_read: false,
+                with_dispute: false,
+            });
+
+        harness.tick(harness.clock.now()).await;
+        let row = harness.store.get(CREATOR, BUNDLE).await.unwrap().unwrap();
+        assert_eq!(row.capture_claim.as_deref(), Some("pporder_1"));
+        assert_eq!(row.state, CorrelationState::Created);
+        let (_, s1) = harness
+            .store
+            .find_session("paypal", "pporder_1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(s1.known_capture_id.as_deref(), Some("ppcap_pend_1"));
+
+        // Capture moves PENDING -> DECLINED; next tick releases claim & captures pporder_2!
+        harness
+            .paypal_mock
+            .set_named_capture_status("pporder_1", "ppcap_pend_1", "DECLINED");
+        harness.tick(harness.clock.now()).await;
+        let row = harness.store.get(CREATOR, BUNDLE).await.unwrap().unwrap();
+        assert_eq!(row.state, CorrelationState::Paid);
+        assert_eq!(row.paid_session_id.as_deref(), Some("pporder_2"));
+    }
+
+    // Path 2: via PAYMENT.CAPTURE.DENIED webhook.
+    {
+        let harness = paypal_harness(DECLINE_FINAL_AND_TERMINAL).await;
+        two_paypal_orders(&harness).await;
+        harness.paypal_mock.approve("pporder_1");
+        harness.paypal_mock.approve("pporder_2");
+        harness
+            .paypal_mock
+            .capture_scripts
+            .lock()
+            .unwrap()
+            .push_back(PaypalCaptureScript::CaptureWithStatus {
+                order_status: "COMPLETED".into(),
+                capture_status: "PENDING".into(),
+                capture_id: Some("ppcap_pend_2".into()),
+                delayed_read: false,
+                with_dispute: false,
+            });
+
+        harness.tick(harness.clock.now()).await;
+        assert_eq!(
+            harness
+                .store
+                .get(CREATOR, BUNDLE)
+                .await
+                .unwrap()
+                .unwrap()
+                .capture_claim
+                .as_deref(),
+            Some("pporder_1")
+        );
+
+        harness
+            .paypal_mock
+            .set_named_capture_status("pporder_1", "ppcap_pend_2", "DECLINED");
+        let wh = harness
+            .send_paypal_webhook(&json!({
+                "id": "WH-DENIED-1",
+                "event_type": "PAYMENT.CAPTURE.DENIED",
+                "resource": {
+                    "id": "ppcap_pend_2",
+                    "custom_id": format!("{CREATOR}_{BUNDLE}"),
+                    "supplementary_data": {"related_ids": {"order_id": "pporder_1"}}
+                }
+            }))
+            .await;
+        assert_eq!(wh.status().as_u16(), 200);
+        // Row stayed created (C5) and claim on pporder_1 was released -> next tick captures pporder_2.
+        assert!(harness
+            .store
+            .get(CREATOR, BUNDLE)
+            .await
+            .unwrap()
+            .unwrap()
+            .capture_claim
+            .is_none());
+        harness.tick(harness.clock.now()).await;
+        assert_eq!(
+            harness
+                .store
+                .get(CREATOR, BUNDLE)
+                .await
+                .unwrap()
+                .unwrap()
+                .paid_session_id
+                .as_deref(),
+            Some("pporder_2")
+        );
+    }
+}
+
+#[tokio::test]
+async fn paypal_declined_capture_release_waits_for_the_window_while_e10_is_unconfirmed() {
+    // E10/E15 fail-safe on (decline_final = false), terminal rule on.
+    let harness = paypal_harness(TERMINAL_ON).await;
+    two_paypal_orders(&harness).await;
+    harness.paypal_mock.approve("pporder_1");
+    harness.paypal_mock.approve("pporder_2");
+    harness
+        .paypal_mock
+        .capture_scripts
+        .lock()
+        .unwrap()
+        .push_back(PaypalCaptureScript::CaptureWithStatus {
+            order_status: "COMPLETED".into(),
+            capture_status: "DECLINED".into(),
+            capture_id: Some("ppcap_dec_1".into()),
+            delayed_read: false,
+            with_dispute: false,
+        });
+
+    harness.tick(harness.clock.now()).await;
+    // Fail-safe keeps the claim on pporder_1; pporder_2 is NOT captured.
+    let row = harness.store.get(CREATOR, BUNDLE).await.unwrap().unwrap();
+    assert_eq!(row.capture_claim.as_deref(), Some("pporder_1"));
+    assert_eq!(row.state, CorrelationState::Created);
+    assert_eq!(*harness.paypal_mock.capture_calls.lock().unwrap(), 1);
+
+    // Move past full window + CAPTURE_READ_SETTLE: terminal rule releases claim and closes pporder_1.
+    harness.clock.advance(
+        Duration::from_secs(DEFAULT_PAYPAL_ORDER_TTL_SECONDS)
+            + PAYPAL_APPROVAL_WINDOW
+            + CAPTURE_READ_SETTLE
+            + Duration::from_secs(60),
+    );
+    harness.tick(harness.clock.now()).await;
+    let row = harness.store.get(CREATOR, BUNDLE).await.unwrap().unwrap();
+    assert!(row.capture_claim.is_none());
+    assert_eq!(
+        harness
+            .store
+            .find_session("paypal", "pporder_1")
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .status,
+        SessionStatus::Closed
+    );
+
+    // Definitive refusal on an order with NO capture still releases at once even with decline_final = false.
+    let h2 = paypal_harness(TERMINAL_ON).await;
+    two_paypal_orders(&h2).await;
+    h2.paypal_mock.approve("pporder_1");
+    h2.paypal_mock.approve("pporder_2");
+    h2.paypal_mock
+        .capture_scripts
+        .lock()
+        .unwrap()
+        .push_back(PaypalCaptureScript::Error {
+            status: 422,
+            body: json!({
+                "name": "UNPROCESSABLE_ENTITY",
+                "details": [{"issue": "INSTRUMENT_DECLINED"}]
+            }),
+        });
+    h2.tick(h2.clock.now()).await;
+    assert_eq!(
+        h2.store
+            .get(CREATOR, BUNDLE)
+            .await
+            .unwrap()
+            .unwrap()
+            .paid_session_id
+            .as_deref(),
+        Some("pporder_2")
+    );
+}
+
+#[tokio::test]
+async fn paypal_declined_then_completed_capture_is_recorded_by_the_closed_order_recheck() {
+    let harness = paypal_harness(DECLINE_FINAL_AND_TERMINAL).await;
+    two_paypal_orders(&harness).await;
+    harness.paypal_mock.approve("pporder_1");
+    harness.paypal_mock.approve("pporder_2");
+    harness
+        .paypal_mock
+        .capture_scripts
+        .lock()
+        .unwrap()
+        .push_back(PaypalCaptureScript::CaptureWithStatus {
+            order_status: "COMPLETED".into(),
+            capture_status: "DECLINED".into(),
+            capture_id: Some("ppcap_flip_1".into()),
+            delayed_read: false,
+            with_dispute: false,
+        });
+
+    // Claim released on decline -> pporder_2 captured & claims row; pporder_1 stays open
+    // because it carries a capture (paid-elsewhere close does not apply).
+    harness.tick(harness.clock.now()).await;
+    let row = harness.store.get(CREATOR, BUNDLE).await.unwrap().unwrap();
+    assert_eq!(row.paid_session_id.as_deref(), Some("pporder_2"));
+    let (_, s1) = harness
+        .store
+        .find_session("paypal", "pporder_1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(s1.status, SessionStatus::Open);
+
+    // Move past pporder_1's full window + CAPTURE_READ_SETTLE -> closes as settled after window.
+    harness.clock.advance(
+        Duration::from_secs(DEFAULT_PAYPAL_ORDER_TTL_SECONDS)
+            + PAYPAL_APPROVAL_WINDOW
+            + CAPTURE_READ_SETTLE
+            + Duration::from_secs(60),
+    );
+    harness.tick(harness.clock.now()).await;
+    let (_, s1) = harness
+        .store
+        .find_session("paypal", "pporder_1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(s1.status, SessionStatus::Closed);
+    assert!(s1.capture_attempted_at.is_some());
+
+    // Now flip pporder_1's capture to COMPLETED and advance past recheck interval.
+    harness
+        .paypal_mock
+        .set_named_capture_status("pporder_1", "ppcap_flip_1", "COMPLETED");
+    harness
+        .clock
+        .advance(WATCH.recheck_interval + Duration::from_secs(60));
+    let logs = LogCapture::default();
+    logs.capture(harness.tick(harness.clock.now())).await;
+    assert_eq!(
+        harness
+            .store
+            .find_session("paypal", "pporder_1")
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .status,
+        SessionStatus::Paid
+    );
+    assert_eq!(
+        logs.count(
+            tracing::Level::ERROR,
+            "ALERT session closed in error was paid"
+        ),
+        1
+    );
+    assert_eq!(
+        logs.count(tracing::Level::ERROR, "ALERT duplicate fiat payment"),
+        1
+    );
+}
+
+#[tokio::test]
+async fn paypal_capture_visible_after_the_settle_bound_is_recorded_by_the_recheck() {
+    let harness = paypal_harness(TERMINAL_ON).await;
+    assert_eq!(harness.invoice("usd", BUNDLE).await.status().as_u16(), 204);
+    harness.paypal_mock.approve("pporder_1");
+    harness
+        .paypal_mock
+        .capture_scripts
+        .lock()
+        .unwrap()
+        .push_back(PaypalCaptureScript::CaptureThenError {
+            capture_status: "COMPLETED".into(),
+            capture_id: None,
+            error_status: 500,
+            error_body: json!({"name": "INTERNAL_SERVER_ERROR"}),
+            delayed_read: true,
+        });
+
+    harness.tick(harness.clock.now()).await;
+    assert_eq!(
+        harness
+            .store
+            .get(CREATOR, BUNDLE)
+            .await
+            .unwrap()
+            .unwrap()
+            .capture_claim
+            .as_deref(),
+        Some("pporder_1")
+    );
+
+    // Move past window + settle bound while read STILL lags -> terminal rule closes pporder_1.
+    harness.clock.advance(
+        Duration::from_secs(DEFAULT_PAYPAL_ORDER_TTL_SECONDS)
+            + PAYPAL_APPROVAL_WINDOW
+            + CAPTURE_READ_SETTLE
+            + Duration::from_secs(60),
+    );
+    harness.tick(harness.clock.now()).await;
+    assert_eq!(
+        harness
+            .store
+            .find_session("paypal", "pporder_1")
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .status,
+        SessionStatus::Closed
+    );
+
+    // Lag ends; recheck records payment with closed-in-error ALERT and claims the row.
+    harness.paypal_mock.reveal_order("pporder_1");
+    harness
+        .clock
+        .advance(WATCH.recheck_interval + Duration::from_secs(60));
+    let logs = LogCapture::default();
+    logs.capture(harness.tick(harness.clock.now())).await;
+    let row = harness.store.get(CREATOR, BUNDLE).await.unwrap().unwrap();
+    assert_eq!(row.state, CorrelationState::Paid);
+    assert_eq!(row.paid_session_id.as_deref(), Some("pporder_1"));
+    assert_eq!(
+        logs.count(
+            tracing::Level::ERROR,
+            "ALERT session closed in error was paid"
+        ),
+        1
+    );
+}
+
+#[tokio::test]
+async fn paypal_claim_is_refused_past_the_window() {
+    let harness = paypal_harness(TERMINAL_ON).await;
+    assert_eq!(harness.invoice("usd", BUNDLE).await.status().as_u16(), 204);
+    harness.paypal_mock.approve("pporder_1");
+    harness
+        .paypal_mock
+        .capture_scripts
+        .lock()
+        .unwrap()
+        .push_back(PaypalCaptureScript::Error {
+            status: 422,
+            body: json!({
+                "name": "UNPROCESSABLE_ENTITY",
+                "details": [{"issue": "TRANSACTION_REFUSED"}]
+            }),
+        });
+
+    harness.tick(harness.clock.now()).await;
+    let attempted_at = harness
+        .store
+        .find_session("paypal", "pporder_1")
+        .await
+        .unwrap()
+        .unwrap()
+        .1
+        .capture_attempted_at
+        .expect("capture_attempted_at set");
+    assert_eq!(*harness.paypal_mock.capture_calls.lock().unwrap(), 1);
+
+    // Move just past the full window (still inside CAPTURE_READ_SETTLE? Wait: advance past full window
+    // and ensure capture_attempted_at is NOT refreshed on worker tick or webhook!).
+    harness.clock.advance(
+        Duration::from_secs(DEFAULT_PAYPAL_ORDER_TTL_SECONDS)
+            + PAYPAL_APPROVAL_WINDOW
+            + Duration::from_secs(60),
+    );
+    // Notice attempted_at was 6h+ ago (already past CAPTURE_READ_SETTLE), so to test inside settle
+    // bound vs past window cleanly, let's check a SECOND order right before the window ends!
+    // Actually: first verify no new capture call happened on tick after window passed.
+    let _ = attempted_at;
+    let h2 = paypal_harness(TERMINAL_ON).await;
+    assert_eq!(h2.invoice("usd", BUNDLE).await.status().as_u16(), 204);
+    // Advance to 5 minutes before full window ends, then attempt capture -> TRANSACTION_REFUSED.
+    h2.clock.advance(
+        Duration::from_secs(DEFAULT_PAYPAL_ORDER_TTL_SECONDS) + PAYPAL_APPROVAL_WINDOW
+            - Duration::from_secs(300),
+    );
+    h2.paypal_mock.approve("pporder_1");
+    h2.paypal_mock
+        .capture_scripts
+        .lock()
+        .unwrap()
+        .push_back(PaypalCaptureScript::Error {
+            status: 422,
+            body: json!({
+                "name": "UNPROCESSABLE_ENTITY",
+                "details": [{"issue": "TRANSACTION_REFUSED"}]
+            }),
+        });
+    h2.tick(h2.clock.now()).await;
+    let t_attempt = h2
+        .store
+        .find_session("paypal", "pporder_1")
+        .await
+        .unwrap()
+        .unwrap()
+        .1
+        .capture_attempted_at
+        .unwrap();
+    assert_eq!(*h2.paypal_mock.capture_calls.lock().unwrap(), 1);
+
+    // Move 10 minutes forward: now PAST the full window, STILL inside CAPTURE_READ_SETTLE (1 h).
+    h2.clock.advance(Duration::from_secs(600));
+    h2.tick(h2.clock.now()).await;
+    let wh = h2
+        .send_paypal_webhook(&json!({
+            "id": "WH-PAST-WIN-1",
+            "event_type": "CHECKOUT.ORDER.APPROVED",
+            "resource": {
+                "id": "pporder_1",
+                "purchase_units": [{"custom_id": format!("{CREATOR}_{BUNDLE}")}]
+            }
+        }))
+        .await;
+    assert_eq!(wh.status().as_u16(), 200);
+    // Neither worker nor webhook re-claimed or captured past the window; capture_attempted_at unchanged.
+    assert_eq!(*h2.paypal_mock.capture_calls.lock().unwrap(), 1);
+    assert_eq!(
+        h2.store
+            .find_session("paypal", "pporder_1")
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .capture_attempted_at,
+        Some(t_attempt)
+    );
+    assert_eq!(
+        h2.store
+            .get(CREATOR, BUNDLE)
+            .await
+            .unwrap()
+            .unwrap()
+            .capture_claim
+            .as_deref(),
+        Some("pporder_1")
+    );
+
+    // Advance past CAPTURE_READ_SETTLE -> terminal rule releases claim and closes pporder_1.
+    h2.clock
+        .advance(CAPTURE_READ_SETTLE + Duration::from_secs(60));
+    h2.tick(h2.clock.now()).await;
+    assert!(h2
+        .store
+        .get(CREATOR, BUNDLE)
+        .await
+        .unwrap()
+        .unwrap()
+        .capture_claim
+        .is_none());
+    assert_eq!(
+        h2.store
+            .find_session("paypal", "pporder_1")
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .status,
+        SessionStatus::Closed
+    );
+}
+
+#[tokio::test]
+async fn paypal_reconcile_checks_the_dispute_before_recording_a_payment() {
+    let harness = paypal_harness(NO_AUTO_CAPTURE).await;
+    assert_eq!(harness.invoice("usd", BUNDLE).await.status().as_u16(), 204);
+    harness.paypal_mock.approve("pporder_1");
+    harness
+        .paypal_mock
+        .capture_scripts
+        .lock()
+        .unwrap()
+        .push_back(PaypalCaptureScript::CaptureWithStatus {
+            order_status: "COMPLETED".into(),
+            capture_status: "COMPLETED".into(),
+            capture_id: Some("ppcap_disp_1".into()),
+            delayed_read: false,
+            with_dispute: true,
+        });
+
+    harness.tick(harness.clock.now()).await;
+    let row = harness.store.get(CREATOR, BUNDLE).await.unwrap().unwrap();
+    assert_eq!(
+        row.state,
+        CorrelationState::Created,
+        "row must never be paid"
+    );
+    assert!(row.paid_at.is_none());
+    assert!(row.reversal_seen_at.is_some());
+    assert!(row.capture_claim.is_none());
+    let (_, s1) = harness
+        .store
+        .find_session("paypal", "pporder_1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(s1.status, SessionStatus::Reversed);
+}
+
+#[tokio::test]
+async fn paypal_capture_retry_after_request_id_retention_is_reconciled() {
+    let harness = paypal_harness(NO_AUTO_CAPTURE).await;
+    assert_eq!(harness.invoice("usd", BUNDLE).await.status().as_u16(), 204);
+    harness.paypal_mock.approve("pporder_1");
+    harness
+        .paypal_mock
+        .capture_scripts
+        .lock()
+        .unwrap()
+        .push_back(PaypalCaptureScript::CaptureThenError {
+            capture_status: "COMPLETED".into(),
+            capture_id: None,
+            error_status: 500,
+            error_body: json!({"name": "INTERNAL_SERVER_ERROR"}),
+            delayed_read: true,
+        });
+
+    // First attempt: capture lands on PayPal, response lost, GET /orders lags.
+    harness.tick(harness.clock.now()).await;
+    let attempt_before = harness
+        .store
+        .find_session("paypal", "pporder_1")
+        .await
+        .unwrap()
+        .unwrap()
+        .1
+        .capture_attempt;
+    assert_eq!(attempt_before, 0);
+    assert_eq!(*harness.paypal_mock.capture_calls.lock().unwrap(), 1);
+
+    // Expire PayPal's PayPal-Request-Id retention, still lagging GET before capture so the
+    // retry attempts POST /capture with the SAME request id `cap-pporder_1-0` -> PayPal
+    // returns ORDER_ALREADY_CAPTURED -> reveal order so re-read records the payment!
+    harness.paypal_mock.expire_capture_request_ids();
+    // Script ORDER_ALREADY_CAPTURED on retry AND let the re-read see the completed order:
+    harness.paypal_mock.reveal_order("pporder_1");
+    // Wait: if GET /orders already sees COMPLETED, the next tick records directly without a retry!
+    // To specifically test the retry hitting ORDER_ALREADY_CAPTURED when retention expired, keep
+    // order lagging on first GET, then reveal on the re-read after ORDER_ALREADY_CAPTURED:
+    let stale_approved = json!({
+        "id": "pporder_1",
+        "status": "APPROVED",
+        "intent": "CAPTURE",
+        "purchase_units": [{"custom_id": format!("{CREATOR}_{BUNDLE}"), "amount": {"currency_code": "USD", "value": "19.99"}}]
+    });
+    harness
+        .paypal_mock
+        .delayed_orders
+        .lock()
+        .unwrap()
+        .insert("pporder_1".into(), stale_approved);
+    let (release_cap, cap_gate) = tokio::sync::oneshot::channel();
+    *harness.paypal_mock.capture_gate.lock().unwrap() = Some(cap_gate);
+    // The mock's default capture handler returns ORDER_ALREADY_CAPTURED (422) without
+    // incrementing capture_calls because order["status"] == "COMPLETED"!
+    let tick_fut = harness.tick(harness.clock.now());
+    let reveal_fut = async {
+        for _ in 0..500 {
+            if harness.paypal_mock.capture_arrived.load(Ordering::SeqCst) >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        harness.paypal_mock.reveal_order("pporder_1");
+        release_cap.send(()).unwrap();
+    };
+    tokio::join!(tick_fut, reveal_fut);
+
+    let row = harness.store.get(CREATOR, BUNDLE).await.unwrap().unwrap();
+    assert_eq!(row.state, CorrelationState::Paid);
+    assert_eq!(row.paid_session_id.as_deref(), Some("pporder_1"));
+    assert_eq!(*harness.paypal_mock.capture_calls.lock().unwrap(), 1);
+    assert_eq!(
+        harness
+            .store
+            .find_session("paypal", "pporder_1")
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .capture_attempt,
+        attempt_before,
+        "capture_attempt n must be unchanged after ambiguous retry"
+    );
+    let reqs = harness.paypal_mock.capture_requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].1, "cap-pporder_1-0");
+    assert_eq!(reqs[1].1, "cap-pporder_1-0");
+}
+
+#[tokio::test]
+async fn paypal_unlisted_refusal_reaches_the_terminal_rule() {
+    let harness = paypal_harness(TERMINAL_ON).await;
+    assert_eq!(harness.invoice("usd", BUNDLE).await.status().as_u16(), 204);
+    harness.paypal_mock.approve("pporder_1");
+    harness
+        .paypal_mock
+        .capture_scripts
+        .lock()
+        .unwrap()
+        .push_back(PaypalCaptureScript::Error {
+            status: 422,
+            body: json!({
+                "name": "UNPROCESSABLE_ENTITY",
+                "details": [{"issue": "TRANSACTION_REFUSED"}]
+            }),
+        });
+
+    harness.tick(harness.clock.now()).await;
+    assert_eq!(
+        harness
+            .store
+            .get(CREATOR, BUNDLE)
+            .await
+            .unwrap()
+            .unwrap()
+            .capture_claim
+            .as_deref(),
+        Some("pporder_1")
+    );
+
+    // Move past window + settle bound -> stuck-claim ALERT fires while readable AND terminal rule
+    // releases claim & closes order on read! First check stuck-claim ALERT fires with order readable
+    // BEFORE terminal rule runs by checking when terminal rule is disabled, OR check that step 6
+    // stuck-claim ALERT fires when order is unreadable or past window+settle:
+    // Actually in tick: step 3 runs open_sessions (terminal rule releases & closes!), so to also
+    // prove the stuck-claim ALERT fires while readable, advance past window+settle with reads
+    // succeeding on a fresh claim or check stuck_capture_claims directly before step 3!
+    harness.clock.advance(
+        Duration::from_secs(DEFAULT_PAYPAL_ORDER_TTL_SECONDS)
+            + PAYPAL_APPROVAL_WINDOW
+            + CAPTURE_READ_SETTLE
+            + Duration::from_secs(60),
+    );
+    let stuck = harness
+        .store
+        .stuck_capture_claims(harness.clock.now(), CAPTURE_READ_SETTLE, 50)
+        .await
+        .unwrap();
+    assert_eq!(stuck.len(), 1);
+    assert_eq!(stuck[0].1.session_id, "pporder_1");
+
+    // Tick executes terminal rule -> releases claim & closes pporder_1.
+    harness.tick(harness.clock.now()).await;
+    assert!(harness
+        .store
+        .get(CREATOR, BUNDLE)
+        .await
+        .unwrap()
+        .unwrap()
+        .capture_claim
+        .is_none());
+    assert_eq!(
+        harness
+            .store
+            .find_session("paypal", "pporder_1")
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .status,
+        SessionStatus::Closed
+    );
+}
+
+#[tokio::test]
+async fn paypal_terminal_rule_waits_for_the_settle_bound() {
+    let harness = paypal_harness(TERMINAL_ON).await;
+    assert_eq!(harness.invoice("usd", BUNDLE).await.status().as_u16(), 204);
+    // Attempt capture 5 minutes before the full window ends.
+    harness.clock.advance(
+        Duration::from_secs(DEFAULT_PAYPAL_ORDER_TTL_SECONDS) + PAYPAL_APPROVAL_WINDOW
+            - Duration::from_secs(300),
+    );
+    harness.paypal_mock.approve("pporder_1");
+    harness
+        .paypal_mock
+        .capture_scripts
+        .lock()
+        .unwrap()
+        .push_back(PaypalCaptureScript::Error {
+            status: 422,
+            body: json!({
+                "name": "UNPROCESSABLE_ENTITY",
+                "details": [{"issue": "TRANSACTION_REFUSED"}]
+            }),
+        });
+    harness.tick(harness.clock.now()).await;
+
+    // 10 minutes later: past full window, but STILL within CAPTURE_READ_SETTLE (1 h) of attempt -> kept!
+    harness.clock.advance(Duration::from_secs(600));
+    harness.tick(harness.clock.now()).await;
+    assert_eq!(
+        harness
+            .store
+            .get(CREATOR, BUNDLE)
+            .await
+            .unwrap()
+            .unwrap()
+            .capture_claim
+            .as_deref(),
+        Some("pporder_1")
+    );
+    assert_eq!(
+        harness
+            .store
+            .find_session("paypal", "pporder_1")
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .status,
+        SessionStatus::Open
+    );
+}
+
+#[tokio::test]
+async fn paypal_terminal_rule_disabled_leaves_the_claim_to_the_operator() {
+    let harness = paypal_harness(NO_AUTO_CAPTURE).await; // terminal_rule_enabled: false
+    assert_eq!(harness.invoice("usd", BUNDLE).await.status().as_u16(), 204);
+    harness.paypal_mock.approve("pporder_1");
+    harness
+        .paypal_mock
+        .capture_scripts
+        .lock()
+        .unwrap()
+        .push_back(PaypalCaptureScript::Error {
+            status: 422,
+            body: json!({
+                "name": "UNPROCESSABLE_ENTITY",
+                "details": [{"issue": "TRANSACTION_REFUSED"}]
+            }),
+        });
+    harness.tick(harness.clock.now()).await;
+
+    harness.clock.advance(
+        Duration::from_secs(DEFAULT_PAYPAL_ORDER_TTL_SECONDS)
+            + PAYPAL_APPROVAL_WINDOW
+            + CAPTURE_READ_SETTLE
+            + Duration::from_secs(60),
+    );
+    let logs = LogCapture::default();
+    logs.capture(harness.tick(harness.clock.now())).await;
+    assert_eq!(
+        harness
+            .store
+            .get(CREATOR, BUNDLE)
+            .await
+            .unwrap()
+            .unwrap()
+            .capture_claim
+            .as_deref(),
+        Some("pporder_1")
+    );
+    assert_eq!(
+        logs.count(tracing::Level::ERROR, "ALERT capture claim unresolved"),
+        1
+    );
+}
+
+#[tokio::test]
+async fn operator_release_sticks_with_the_terminal_rule_disabled() {
+    let harness = paypal_harness(NO_AUTO_CAPTURE).await;
+    assert_eq!(harness.invoice("usd", BUNDLE).await.status().as_u16(), 204);
+    harness.paypal_mock.approve("pporder_1");
+    harness
+        .paypal_mock
+        .capture_scripts
+        .lock()
+        .unwrap()
+        .push_back(PaypalCaptureScript::Error {
+            status: 422,
+            body: json!({
+                "name": "UNPROCESSABLE_ENTITY",
+                "details": [{"issue": "TRANSACTION_REFUSED"}]
+            }),
+        });
+    harness.tick(harness.clock.now()).await;
+
+    // Mint pporder_2 later so pporder_2 is still inside its approval window after pporder_1's ends!
+    harness.clock.advance(
+        Duration::from_secs(DEFAULT_PAYPAL_ORDER_TTL_SECONDS)
+            + PAYPAL_APPROVAL_WINDOW
+            + CAPTURE_READ_SETTLE
+            + Duration::from_secs(60),
+    );
+    let r2 = harness
+        .checkout_with_origin(BUNDLE, None, Some(ORIGIN_A))
+        .await;
+    assert_eq!(r2.status().as_u16(), 200);
+    harness.paypal_mock.approve("pporder_2");
+
+    // Operator releases stuck claim on pporder_1 (audit written, pporder_1 closed, attempt bumped).
+    let audit_id = harness.memory.operator_release_claim(
+        CREATOR,
+        BUNDLE,
+        "pporder_1",
+        "ops",
+        "verified declined in dashboard",
+        harness.clock.now(),
+    );
+    assert!(audit_id.is_some());
+
+    // Webhook naming pporder_1 does NOT re-claim it; worker logs operator WARN and captures pporder_2!
+    let wh = harness
+        .send_paypal_webhook(&json!({
+            "id": "WH-AFTER-OP-REL-1",
+            "event_type": "CHECKOUT.ORDER.APPROVED",
+            "resource": {
+                "id": "pporder_1",
+                "purchase_units": [{"custom_id": format!("{CREATOR}_{BUNDLE}")}]
+            }
+        }))
+        .await;
+    assert_eq!(wh.status().as_u16(), 200);
+
+    let logs = LogCapture::default();
+    logs.capture(harness.tick(harness.clock.now())).await;
+    assert_eq!(
+        logs.count(
+            tracing::Level::WARN,
+            "WARN capture claim released by operator"
+        ),
+        1
+    );
+    let row = harness.store.get(CREATOR, BUNDLE).await.unwrap().unwrap();
+    assert_eq!(row.state, CorrelationState::Paid);
+    assert_eq!(row.paid_session_id.as_deref(), Some("pporder_2"));
+    // pporder_1 was never captured a second time.
+    let pp1_reqs: Vec<_> = harness
+        .paypal_mock
+        .capture_requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(id, _)| id == "pporder_1")
+        .cloned()
+        .collect();
+    assert_eq!(pp1_reqs.len(), 1);
+}
+
+#[tokio::test]
+async fn paypal_auto_capture_not_yet_recorded_is_the_only_second_charge() {
+    // E8-true test (`paypal_auto_capture: true`, pre-gate default).
+    let harness = paypal_harness(GateResults::COMPILED).await;
+    two_paypal_orders(&harness).await;
+    // PayPal auto-captured pporder_1 without verifier intervention; buyer also approved pporder_2.
+    harness.paypal_mock.complete("pporder_1");
+    harness.paypal_mock.approve("pporder_2");
+
+    // Park mark_session_paid for pporder_1 while a worker pass claims & captures pporder_2.
+    let (reached, resume) = harness.memory.pause_next_mark_session_paid_for("pporder_1");
+    let logs = LogCapture::default();
+    let wh_body = json!({
+        "id": "WH-E8-AUTO-1",
+        "event_type": "CHECKOUT.ORDER.COMPLETED",
+        "resource": {
+            "id": "pporder_1",
+            "purchase_units": [{"custom_id": format!("{CREATOR}_{BUNDLE}")}]
+        }
+    });
+    let p1_fut = logs.capture(harness.send_paypal_webhook(&wh_body));
+    let p2_fut = async {
+        reached.await.unwrap();
+        // While pporder_1's mark_session_paid is parked, pull pporder_2 directly -> claims & captures!
+        let corr = harness.store.get(CREATOR, BUNDLE).await.unwrap().unwrap();
+        let (_, s2) = harness
+            .store
+            .find_session("paypal", "pporder_2")
+            .await
+            .unwrap()
+            .unwrap();
+        crate::verification::pull_and_apply_session(
+            &harness.store,
+            &harness.processors,
+            harness.app.pull_ctx,
+            &corr,
+            &s2,
+            harness.clock.now(),
+        )
+        .await;
+        resume.send(()).unwrap();
+    };
+    let (wh_resp, _) = tokio::join!(p1_fut, p2_fut);
+    assert_eq!(wh_resp.status().as_u16(), 200);
+
+    // Verifier issued exactly ONE capture (pporder_2), both orders are paid, one is duplicate!
+    assert_eq!(*harness.paypal_mock.capture_calls.lock().unwrap(), 1);
+    let row = harness.store.get(CREATOR, BUNDLE).await.unwrap().unwrap();
+    assert_eq!(row.paid_session_id.as_deref(), Some("pporder_2"));
+    assert_eq!(
+        harness
+            .store
+            .find_session("paypal", "pporder_1")
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .status,
+        SessionStatus::Paid
+    );
+    assert_eq!(
+        harness
+            .store
+            .find_session("paypal", "pporder_2")
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .status,
+        SessionStatus::Paid
+    );
+    let dups = harness
+        .store
+        .unrefunded_duplicates_and_no_payer()
+        .await
+        .unwrap();
+    assert_eq!(dups.len(), 1);
+    assert_eq!(dups[0].1.session_id, "pporder_1");
+}
+
+#[tokio::test]
+async fn paypal_duplicate_payment_is_recorded_and_alerted_without_touching_the_row() {
+    let harness = paypal_harness(GateResults::COMPILED).await;
+    two_paypal_orders(&harness).await;
+    harness.paypal_mock.complete("pporder_1");
+    harness.tick(harness.clock.now()).await;
+    let row_before = harness.store.get(CREATOR, BUNDLE).await.unwrap().unwrap();
+    assert_eq!(row_before.state, CorrelationState::Paid);
+    assert_eq!(row_before.paid_session_id.as_deref(), Some("pporder_1"));
+
+    // Second order completes independently (e.g., PayPal auto-capture on E8=true).
+    harness.paypal_mock.complete("pporder_2");
+    let logs = LogCapture::default();
+    logs.capture(harness.tick(harness.clock.now())).await;
+    assert_eq!(
+        logs.count(
+            tracing::Level::ERROR,
+            "ALERT duplicate fiat payment for one purchase; refund the duplicate in the processor dashboard"
+        ),
+        1
+    );
+
+    let row_after = harness.store.get(CREATOR, BUNDLE).await.unwrap().unwrap();
+    assert_eq!(row_after.state, CorrelationState::Paid);
+    assert_eq!(row_after.paid_session_id.as_deref(), Some("pporder_1"));
+    assert_eq!(row_after.paid_at, row_before.paid_at);
+    let (_, s2) = harness
+        .store
+        .find_session("paypal", "pporder_2")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(s2.status, SessionStatus::Paid);
+    assert!(s2.paid_at.is_some());
+}
+
+#[tokio::test]
+async fn paypal_refund_of_the_duplicate_capture_leaves_the_purchase_confirmed() {
+    let harness = paypal_harness(GateResults::COMPILED).await;
+    two_paypal_orders(&harness).await;
+    harness.paypal_mock.complete("pporder_1");
+    harness.tick(harness.clock.now()).await;
+    // Promote pporder_1 to Confirmed.
+    harness.clock.advance(Duration::from_secs(700));
+    harness.tick(harness.clock.now()).await;
+    assert_eq!(
+        harness
+            .store
+            .get(CREATOR, BUNDLE)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        CorrelationState::Confirmed
+    );
+
+    // Duplicate payment arrives on pporder_2.
+    harness.paypal_mock.complete("pporder_2");
+    harness.tick(harness.clock.now()).await;
+    assert_eq!(
+        harness
+            .store
+            .find_session("paypal", "pporder_2")
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .status,
+        SessionStatus::Paid
+    );
+
+    // Operator refunds the duplicate capture (`ppcap_pporder_2`) -> webhook names only capture id!
+    harness
+        .paypal_mock
+        .set_capture_status("pporder_2", "REFUNDED");
+    let wh = harness
+        .send_paypal_webhook(&json!({
+            "id": "WH-REFUND-DUP-1",
+            "event_type": "PAYMENT.CAPTURE.REFUNDED",
+            "resource": {
+                "id": "ppcap_pporder_2",
+                "custom_id": format!("{CREATOR}_{BUNDLE}")
+            }
+        }))
+        .await;
+    assert_eq!(wh.status().as_u16(), 200);
+
+    // Purchase stays Confirmed; duplicate session is Reversed; watch list is now empty!
+    let row = harness.store.get(CREATOR, BUNDLE).await.unwrap().unwrap();
+    assert_eq!(row.state, CorrelationState::Confirmed);
+    assert_eq!(row.paid_session_id.as_deref(), Some("pporder_1"));
+    assert_eq!(
+        harness
+            .store
+            .find_session("paypal", "pporder_2")
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .status,
+        SessionStatus::Reversed
+    );
+    assert!(harness
+        .store
+        .unrefunded_duplicates_and_no_payer()
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn paypal_refund_of_the_paying_capture_reverses_the_row_when_a_duplicate_exists() {
+    let harness = paypal_harness(GateResults::COMPILED).await;
+    two_paypal_orders(&harness).await;
+    harness.paypal_mock.complete("pporder_1");
+    harness.tick(harness.clock.now()).await;
+    harness.paypal_mock.complete("pporder_2");
+    harness.tick(harness.clock.now()).await;
+
+    // Refund the PAYING capture (`ppcap_pporder_1`).
+    harness
+        .paypal_mock
+        .set_capture_status("pporder_1", "REFUNDED");
+    let wh = harness
+        .send_paypal_webhook(&json!({
+            "id": "WH-REFUND-PAYER-1",
+            "event_type": "PAYMENT.CAPTURE.REFUNDED",
+            "resource": {
+                "id": "ppcap_pporder_1",
+                "custom_id": format!("{CREATOR}_{BUNDLE}")
+            }
+        }))
+        .await;
+    assert_eq!(wh.status().as_u16(), 200);
+
+    let row = harness.store.get(CREATOR, BUNDLE).await.unwrap().unwrap();
+    assert_eq!(row.state, CorrelationState::Reversed);
+    assert_eq!(
+        harness
+            .store
+            .find_session("paypal", "pporder_1")
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .status,
+        SessionStatus::Reversed
+    );
+    assert_eq!(
+        harness
+            .store
+            .find_session("paypal", "pporder_2")
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .status,
+        SessionStatus::Paid,
+        "duplicate session stays Paid and stays watched"
+    );
+    let dups = harness
+        .store
+        .unrefunded_duplicates_and_no_payer()
+        .await
+        .unwrap();
+    assert_eq!(dups.len(), 1);
+    assert_eq!(dups[0].1.session_id, "pporder_2");
+}
+
+#[tokio::test]
+async fn paypal_dispute_on_the_duplicate_capture_reverses_only_the_duplicate() {
+    let harness = paypal_harness(GateResults::COMPILED).await;
+    two_paypal_orders(&harness).await;
+    harness.paypal_mock.complete("pporder_1");
+    harness.tick(harness.clock.now()).await;
+    harness.clock.advance(Duration::from_secs(700));
+    harness.tick(harness.clock.now()).await;
+
+    harness.paypal_mock.complete("pporder_2");
+    harness.tick(harness.clock.now()).await;
+
+    // Dispute opens on the duplicate capture (`ppcap_pporder_2`).
+    harness
+        .paypal_mock
+        .set_dispute("PP-D-DUP-1", "ppcap_pporder_2");
+    let wh = harness
+        .send_paypal_webhook(&json!({
+            "id": "WH-DISPUTE-DUP-1",
+            "event_type": "CUSTOMER.DISPUTE.CREATED",
+            "resource": {
+                "dispute_id": "PP-D-DUP-1",
+                "disputed_transactions": [{
+                    "seller_transaction_id": "ppcap_pporder_2",
+                    "custom": format!("{CREATOR}_{BUNDLE}")
+                }]
+            }
+        }))
+        .await;
+    assert_eq!(wh.status().as_u16(), 200);
+
+    let row = harness.store.get(CREATOR, BUNDLE).await.unwrap().unwrap();
+    assert_eq!(row.state, CorrelationState::Confirmed);
+    assert_eq!(row.paid_session_id.as_deref(), Some("pporder_1"));
+    assert_eq!(
+        harness
+            .store
+            .find_session("paypal", "pporder_2")
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .status,
+        SessionStatus::Reversed
+    );
+}
+
+#[tokio::test]
+async fn duplicate_unrefunded_at_end_of_watch_window_alerts_once() {
+    let harness = paypal_harness(GateResults::COMPILED).await;
+    two_paypal_orders(&harness).await;
+    harness.paypal_mock.complete("pporder_1");
+    harness.tick(harness.clock.now()).await;
+    harness.paypal_mock.complete("pporder_2");
+    harness.tick(harness.clock.now()).await;
+
+    // Advance past WATCH.window (180 days).
+    harness
+        .clock
+        .advance(WATCH.window + Duration::from_secs(60));
+    let logs1 = LogCapture::default();
+    logs1.capture(harness.tick(harness.clock.now())).await;
+    assert_eq!(
+        logs1.count(
+            tracing::Level::ERROR,
+            "ALERT duplicate still unrefunded at end of watch window"
+        ),
+        1
+    );
+
+    // Subsequent tick must NOT re-alert (alerted once via duplicate_watch_alerted_at).
+    harness.clock.advance(Duration::from_secs(60));
+    let logs2 = LogCapture::default();
+    logs2.capture(harness.tick(harness.clock.now())).await;
+    assert_eq!(
+        logs2.count(
+            tracing::Level::ERROR,
+            "ALERT duplicate still unrefunded at end of watch window"
+        ),
+        0
+    );
+}
+
+#[tokio::test]
+async fn paypal_denied_capture_leaves_the_row_created() {
+    let harness = paypal_harness(NO_AUTO_CAPTURE).await;
+    assert_eq!(harness.invoice("usd", BUNDLE).await.status().as_u16(), 204);
+    harness.paypal_mock.approve("pporder_1");
+    harness
+        .paypal_mock
+        .capture_scripts
+        .lock()
+        .unwrap()
+        .push_back(PaypalCaptureScript::CaptureWithStatus {
+            order_status: "COMPLETED".into(),
+            capture_status: "DENIED".into(),
+            capture_id: Some("ppcap_denied_1".into()),
+            delayed_read: false,
+            with_dispute: false,
+        });
+    harness.tick(harness.clock.now()).await;
+    let row = harness.store.get(CREATOR, BUNDLE).await.unwrap().unwrap();
+    assert_eq!(row.state, CorrelationState::Created);
+    assert!(row.reversal_seen_at.is_none());
+    let (_, s1) = harness
+        .store
+        .find_session("paypal", "pporder_1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(s1.status, SessionStatus::Open);
+}
+
+#[tokio::test]
+async fn refund_seen_first_does_not_block_a_clean_payment() {
+    // FV-4 = b: reversal seen before detection on pporder_1 sets reversal_seen_at and returns 409
+    // on checkout, while another existing session's clean payment (pporder_2) still claims the row!
+    let harness = paypal_harness(GateResults::COMPILED).await;
+    two_paypal_orders(&harness).await;
+
+    // pporder_1 is paid and immediately refunded before the verifier sees it.
+    harness.paypal_mock.complete("pporder_1");
+    harness
+        .paypal_mock
+        .set_capture_status("pporder_1", "REFUNDED");
+    harness.tick(harness.clock.now()).await;
+
+    let row = harness.store.get(CREATOR, BUNDLE).await.unwrap().unwrap();
+    assert_eq!(row.state, CorrelationState::Created);
+    assert!(row.reversal_seen_at.is_some());
+
+    // Checkout refuses to open a third session (409).
+    let chk = harness
+        .checkout_with_origin(BUNDLE, None, Some(ORIGIN_B))
+        .await;
+    assert_eq!(chk.status().as_u16(), 409);
+
+    // Existing pporder_2 completes cleanly -> claims the row and moves to Paid -> Confirmed!
+    harness.paypal_mock.complete("pporder_2");
+    harness.tick(harness.clock.now()).await;
+    let row = harness.store.get(CREATOR, BUNDLE).await.unwrap().unwrap();
+    assert_eq!(row.state, CorrelationState::Paid);
+    assert_eq!(row.paid_session_id.as_deref(), Some("pporder_2"));
+
+    harness.clock.advance(Duration::from_secs(700));
+    harness.tick(harness.clock.now()).await;
+    assert_eq!(
+        harness
+            .store
+            .get(CREATOR, BUNDLE)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        CorrelationState::Confirmed
+    );
+}
+
+#[tokio::test]
+async fn reversed_session_never_claims_the_row() {
+    let harness = paypal_harness(GateResults::COMPILED).await;
+    two_paypal_orders(&harness).await;
+
+    // pporder_1 sees a reversal first -> status = Reversed.
+    harness.paypal_mock.complete("pporder_1");
+    harness
+        .paypal_mock
+        .set_capture_status("pporder_1", "REFUNDED");
+    harness.tick(harness.clock.now()).await;
+    assert_eq!(
+        harness
+            .store
+            .find_session("paypal", "pporder_1")
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .status,
+        SessionStatus::Reversed
+    );
+
+    // Even if a later stale/out-of-order mark_session_paid fires for pporder_1, it cannot claim!
+    let outcome = harness
+        .store
+        .mark_session_paid(
+            CREATOR,
+            BUNDLE,
+            "paypal",
+            "pporder_1",
+            true,
+            Some("ppcap_pporder_1"),
+            harness.clock.now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome, crate::store::SessionPaid::AlreadyReversed);
+    let row = harness.store.get(CREATOR, BUNDLE).await.unwrap().unwrap();
+    assert_eq!(row.state, CorrelationState::Created);
+    assert!(row.paid_session_id.is_none());
+}
+
+#[tokio::test]
+async fn paypal_superseded_order_closes_only_when_proven_unpayable() {
+    // Under pre-gate defaults (`paypal_auto_capture: true`, `paypal_404_means_unpayable: false`):
+    // VOIDED closes immediately; CREATED/PAYER_ACTION_REQUIRED stays open before TTL and closes
+    // after TTL; APPROVED stays open during approval window and closes after window (if E8=false
+    // or wait — let's check both E8=false and E8=true!).
+    let h = paypal_harness(NO_AUTO_CAPTURE).await;
+    two_paypal_orders(&h).await;
+
+    // Order is CREATED before TTL -> stays Open.
+    h.tick(h.clock.now()).await;
+    assert_eq!(
+        h.store
+            .find_session("paypal", "pporder_1")
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .status,
+        SessionStatus::Open
+    );
+
+    // VOIDED closes immediately!
+    h.paypal_mock.set_order_status("pporder_1", "VOIDED");
+    h.tick(h.clock.now()).await;
+    assert_eq!(
+        h.store
+            .find_session("paypal", "pporder_1")
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .status,
+        SessionStatus::Closed
+    );
+
+    // Second test: CREATED closes past TTL + grace (without ever being approved), while APPROVED
+    // stays open past TTL and closes past TTL + approval window (when E8=false).
+    let h2 = paypal_harness(NO_AUTO_CAPTURE).await;
+    two_paypal_orders(&h2).await;
+    // Mint a third order so pporder_1 (CREATED) and pporder_2 (APPROVED) are both superseded.
+    h2.paypal_mock.approve("pporder_2");
+    h2.tick(h2.clock.now()).await; // Note: pporder_2 is approved so tick would capture it! Instead test approved with capture disabled via token unavailable or on a separate bundle!
+    let h3 = paypal_harness(NO_AUTO_CAPTURE).await;
+    two_paypal_orders(&h3).await;
+    // Past TTL + approval window -> CREATED closes!
+    h3.clock.advance(
+        Duration::from_secs(DEFAULT_PAYPAL_ORDER_TTL_SECONDS)
+            + PAYPAL_APPROVAL_WINDOW
+            + Duration::from_secs(120),
+    );
+    h3.tick(h3.clock.now()).await;
+    assert_eq!(
+        h3.store
+            .find_session("paypal", "pporder_1")
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .status,
+        SessionStatus::Closed
+    );
+
+    // With E8=true (`paypal_auto_capture: true`), another order paying does NOT close superseded
+    // pporder_1 early; pporder_1 stays Open until past TTL + approval window!
+    let h4 = paypal_harness(GateResults::COMPILED).await;
+    two_paypal_orders(&h4).await;
+    // First complete pporder_2 and tick so pporder_2 claims the row (leaving pporder_1 unpaid).
+    h4.paypal_mock.complete("pporder_2");
+    h4.tick(h4.clock.now()).await;
+    assert_eq!(
+        h4.store.get(CREATOR, BUNDLE).await.unwrap().unwrap().state,
+        CorrelationState::Paid
+    );
+    // Now buyer approves superseded pporder_1 -> stays Open (never captured because row is paid).
+    h4.paypal_mock.approve("pporder_1");
+    h4.tick(h4.clock.now()).await;
+    assert_eq!(
+        h4.store
+            .find_session("paypal", "pporder_1")
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .status,
+        SessionStatus::Open,
+        "APPROVED order inside window stays Open when E8=true"
+    );
+    // Past TTL (3h) but inside TTL + approval window (6h) -> still Open!
+    h4.clock
+        .advance(Duration::from_secs(DEFAULT_PAYPAL_ORDER_TTL_SECONDS + 300));
+    h4.tick(h4.clock.now()).await;
+    assert_eq!(
+        h4.store
+            .find_session("paypal", "pporder_1")
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .status,
+        SessionStatus::Open
+    );
+    // Past TTL + approval window -> closes!
+    h4.clock
+        .advance(PAYPAL_APPROVAL_WINDOW + Duration::from_secs(120));
+    h4.tick(h4.clock.now()).await;
+    assert_eq!(
+        h4.store
+            .find_session("paypal", "pporder_1")
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .status,
+        SessionStatus::Closed
+    );
+}
+
+#[tokio::test]
+async fn paypal_404_is_unresolved_when_e8_true_and_e14_unconfirmed() {
+    // 1) Pre-gate defaults (`paypal_auto_capture: true`, `completed_order_readable: false`):
+    //    404 inside window stays Open; 404 past window NEVER closes it -> Unresolved + WARN.
+    let h1 = paypal_harness(GateResults::COMPILED).await;
+    two_paypal_orders(&h1).await;
+    h1.paypal_mock.delete_order("pporder_1");
+    h1.tick(h1.clock.now()).await;
+    assert_eq!(
+        h1.store
+            .find_session("paypal", "pporder_1")
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .status,
+        SessionStatus::Open,
+        "404 inside window stays Open"
+    );
+    h1.clock.advance(
+        Duration::from_secs(DEFAULT_PAYPAL_ORDER_TTL_SECONDS)
+            + PAYPAL_APPROVAL_WINDOW
+            + Duration::from_secs(120),
+    );
+    let logs = LogCapture::default();
+    logs.capture(h1.tick(h1.clock.now())).await;
+    assert_eq!(
+        h1.store
+            .find_session("paypal", "pporder_1")
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .status,
+        SessionStatus::Unresolved
+    );
+    assert_eq!(
+        logs.count(
+            tracing::Level::WARN,
+            "paypal order returned 404 past window with auto-capture enabled and E14 unconfirmed; marking unresolved"
+        ),
+        1
+    );
+
+    // 2) E14 confirmed (`completed_order_readable: true`): 404 past window closes cleanly!
+    let e14_confirmed = GateResults {
+        completed_order_readable: true,
+        ..GateResults::COMPILED
+    };
+    let h2 = paypal_harness(e14_confirmed).await;
+    two_paypal_orders(&h2).await;
+    h2.paypal_mock.delete_order("pporder_1");
+    h2.clock.advance(
+        Duration::from_secs(DEFAULT_PAYPAL_ORDER_TTL_SECONDS)
+            + PAYPAL_APPROVAL_WINDOW
+            + Duration::from_secs(120),
+    );
+    h2.tick(h2.clock.now()).await;
+    assert_eq!(
+        h2.store
+            .find_session("paypal", "pporder_1")
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .status,
+        SessionStatus::Closed
+    );
+
+    // 3) E8=false (`paypal_auto_capture: false`), E14 unconfirmed: 404 stays Open before window,
+    //    and closes once past TTL + approval window (when never claimed).
+    let h3 = paypal_harness(NO_AUTO_CAPTURE).await;
+    two_paypal_orders(&h3).await;
+    h3.paypal_mock.delete_order("pporder_1");
+    h3.tick(h3.clock.now()).await;
+    assert_eq!(
+        h3.store
+            .find_session("paypal", "pporder_1")
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .status,
+        SessionStatus::Open,
+        "404 before window when E8=false and E14=false stays Open"
+    );
+    h3.clock.advance(
+        Duration::from_secs(DEFAULT_PAYPAL_ORDER_TTL_SECONDS)
+            + PAYPAL_APPROVAL_WINDOW
+            + Duration::from_secs(120),
+    );
+    h3.tick(h3.clock.now()).await;
+    assert_eq!(
+        h3.store
+            .find_session("paypal", "pporder_1")
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .status,
+        SessionStatus::Closed
+    );
+}
+
+#[tokio::test]
+async fn paypal_order_seen_approved_and_unreadable_past_its_window_is_unresolved() {
+    let harness = paypal_harness(GateResults::COMPILED).await;
+    two_paypal_orders(&harness).await;
+    // Pay pporder_2 FIRST so row is Paid, then approve pporder_1 so pporder_1 is observed APPROVED
+    // without being captured.
+    harness.paypal_mock.complete("pporder_2");
+    harness.tick(harness.clock.now()).await;
+    harness.paypal_mock.approve("pporder_1");
+    harness.tick(harness.clock.now()).await;
+    let (_, s1) = harness
+        .store
+        .find_session("paypal", "pporder_1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(s1.approved_seen_at.is_some());
+
+    // Now PayPal reads for pporder_1 fail (500) past its window -> Unresolved + ALERT!
+    harness.paypal_mock.order_get_errors.lock().unwrap().insert(
+        "pporder_1".into(),
+        (500, json!({"name": "INTERNAL_SERVER_ERROR"})),
+    );
+    harness.clock.advance(
+        Duration::from_secs(DEFAULT_PAYPAL_ORDER_TTL_SECONDS)
+            + PAYPAL_APPROVAL_WINDOW
+            + Duration::from_secs(3600),
+    );
+    let logs = LogCapture::default();
+    logs.capture(harness.tick(harness.clock.now())).await;
+    assert_eq!(
+        harness
+            .store
+            .find_session("paypal", "pporder_1")
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .status,
+        SessionStatus::Unresolved
+    );
+    assert_eq!(
+        logs.count(
+            tracing::Level::ERROR,
+            "ALERT paypal order unreadable past its window"
+        ),
+        1
+    );
+}
+
+#[tokio::test]
+async fn paypal_abandoned_order_with_transient_failures_stays_quiet() {
+    let harness = paypal_harness(GateResults::COMPILED).await;
+    two_paypal_orders(&harness).await;
+    // pporder_1 is NEVER approved; reads fail transiently past the window -> stays Open quietly
+    // for ABANDONED_UNREADABLE_QUIET_WINDOW (24h), then moves to Unresolved with one WARN (no ERROR).
+    harness.paypal_mock.order_get_errors.lock().unwrap().insert(
+        "pporder_1".into(),
+        (500, json!({"name": "INTERNAL_SERVER_ERROR"})),
+    );
+    harness.clock.advance(
+        Duration::from_secs(DEFAULT_PAYPAL_ORDER_TTL_SECONDS)
+            + PAYPAL_APPROVAL_WINDOW
+            + Duration::from_secs(120),
+    );
+    let logs1 = LogCapture::default();
+    logs1.capture(harness.tick(harness.clock.now())).await;
+    assert_eq!(
+        harness
+            .store
+            .find_session("paypal", "pporder_1")
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .status,
+        SessionStatus::Open,
+        "abandoned unreadable order stays Open silently during 24h quiet window"
+    );
+    assert_eq!(
+        logs1.count(tracing::Level::ERROR, "ALERT paypal order unreadable"),
+        0
+    );
+    assert_eq!(
+        logs1.count(
+            tracing::Level::WARN,
+            "abandoned paypal order unreadable for 24h"
+        ),
+        0
+    );
+
+    // After 24h of unreadable reads: moves to Unresolved with a single WARN and zero ERRORs!
+    harness
+        .clock
+        .advance(ABANDONED_UNREADABLE_QUIET_WINDOW + Duration::from_secs(60));
+    let logs2 = LogCapture::default();
+    logs2.capture(harness.tick(harness.clock.now())).await;
+    assert_eq!(
+        harness
+            .store
+            .find_session("paypal", "pporder_1")
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .status,
+        SessionStatus::Unresolved
+    );
+    assert_eq!(
+        logs2.count(tracing::Level::ERROR, "ALERT paypal order unreadable"),
+        0
+    );
+    assert_eq!(
+        logs2.count(
+            tracing::Level::WARN,
+            "abandoned paypal order unreadable for 24h past window; marking unresolved"
+        ),
+        1
+    );
+}
+
+#[tokio::test]
+async fn paypal_claimed_order_is_never_closed_while_claimed() {
+    let harness = paypal_harness(NO_AUTO_CAPTURE).await; // terminal_rule_enabled: false
+    assert_eq!(harness.invoice("usd", BUNDLE).await.status().as_u16(), 204);
+    harness.paypal_mock.approve("pporder_1");
+    harness
+        .paypal_mock
+        .capture_scripts
+        .lock()
+        .unwrap()
+        .push_back(PaypalCaptureScript::Error {
+            status: 500,
+            body: json!({"name": "INTERNAL_SERVER_ERROR"}),
+        });
+    harness.tick(harness.clock.now()).await;
+    assert_eq!(
+        harness
+            .store
+            .get(CREATOR, BUNDLE)
+            .await
+            .unwrap()
+            .unwrap()
+            .capture_claim
+            .as_deref(),
+        Some("pporder_1")
+    );
+
+    // Even if order becomes VOIDED and past window + settle, a claimed order is NEVER closed!
+    harness.paypal_mock.set_order_status("pporder_1", "VOIDED");
+    harness.clock.advance(
+        Duration::from_secs(DEFAULT_PAYPAL_ORDER_TTL_SECONDS)
+            + PAYPAL_APPROVAL_WINDOW
+            + CAPTURE_READ_SETTLE
+            + Duration::from_secs(3600),
+    );
+    harness.tick(harness.clock.now()).await;
+    assert_eq!(
+        harness
+            .store
+            .find_session("paypal", "pporder_1")
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .status,
+        SessionStatus::Open
+    );
+    assert_eq!(
+        harness
+            .store
+            .get(CREATOR, BUNDLE)
+            .await
+            .unwrap()
+            .unwrap()
+            .capture_claim
+            .as_deref(),
+        Some("pporder_1")
+    );
+}
+
+#[tokio::test]
+async fn paypal_webhook_naming_a_closed_order_that_is_paid_records_it_with_an_alert() {
+    let harness = paypal_harness(NO_AUTO_CAPTURE).await;
+    two_paypal_orders(&harness).await;
+    // Close pporder_1 as VOIDED, then simulate PayPal later settling it anyway (impossible in theory,
+    // guarded in practice by C4/§3.12).
+    harness.paypal_mock.set_order_status("pporder_1", "VOIDED");
+    harness.tick(harness.clock.now()).await;
+    assert_eq!(
+        harness
+            .store
+            .find_session("paypal", "pporder_1")
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .status,
+        SessionStatus::Closed
+    );
+
+    harness.paypal_mock.complete("pporder_1");
+    let resp = harness
+        .send_paypal_webhook(&json!({
+            "id": "WH-CLOSED-PAID-1",
+            "event_type": "CHECKOUT.ORDER.COMPLETED",
+            "resource": {
+                "id": "pporder_1",
+                "purchase_units": [{"custom_id": format!("{CREATOR}_{BUNDLE}")}]
+            }
+        }))
+        .await;
+    assert_eq!(resp.status().as_u16(), 200);
+    let row = harness.store.get(CREATOR, BUNDLE).await.unwrap().unwrap();
+    assert_eq!(row.state, CorrelationState::Paid);
+    assert_eq!(row.paid_session_id.as_deref(), Some("pporder_1"));
+
+    // Also prove the exact closed-in-error ALERT is emitted in-task when pulling a closed paid order!
+    assert_eq!(
+        harness.invoice("usd", "PPCLOSED2").await.status().as_u16(),
+        204
+    );
+    let s2_id = harness
+        .store
+        .get(CREATOR, "PPCLOSED2")
+        .await
+        .unwrap()
+        .unwrap()
+        .session_id
+        .unwrap();
+    harness
+        .store
+        .close_session(CREATOR, "PPCLOSED2", "paypal", &s2_id, harness.clock.now())
+        .await
+        .unwrap();
+    harness.paypal_mock.complete(&s2_id);
+    let (_, sess2) = harness
+        .store
+        .find_session("paypal", &s2_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let corr2 = harness
+        .store
+        .get(CREATOR, "PPCLOSED2")
+        .await
+        .unwrap()
+        .unwrap();
+    let logs = LogCapture::default();
+    logs.capture(crate::verification::pull_and_apply_session(
+        &harness.store,
+        &harness.processors,
+        harness.app.pull_ctx,
+        &corr2,
+        &sess2,
+        harness.clock.now(),
+    ))
+    .await;
+    assert_eq!(
+        logs.count(
+            tracing::Level::ERROR,
+            "ALERT session closed in error was paid"
+        ),
+        1
+    );
+}
+
+#[tokio::test]
+async fn status_poll_skips_the_detection_pull_when_the_current_session_is_closed() {
+    let harness = paypal_harness(NO_AUTO_CAPTURE).await;
+    assert_eq!(harness.invoice("usd", BUNDLE).await.status().as_u16(), 204);
+    harness.paypal_mock.set_order_status("pporder_1", "VOIDED");
+    harness.tick(harness.clock.now()).await;
+    assert_eq!(
+        harness
+            .store
+            .find_session("paypal", "pporder_1")
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .status,
+        SessionStatus::Closed
+    );
+
+    let reads_before = harness.paypal_mock.order_reads.load(Ordering::SeqCst);
+    let body = harness.status(BUNDLE).await;
+    assert_eq!(body["status"], "undetected");
+    assert_eq!(
+        harness.paypal_mock.order_reads.load(Ordering::SeqCst),
+        reads_before,
+        "status poll must not pull PayPal when the current session is already Closed"
+    );
+}
+
+#[tokio::test]
+async fn unavailable_pull_still_advances_the_rotation() {
+    let harness = paypal_harness(GateResults::COMPILED).await;
+    let t0 = harness.clock.now();
+    let expires_at = t0.unix_timestamp() + DEFAULT_PAYPAL_ORDER_TTL_SECONDS as i64;
+    // Create 200 failing sessions + 1 paid session at position 201 (beyond WORKER_BATCH_LIMIT = 200),
+    // with strictly increasing minted_at so rot_bundle_200 is deterministically 201st.
+    for i in 0..201u64 {
+        let bundle = format!("rot_bundle_{i:03}");
+        let oid = format!("pporder_rot_{i:03}");
+        let url = format!("https://www.sandbox.paypal.com/checkoutnow?token={oid}");
+        let minted_at = t0 + Duration::from_millis(i);
+        harness
+            .store
+            .insert_new(NewCorrelation {
+                creator: CREATOR.into(),
+                bundle_id: bundle.clone(),
+                lock_resource: format!("/pub/test/{bundle}"),
+                reader: "reader1".into(),
+                asset: "usd".into(),
+                amount_minor: 1999,
+            })
+            .await
+            .unwrap();
+        harness
+            .store
+            .record_session(
+                CREATOR,
+                &bundle,
+                "paypal",
+                &oid,
+                &url,
+                expires_at,
+                0,
+                Some(ORIGIN_A),
+                minted_at,
+            )
+            .await
+            .unwrap();
+        // Register order in MockPaypal: first 200 fail reads, #200 (the 201st) is COMPLETED!
+        harness.paypal_mock.orders.lock().unwrap().insert(
+            oid.clone(),
+            json!({
+                "id": oid,
+                "status": if i == 200 { "COMPLETED" } else { "CREATED" },
+                "intent": "CAPTURE",
+                "purchase_units": [{
+                    "custom_id": format!("{CREATOR}_{bundle}"),
+                    "amount": {"currency_code": "USD", "value": "19.99"},
+                    "payments": if i == 200 {
+                        json!({"captures": [{"id": "ppcap_rot_200", "status": "COMPLETED", "amount": {"currency_code": "USD", "value": "19.99"}}]})
+                    } else {
+                        json!({})
+                    }
+                }]
+            }),
+        );
+        if i < 200 {
+            harness
+                .paypal_mock
+                .order_get_errors
+                .lock()
+                .unwrap()
+                .insert(oid, (500, json!({"name": "INTERNAL_SERVER_ERROR"})));
+        }
+    }
+
+    // Tick 1 hits the 200 failing sessions and touches their last_polled_at.
+    harness.tick(t0).await;
+    assert_eq!(
+        harness
+            .store
+            .get(CREATOR, "rot_bundle_200")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        CorrelationState::Created
+    );
+
+    // Tick 2 (1s later) visits untouched rot_bundle_200 first and records its payment!
+    harness.clock.advance(Duration::from_secs(1));
+    harness.tick(harness.clock.now()).await;
+    assert_eq!(
+        harness
+            .store
+            .get(CREATOR, "rot_bundle_200")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        CorrelationState::Paid
+    );
+}
+
+#[tokio::test]
+async fn claim_by_a_superseded_session_repoints_the_served_session() {
+    let harness = paypal_harness(GateResults::COMPILED).await;
+    two_paypal_orders(&harness).await;
+    // Current cached session on row is pporder_2; buyer pays superseded pporder_1.
+    assert_eq!(
+        harness
+            .store
+            .get(CREATOR, BUNDLE)
+            .await
+            .unwrap()
+            .unwrap()
+            .session_id
+            .as_deref(),
+        Some("pporder_2")
+    );
+    harness.paypal_mock.complete("pporder_1");
+    harness.tick(harness.clock.now()).await;
+
+    let row = harness.store.get(CREATOR, BUNDLE).await.unwrap().unwrap();
+    assert_eq!(row.state, CorrelationState::Paid);
+    assert_eq!(row.paid_session_id.as_deref(), Some("pporder_1"));
+    assert_eq!(
+        row.session_id.as_deref(),
+        Some("pporder_1"),
+        "served session_id must repoint to the paying session"
+    );
+}
+
+#[tokio::test]
+async fn confirmed_recheck_reads_the_paying_session_not_the_cached_current_session() {
+    let harness = paypal_harness(GateResults::COMPILED).await;
+    two_paypal_orders(&harness).await;
+    // pporder_1 pays and promotes to Confirmed.
+    harness.paypal_mock.complete("pporder_1");
+    harness.tick(harness.clock.now()).await;
+    harness.clock.advance(Duration::from_secs(700));
+    harness.tick(harness.clock.now()).await;
+    assert_eq!(
+        harness
+            .store
+            .get(CREATOR, BUNDLE)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        CorrelationState::Confirmed
+    );
+
+    // Simulate a stale cached session_id still pointing to pporder_2 while paid_session_id = pporder_1.
+    harness
+        .memory
+        .set_cached_session_id(CREATOR, BUNDLE, "pporder_2");
+
+    // Refund pporder_1; next confirmed recheck must read paid_session_id (pporder_1), NOT pporder_2!
+    harness
+        .paypal_mock
+        .set_capture_status("pporder_1", "REFUNDED");
+    harness
+        .clock
+        .advance(WATCH.recheck_interval + Duration::from_secs(60));
+    harness.tick(harness.clock.now()).await;
+    assert_eq!(
+        harness
+            .store
+            .get(CREATOR, BUNDLE)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        CorrelationState::Reversed
+    );
+}

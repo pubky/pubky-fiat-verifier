@@ -1,0 +1,195 @@
+//! Processor-API claim probe harness CLI (`fiat-verifier-claim-probes`, design §8).
+//!
+//! Fail-closed against live credentials and production hosts:
+//! - `--list` prints all claims E1–E19 and compiled `GateResults::COMPILED` without
+//!   requiring credentials.
+//! - `--stripe` runs Stripe test-mode probes (`STRIPE_SECRET_KEY` must start with
+//!   `sk_test_` or `rk_test_`).
+//! - `--paypal` runs PayPal sandbox probes (`PAYPAL_API_BASE` defaults to
+//!   `https://api-m.sandbox.paypal.com`; live PayPal endpoints are refused).
+//! - `--json` prints machine-readable JSON output.
+
+use time::OffsetDateTime;
+
+use pubky_fiat_verifier::gate::GateResults;
+use pubky_fiat_verifier::paypal::PaypalProcessor;
+use pubky_fiat_verifier::probes::{
+    run_paypal_probes, run_stripe_probes, validate_paypal_probe_target,
+    validate_stripe_probe_target, GateSummary, PaypalProbeOptions, ProbeReport, StripeProbeOptions,
+    CLAIM_CATALOG,
+};
+use pubky_fiat_verifier::stripe::StripeProcessor;
+
+fn next_arg(args: &[String], idx: &mut usize, flag: &str) -> String {
+    *idx += 1;
+    match args.get(*idx) {
+        Some(val) => val.clone(),
+        None => {
+            eprintln!("missing value after {flag}");
+            std::process::exit(2);
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut list_only = false;
+    let mut run_stripe = false;
+    let mut run_paypal = false;
+    let mut json_output = false;
+    let mut stripe_opts = StripeProbeOptions::default();
+    let mut paypal_opts = PaypalProbeOptions {
+        settle_probe_reads: 5,
+        ..Default::default()
+    };
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--list" => list_only = true,
+            "--stripe" => run_stripe = true,
+            "--paypal" => run_paypal = true,
+            "--json" => json_output = true,
+            "--stripe-complete-session" => {
+                stripe_opts.complete_session_id =
+                    Some(next_arg(&args, &mut i, "--stripe-complete-session"));
+            }
+            "--stripe-failed-async-session" => {
+                stripe_opts.failed_async_session_id =
+                    Some(next_arg(&args, &mut i, "--stripe-failed-async-session"));
+            }
+            "--paypal-approved-order" => {
+                paypal_opts.approved_order_id =
+                    Some(next_arg(&args, &mut i, "--paypal-approved-order"));
+            }
+            "--paypal-expired-order" => {
+                paypal_opts.expired_order_id =
+                    Some(next_arg(&args, &mut i, "--paypal-expired-order"));
+            }
+            "--paypal-completed-order" => {
+                paypal_opts.completed_order_id =
+                    Some(next_arg(&args, &mut i, "--paypal-completed-order"));
+            }
+            "--help" | "-h" => {
+                println!(
+                    "Usage: fiat-verifier-claim-probes [--list] [--stripe] [--paypal] [--json]\n\
+                     Optional target flags:\n\
+                     \x20 --stripe-complete-session <cs_test_...>\n\
+                     \x20 --stripe-failed-async-session <cs_test_...>\n\
+                     \x20 --paypal-approved-order <ORDER_ID>\n\
+                     \x20 --paypal-expired-order <ORDER_ID>\n\
+                     \x20 --paypal-completed-order <ORDER_ID>"
+                );
+                return;
+            }
+            other => {
+                eprintln!("unknown argument: {other}");
+                std::process::exit(2);
+            }
+        }
+        i += 1;
+    }
+
+    if list_only || (!run_stripe && !run_paypal) {
+        if json_output {
+            let payload = serde_json::json!({
+                "compiled_gate_defaults": GateSummary::from(GateResults::COMPILED),
+                "claims": CLAIM_CATALOG,
+            });
+            println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+        } else {
+            println!("Compiled pre-gate defaults: {:?}", GateResults::COMPILED);
+            for spec in CLAIM_CATALOG {
+                println!(
+                    "{:<3} [{:?}] ({:?}) {} — {}",
+                    spec.id, spec.processor, spec.mode, spec.summary, spec.source
+                );
+            }
+        }
+        return;
+    }
+
+    let run_tag = format!("{}", OffsetDateTime::now_utc().unix_timestamp());
+    let mut outcomes = Vec::new();
+
+    if run_stripe {
+        let secret_key = match std::env::var("STRIPE_SECRET_KEY") {
+            Ok(v) if !v.is_empty() => v,
+            _ => {
+                eprintln!(
+                    "STRIPE_SECRET_KEY is required for --stripe (must be sk_test_* or rk_test_*)"
+                );
+                std::process::exit(2);
+            }
+        };
+        let api_base_str = std::env::var("STRIPE_API_BASE")
+            .unwrap_or_else(|_| "https://api.stripe.com".to_owned());
+        if let Err(err) = validate_stripe_probe_target(&secret_key, &api_base_str) {
+            eprintln!("{err}");
+            std::process::exit(2);
+        }
+        let api_base = match url::Url::parse(&api_base_str) {
+            Ok(u) => u,
+            Err(err) => {
+                eprintln!("invalid STRIPE_API_BASE: {err}");
+                std::process::exit(2);
+            }
+        };
+        let stripe = StripeProcessor::new(api_base, secret_key, None);
+        outcomes.extend(run_stripe_probes(&stripe, &run_tag, &stripe_opts).await);
+    }
+
+    if run_paypal {
+        let client_id = match std::env::var("PAYPAL_CLIENT_ID") {
+            Ok(v) if !v.is_empty() => v,
+            _ => {
+                eprintln!("PAYPAL_CLIENT_ID is required for --paypal");
+                std::process::exit(2);
+            }
+        };
+        let client_secret = match std::env::var("PAYPAL_CLIENT_SECRET") {
+            Ok(v) if !v.is_empty() => v,
+            _ => {
+                eprintln!("PAYPAL_CLIENT_SECRET is required for --paypal");
+                std::process::exit(2);
+            }
+        };
+        let api_base_str = std::env::var("PAYPAL_API_BASE")
+            .unwrap_or_else(|_| "https://api-m.sandbox.paypal.com".to_owned());
+        if let Err(err) = validate_paypal_probe_target(&api_base_str) {
+            eprintln!("{err}");
+            std::process::exit(2);
+        }
+        let api_base = match url::Url::parse(&api_base_str) {
+            Ok(u) => u,
+            Err(err) => {
+                eprintln!("invalid PAYPAL_API_BASE: {err}");
+                std::process::exit(2);
+            }
+        };
+        let paypal = PaypalProcessor::new(api_base, client_id, client_secret, None);
+        outcomes.extend(run_paypal_probes(&paypal, &run_tag, &paypal_opts).await);
+    }
+
+    let report = ProbeReport {
+        compiled_gate_defaults: GateSummary::from(GateResults::COMPILED),
+        outcomes,
+    };
+
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(&report).unwrap());
+    } else {
+        println!("Compiled gate defaults: {:?}", GateResults::COMPILED);
+        for item in &report.outcomes {
+            println!(
+                "{:<3} [{:?}] {:?}: {}",
+                item.claim, item.processor, item.status, item.detail
+            );
+        }
+    }
+
+    if report.has_failures() {
+        std::process::exit(1);
+    }
+}
