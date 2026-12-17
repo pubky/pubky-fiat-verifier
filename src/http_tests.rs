@@ -3572,7 +3572,8 @@ async fn worker_keeps_pending_paypal_capture_and_payer_action_until_settled_and_
         .unwrap();
 
     // Order 2: PayPal PAYER_ACTION_REQUIRED with no captures stays unretired
-    // during the active/grace window, then retires once the grace cutoff passes.
+    // until PayPal's full 72-hour maximum merchant approval window + grace has
+    // elapsed, then retires cleanly.
     assert_eq!(
         harness
             .invoice("usd", "PAYERACTION")
@@ -3606,8 +3607,8 @@ async fn worker_keeps_pending_paypal_capture_and_payer_action_until_settled_and_
         .get_mut("pporder_3")
         .unwrap()["status"] = json!("VOIDED");
 
-    let grace_end = OffsetDateTime::from_unix_timestamp(expires_at).unwrap()
-        + crate::worker::OPEN_CHECKOUT_EXPIRED_GRACE;
+    let expires_dt = OffsetDateTime::from_unix_timestamp(expires_at).unwrap();
+    let grace_end = expires_dt + crate::worker::OPEN_CHECKOUT_EXPIRED_GRACE;
     let before_grace = grace_end - Duration::from_secs(60);
     harness.tick(before_grace).await;
     assert_eq!(
@@ -3633,8 +3634,8 @@ async fn worker_keeps_pending_paypal_capture_and_payer_action_until_settled_and_
             .memory
             .meta(CREATOR, "PAYERACTION")
             .unpaid_verified_at,
-        Some(first_post_grace),
-        "capture-free PayPal PAYER_ACTION_REQUIRED must retire after the grace cutoff"
+        None,
+        "capture-free PayPal PAYER_ACTION_REQUIRED must stay open through PayPal's 72h approval window"
     );
     assert_eq!(
         harness
@@ -3646,15 +3647,38 @@ async fn worker_keeps_pending_paypal_capture_and_payer_action_until_settled_and_
     );
 
     // 12 hours later the PENDING capture clears to COMPLETED; aged tail detects
-    // payment and promotes to Confirmed.
+    // payment and promotes to Confirmed while PAYERACTION is still within the
+    // 72h approval window.
     harness
         .paypal_mock
         .set_capture_status("pporder_1", "COMPLETED");
     let settled_tick = first_post_grace + crate::worker::AGED_OPEN_RECHECK_INTERVAL;
     harness.tick(settled_tick).await;
     assert_eq!(harness.state(BUNDLE).await, CorrelationState::Paid);
+    assert_eq!(
+        harness
+            .memory
+            .meta(CREATOR, "PAYERACTION")
+            .unpaid_verified_at,
+        None,
+        "PAYERACTION must remain unretired while within PayPal's 72h approval window"
+    );
     harness.tick(settled_tick + harness.settlement_delay).await;
     assert_eq!(harness.state(BUNDLE).await, CorrelationState::Confirmed);
+
+    // Once PayPal's full 72h merchant approval window + 24h grace elapses,
+    // capture-free PAYERACTION retires cleanly.
+    let after_approval_window =
+        expires_dt + crate::worker::PAYPAL_UNAPPROVED_RETIRE_WINDOW + Duration::from_secs(60);
+    harness.tick(after_approval_window).await;
+    assert_eq!(
+        harness
+            .memory
+            .meta(CREATOR, "PAYERACTION")
+            .unpaid_verified_at,
+        Some(after_approval_window),
+        "capture-free PayPal PAYER_ACTION_REQUIRED must retire after 72h + grace"
+    );
 }
 
 #[tokio::test]
@@ -3670,6 +3694,7 @@ async fn worker_retires_abandoned_paypal_orders_after_grace_without_horizon_aler
         "PPUNAVAIL",
         "PPUNKNOWN",
         "PPWITHCAP",
+        "PPNOCREATE",
     ] {
         assert_eq!(harness.invoice("usd", bundle).await.status().as_u16(), 204);
     }
@@ -3682,8 +3707,9 @@ async fn worker_retires_abandoned_paypal_orders_after_grace_without_horizon_aler
         .unwrap()
         .checkout_expires_at
         .unwrap();
-    let grace_end = OffsetDateTime::from_unix_timestamp(expires_at).unwrap()
-        + crate::worker::OPEN_CHECKOUT_EXPIRED_GRACE;
+    let expires_dt = OffsetDateTime::from_unix_timestamp(expires_at).unwrap();
+    let order_created = expires_dt - Duration::from_secs(3 * 3600);
+    let grace_end = expires_dt + crate::worker::OPEN_CHECKOUT_EXPIRED_GRACE;
 
     // Configure order statuses:
     // pporder_1: CREATED (default), no captures
@@ -3694,6 +3720,7 @@ async fn worker_retires_abandoned_paypal_orders_after_grace_without_horizon_aler
     // pporder_6: removed from PayPal -> 404 -> Unavailable
     // pporder_7: unrecognized status, no captures
     // pporder_8: PAYER_ACTION_REQUIRED carrying a PENDING capture (fail-safe)
+    // pporder_9: CREATED, no captures, missing create_time on GET response
     harness.paypal_mock.complete("pporder_5");
     harness
         .paypal_mock
@@ -3710,6 +3737,12 @@ async fn worker_retires_abandoned_paypal_orders_after_grace_without_horizon_aler
         orders.remove("pporder_6");
         orders.get_mut("pporder_7").unwrap()["status"] = json!("UNEXPECTED_STATUS");
         orders.get_mut("pporder_8").unwrap()["status"] = json!("PAYER_ACTION_REQUIRED");
+        orders
+            .get_mut("pporder_9")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("create_time");
     }
     harness.memory.set_legacy_row_without_expiry(
         CREATOR,
@@ -3720,7 +3753,13 @@ async fn worker_retires_abandoned_paypal_orders_after_grace_without_horizon_aler
     // Before the grace cutoff, active capture-free unapproved orders stay open.
     let before_grace = grace_end - Duration::from_secs(60);
     harness.tick(before_grace).await;
-    for bundle in ["PPCREATED", "PPPAYERACT", "PPSAVED", "PPLEGACY"] {
+    for bundle in [
+        "PPCREATED",
+        "PPPAYERACT",
+        "PPSAVED",
+        "PPLEGACY",
+        "PPNOCREATE",
+    ] {
         assert_eq!(
             harness.memory.meta(CREATOR, bundle).unpaid_verified_at,
             None,
@@ -3728,16 +3767,58 @@ async fn worker_retires_abandoned_paypal_orders_after_grace_without_horizon_aler
         );
     }
 
-    // First post-grace tick retires capture-free abandoned PayPal orders while
-    // keeping pending captures, unavailable orders, unknown statuses, and
-    // unexpected captures in the 30-day reconciliation tail.
+    // At hour 27 (first post-grace tick) and right up to PayPal's full 72h
+    // merchant approval window + 24h grace (hour 96), capture-free unapproved
+    // orders must remain unretired in the 12-hour aged tail.
     let first_post_grace = grace_end + Duration::from_secs(60);
     harness.tick(first_post_grace).await;
-    for bundle in ["PPCREATED", "PPPAYERACT", "PPSAVED", "PPLEGACY"] {
+    for bundle in [
+        "PPCREATED",
+        "PPPAYERACT",
+        "PPSAVED",
+        "PPLEGACY",
+        "PPNOCREATE",
+    ] {
         assert_eq!(
             harness.memory.meta(CREATOR, bundle).unpaid_verified_at,
-            Some(first_post_grace),
-            "{bundle} must retire as verified unpaid after the grace cutoff"
+            None,
+            "{bundle} must stay unretired at hour 27 while within PayPal's 72h approval window"
+        );
+    }
+    let before_retire =
+        order_created + crate::worker::PAYPAL_UNAPPROVED_RETIRE_WINDOW - Duration::from_secs(60);
+    harness.tick(before_retire).await;
+    for bundle in [
+        "PPCREATED",
+        "PPPAYERACT",
+        "PPSAVED",
+        "PPLEGACY",
+        "PPNOCREATE",
+    ] {
+        assert_eq!(
+            harness.memory.meta(CREATOR, bundle).unpaid_verified_at,
+            None,
+            "{bundle} must stay unretired before 72h + grace has elapsed"
+        );
+    }
+
+    // Once PayPal's full 72h approval window + 24h grace has elapsed, the next
+    // aged-tail tick retires capture-free abandoned PayPal orders while keeping
+    // pending captures, unavailable orders, unknown statuses, and unexpected
+    // captures in the 30-day reconciliation tail.
+    let after_retire = before_retire + crate::worker::AGED_OPEN_RECHECK_INTERVAL;
+    harness.tick(after_retire).await;
+    for bundle in [
+        "PPCREATED",
+        "PPPAYERACT",
+        "PPSAVED",
+        "PPLEGACY",
+        "PPNOCREATE",
+    ] {
+        assert_eq!(
+            harness.memory.meta(CREATOR, bundle).unpaid_verified_at,
+            Some(after_retire),
+            "{bundle} must retire as verified unpaid after 72h + grace"
         );
     }
     for bundle in ["PPPENDING", "PPUNAVAIL", "PPUNKNOWN", "PPWITHCAP"] {
@@ -3752,15 +3833,27 @@ async fn worker_retires_abandoned_paypal_orders_after_grace_without_horizon_aler
     // Retired rows must never be re-polled during the 30-day tail.
     {
         let mut orders = harness.paypal_mock.orders.lock().unwrap();
-        for id in ["pporder_1", "pporder_2", "pporder_3", "pporder_4"] {
+        for id in [
+            "pporder_1",
+            "pporder_2",
+            "pporder_3",
+            "pporder_4",
+            "pporder_9",
+        ] {
             orders.remove(id);
         }
     }
     harness.paypal_mock.get_order_calls.lock().unwrap().clear();
-    let mid_tail = first_post_grace + crate::worker::AGED_OPEN_RECHECK_INTERVAL;
+    let mid_tail = after_retire + crate::worker::AGED_OPEN_RECHECK_INTERVAL;
     harness.tick(mid_tail).await;
     let mid_tail_calls = harness.paypal_mock.get_order_calls.lock().unwrap().clone();
-    for id in ["pporder_1", "pporder_2", "pporder_3", "pporder_4"] {
+    for id in [
+        "pporder_1",
+        "pporder_2",
+        "pporder_3",
+        "pporder_4",
+        "pporder_9",
+    ] {
         assert!(
             !mid_tail_calls.iter().any(|called| called == id),
             "retired abandoned PayPal order {id} must not be re-polled"
@@ -3779,7 +3872,13 @@ async fn worker_retires_abandoned_paypal_orders_after_grace_without_horizon_aler
     let horizon_tick =
         grace_end + crate::worker::AGED_OPEN_RECONCILIATION_HORIZON + Duration::from_secs(60);
     harness.tick(horizon_tick).await;
-    for bundle in ["PPCREATED", "PPPAYERACT", "PPSAVED", "PPLEGACY"] {
+    for bundle in [
+        "PPCREATED",
+        "PPPAYERACT",
+        "PPSAVED",
+        "PPLEGACY",
+        "PPNOCREATE",
+    ] {
         assert_eq!(
             harness.memory.meta(CREATOR, bundle).aged_alerted_at,
             None,
@@ -3793,6 +3892,130 @@ async fn worker_retires_abandoned_paypal_orders_after_grace_without_horizon_aler
             "unverified PayPal checkout {bundle} must emit a horizon ALERT"
         );
     }
+}
+
+#[tokio::test]
+async fn worker_catches_late_paypal_capture_within_72h_approval_window_without_webhook() {
+    let harness = harness_paypal_only(Duration::from_secs(300)).await;
+
+    for bundle in ["PPLATE30", "PPLATE70", "PPREMINT", "PPABANDON"] {
+        assert_eq!(harness.invoice("usd", bundle).await.status().as_u16(), 204);
+    }
+
+    let expires_at = harness
+        .store
+        .get(CREATOR, "PPLATE30")
+        .await
+        .unwrap()
+        .unwrap()
+        .checkout_expires_at
+        .unwrap();
+    let expires_dt = OffsetDateTime::from_unix_timestamp(expires_at).unwrap();
+    let order_created = expires_dt - Duration::from_secs(3 * 3600);
+    let grace_end = expires_dt + crate::worker::OPEN_CHECKOUT_EXPIRED_GRACE;
+
+    // PPREMINT simulates an invoice created days earlier whose PayPal session
+    // was just re-minted: its row created_at is > 96h old even at hour 27, so
+    // retirement must anchor to the current order's creation/expiry, not row
+    // creation.
+    harness.memory.set_created_at(
+        CREATOR,
+        "PPREMINT",
+        order_created - Duration::from_secs(100 * 3600),
+    );
+
+    // Hour 27 (post-grace): all four orders are still CREATED. None may retire.
+    let hour_27 = grace_end + Duration::from_secs(60);
+    harness.tick(hour_27).await;
+    for bundle in ["PPLATE30", "PPLATE70", "PPREMINT", "PPABANDON"] {
+        assert_eq!(harness.state(bundle).await, CorrelationState::Created);
+        assert_eq!(
+            harness.memory.meta(CREATOR, bundle).unpaid_verified_at,
+            None,
+            "{bundle} must remain open in the 12h aged tail at hour 27"
+        );
+    }
+
+    // Hour 30: buyer completes PPLATE30 and PPREMINT with no webhook.
+    // The hour-39 aged-tail poll detects both and promotes them after delay.
+    harness.paypal_mock.complete("pporder_1");
+    harness.paypal_mock.complete("pporder_3");
+    let hour_39 = hour_27 + crate::worker::AGED_OPEN_RECHECK_INTERVAL;
+    harness.tick(hour_39).await;
+    assert_eq!(harness.state("PPLATE30").await, CorrelationState::Paid);
+    assert_eq!(harness.state("PPREMINT").await, CorrelationState::Paid);
+    assert_eq!(harness.state("PPLATE70").await, CorrelationState::Created);
+    assert_eq!(
+        harness.memory.meta(CREATOR, "PPLATE70").unpaid_verified_at,
+        None
+    );
+    harness.tick(hour_39 + harness.settlement_delay).await;
+    assert_eq!(harness.state("PPLATE30").await, CorrelationState::Confirmed);
+    assert_eq!(harness.state("PPREMINT").await, CorrelationState::Confirmed);
+
+    // Hours 51 and 63: PPLATE70 and PPABANDON stay CREATED and unretired.
+    let hour_51 = hour_39 + crate::worker::AGED_OPEN_RECHECK_INTERVAL;
+    harness.tick(hour_51).await;
+    let hour_63 = hour_51 + crate::worker::AGED_OPEN_RECHECK_INTERVAL;
+    harness.tick(hour_63).await;
+    assert_eq!(
+        harness.memory.meta(CREATOR, "PPLATE70").unpaid_verified_at,
+        None
+    );
+    assert_eq!(
+        harness.memory.meta(CREATOR, "PPABANDON").unpaid_verified_at,
+        None
+    );
+
+    // Hour 70: buyer completes PPLATE70 near the end of PayPal's 72h merchant
+    // approval window with no webhook. Hour-75 poll detects and confirms it.
+    harness.paypal_mock.complete("pporder_2");
+    let hour_75 = hour_63 + crate::worker::AGED_OPEN_RECHECK_INTERVAL;
+    harness.tick(hour_75).await;
+    assert_eq!(harness.state("PPLATE70").await, CorrelationState::Paid);
+    harness.tick(hour_75 + harness.settlement_delay).await;
+    assert_eq!(harness.state("PPLATE70").await, CorrelationState::Confirmed);
+
+    // Hour 87: PPABANDON is still inside the 72h + 24h grace window.
+    let hour_87 = hour_75 + crate::worker::AGED_OPEN_RECHECK_INTERVAL;
+    harness.tick(hour_87).await;
+    assert_eq!(
+        harness.memory.meta(CREATOR, "PPABANDON").unpaid_verified_at,
+        None,
+        "PPABANDON must remain open through 72h + 24h grace"
+    );
+
+    // Hour 99 (past 96h): PPABANDON retires cleanly, is never re-polled, and
+    // raises no 30-day horizon ALERT.
+    let hour_99 = hour_87 + crate::worker::AGED_OPEN_RECHECK_INTERVAL;
+    harness.tick(hour_99).await;
+    assert_eq!(
+        harness.memory.meta(CREATOR, "PPABANDON").unpaid_verified_at,
+        Some(hour_99),
+        "abandoned PayPal order must retire once 72h + 24h grace elapses"
+    );
+    harness.paypal_mock.get_order_calls.lock().unwrap().clear();
+    let hour_111 = hour_99 + crate::worker::AGED_OPEN_RECHECK_INTERVAL;
+    harness.tick(hour_111).await;
+    assert!(
+        !harness
+            .paypal_mock
+            .get_order_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|id| id == "pporder_4"),
+        "retired abandoned PayPal order must not be re-polled"
+    );
+
+    let horizon_tick =
+        grace_end + crate::worker::AGED_OPEN_RECONCILIATION_HORIZON + Duration::from_secs(60);
+    harness.tick(horizon_tick).await;
+    assert_eq!(
+        harness.memory.meta(CREATOR, "PPABANDON").aged_alerted_at,
+        None,
+        "retired abandoned PayPal order must not emit a horizon ALERT"
+    );
 }
 
 #[tokio::test]

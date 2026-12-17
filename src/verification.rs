@@ -97,9 +97,14 @@ pub enum UnpaidState {
     Terminal,
     /// PayPal returned `CREATED`, `SAVED`, or `PAYER_ACTION_REQUIRED` with no
     /// captures. PayPal does not auto-void unapproved orders after their
-    /// 3-hour approval window, so this stays non-terminal while active and
-    /// retires as verified unpaid once the post-expiry grace cutoff has passed.
-    Unapproved,
+    /// approval window (default 3 hours, configurable up to 72 hours per
+    /// merchant), so the worker keeps polling these rows in the aged tail
+    /// until the full 72-hour maximum merchant approval window plus grace has
+    /// elapsed, then retires them as verified unpaid. Carries PayPal's
+    /// authoritative `create_time` when present on the order response.
+    Unapproved {
+        order_created_at: Option<OffsetDateTime>,
+    },
     /// Open, async-pending, pending-capture, or unrecognized unpaid state
     /// that may still settle or cannot safely be declared unpaid. Never
     /// retires in the aged tail; reaches the 30-day horizon alert if unresolved.
@@ -430,10 +435,12 @@ async fn pull_paypal(paypal: &PaypalProcessor, correlation: &Correlation) -> Pul
             };
             return Pulled::Unpaid(state);
         }
-        // PayPal does not auto-void unapproved orders after their 3-hour
-        // approval window. Capture-free unapproved orders stay non-terminal
-        // while active and are retired by the worker only after the post-expiry
-        // grace cutoff has passed. Any capture present fails safe as pending.
+        // PayPal does not auto-void unapproved orders after their approval
+        // window (default 3 hours, configurable up to 72 hours per merchant).
+        // Capture-free unapproved orders stay non-terminal in the aged tail
+        // until the full 72-hour merchant approval window plus grace elapses,
+        // then retire as verified unpaid. Any capture present fails safe as
+        // pending.
         Some("CREATED" | "SAVED" | "PAYER_ACTION_REQUIRED") => {
             if let Some(capture) = order.reversed_capture() {
                 return Pulled::Reversed {
@@ -443,7 +450,10 @@ async fn pull_paypal(paypal: &PaypalProcessor, correlation: &Correlation) -> Pul
             let state = if order.has_any_capture() {
                 UnpaidState::Pending
             } else {
-                UnpaidState::Unapproved
+                let order_created_at = order
+                    .created_at_unix()
+                    .and_then(|ts| OffsetDateTime::from_unix_timestamp(ts).ok());
+                UnpaidState::Unapproved { order_created_at }
             };
             return Pulled::Unpaid(state);
         }

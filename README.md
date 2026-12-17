@@ -203,9 +203,10 @@ past their 24-hour post-expiry grace window (or 48 hours for legacy rows lacking
 reconciliation tail (12-hour cadence up to a 30-day final horizon) until the processor
 affirmatively confirms a non-payable state after the grace cutoff (an expired Stripe
 session with no payment, a failed charge on a closed Stripe session, a voided or
-terminally declined PayPal order, or an unapproved PayPal `CREATED`/`SAVED`/
-`PAYER_ACTION_REQUIRED` order with no captures, since PayPal does not auto-void
-abandoned orders after their 3-hour approval window). Still-pending payments (async
+terminally declined PayPal order, or a capture-free unapproved PayPal `CREATED`/
+`SAVED`/`PAYER_ACTION_REQUIRED` order once PayPal's maximum 72-hour merchant approval
+window plus the 24-hour grace buffer (96 hours) has elapsed, since PayPal does not
+auto-void abandoned orders after their approval window). Still-pending payments (async
 Stripe sessions, pending Stripe charges, pending PayPal captures, `APPROVED` PayPal
 orders failing capture, or unknown/unavailable processor responses) stay in the 12-hour
 tail through the 30-day horizon; unverified rows crossing the 30-day horizon are

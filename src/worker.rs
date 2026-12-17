@@ -37,6 +37,20 @@ pub const OPEN_CHECKOUT_EXPIRED_GRACE: Duration = Duration::from_secs(24 * 3600)
 /// before they move to the aged reconciliation tail.
 pub const LEGACY_OPEN_MAX_AGE: Duration = Duration::from_secs(48 * 3600);
 
+/// PayPal's documented maximum merchant approval window for a `CREATED` order
+/// (default is 3 hours; merchants can configure up to 72 hours). Capture-free
+/// unapproved PayPal orders stay in the 12-hour aged reconciliation tail until
+/// this window plus `OPEN_CHECKOUT_EXPIRED_GRACE` has elapsed, so late
+/// captures without webhooks are still detected before retiring the row.
+pub const PAYPAL_MAX_APPROVAL_WINDOW: Duration = Duration::from_secs(72 * 3600);
+
+/// Total age past order creation before a capture-free unapproved PayPal order
+/// (`CREATED`, `SAVED`, or `PAYER_ACTION_REQUIRED`) retires as verified unpaid
+/// (72-hour maximum merchant approval window + 24-hour grace buffer = 96 hours).
+pub const PAYPAL_UNAPPROVED_RETIRE_WINDOW: Duration = Duration::from_secs(
+    PAYPAL_MAX_APPROVAL_WINDOW.as_secs() + OPEN_CHECKOUT_EXPIRED_GRACE.as_secs(),
+);
+
 /// Low-frequency retry cadence for aged `created` rows that returned
 /// `Unavailable` on their post-grace check (12 hours).
 pub const AGED_OPEN_RECHECK_INTERVAL: Duration = Duration::from_secs(12 * 3600);
@@ -172,6 +186,49 @@ pub async fn tick_with_clock(
     watch_confirmed(store, processors, reversal_watch, &mut clock).await;
 }
 
+fn unapproved_paypal_retire_at(
+    correlation: &Correlation,
+    order_created_at: Option<OffsetDateTime>,
+) -> Option<OffsetDateTime> {
+    let session_expires_at = correlation
+        .checkout_expires_at
+        .and_then(|ts| OffsetDateTime::from_unix_timestamp(ts).ok());
+    match (order_created_at, session_expires_at) {
+        // PayPal's `create_time` is authoritative for this order (even across
+        // session re-mints or legacy rows without `checkout_expires_at`).
+        // Also require at least `PAYPAL_MAX_APPROVAL_WINDOW` past our
+        // persisted `checkout_expires_at` in case clock skew made `create_time`
+        // earlier.
+        (Some(created), Some(expires_at)) => {
+            let by_order = checked_add_duration(created, PAYPAL_UNAPPROVED_RETIRE_WINDOW)?;
+            let by_expiry = checked_add_duration(expires_at, PAYPAL_MAX_APPROVAL_WINDOW)?;
+            Some(by_order.max(by_expiry))
+        }
+        (Some(created), None) => checked_add_duration(created, PAYPAL_UNAPPROVED_RETIRE_WINDOW),
+        // Missing `create_time`: anchor to per-session `checkout_expires_at` so
+        // re-minted sessions still get the full 72h + grace window, or fall
+        // back to `correlation.created_at` on pre-migration legacy rows (which
+        // were never re-minted via `set_session`).
+        (None, Some(expires_at)) => {
+            checked_add_duration(expires_at, PAYPAL_UNAPPROVED_RETIRE_WINDOW)
+        }
+        (None, None) => {
+            checked_add_duration(correlation.created_at, PAYPAL_UNAPPROVED_RETIRE_WINDOW)
+        }
+    }
+}
+
+fn can_retire_unapproved_paypal(
+    correlation: &Correlation,
+    order_created_at: Option<OffsetDateTime>,
+    observed_at: OffsetDateTime,
+    aged_post_grace: bool,
+) -> bool {
+    aged_post_grace
+        && unapproved_paypal_retire_at(correlation, order_created_at)
+            .is_some_and(|cutoff| observed_at >= cutoff)
+}
+
 async fn process_open_row(
     store: &Arc<dyn CorrelationStore>,
     processors: &Processors,
@@ -246,7 +303,14 @@ async fn process_open_row(
         if let Some(session_id) = correlation.session_id.as_deref() {
             let verified_unpaid = match outcome {
                 PullOutcome::Unpaid(UnpaidState::Terminal) => true,
-                PullOutcome::Unpaid(UnpaidState::Unapproved) => aged_post_grace,
+                PullOutcome::Unpaid(UnpaidState::Unapproved { order_created_at }) => {
+                    can_retire_unapproved_paypal(
+                        correlation,
+                        order_created_at,
+                        observed_at,
+                        aged_post_grace,
+                    )
+                }
                 _ => false,
             };
             if let Err(error) = store

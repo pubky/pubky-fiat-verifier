@@ -69,6 +69,7 @@ pub struct Correlation {
     pub payment_intent: Option<String>,
     pub amount_matched: bool,
     pub paid_at: Option<OffsetDateTime>,
+    pub created_at: OffsetDateTime,
     /// Consecutive `Unavailable` reversal-watch attempts since the last
     /// successful check or confirmation; drives exponential retry backoff.
     pub reversal_failures: u32,
@@ -475,6 +476,7 @@ fn row_to_correlation(row: sqlx::postgres::PgRow) -> Result<Correlation, StoreEr
         payment_intent: row.try_get("payment_intent").map_err(db_err)?,
         amount_matched: row.try_get("amount_matched").map_err(db_err)?,
         paid_at: row.try_get("paid_at").map_err(db_err)?,
+        created_at: row.try_get("created_at").map_err(db_err)?,
         reversal_failures: u32::try_from(
             row.try_get::<i32, _>("reversal_failures")
                 .map_err(db_err)?
@@ -493,12 +495,12 @@ fn db_err(error: sqlx::Error) -> StoreError {
 
 const SELECT_COLUMNS: &str = "creator, bundle_id, lock_resource, reader, asset, amount_minor, \
      state, processor, session_id, checkout_url, checkout_expires_at, return_origin, \
-     session_attempt, payment_intent, amount_matched, paid_at, reversal_failures";
+     session_attempt, payment_intent, amount_matched, paid_at, created_at, reversal_failures";
 
 const SELECT_COLUMNS_C: &str = "c.creator, c.bundle_id, c.lock_resource, c.reader, c.asset, \
      c.amount_minor, c.state, c.processor, c.session_id, c.checkout_url, c.checkout_expires_at, \
      c.return_origin, c.session_attempt, c.payment_intent, c.amount_matched, c.paid_at, \
-     c.reversal_failures";
+     c.created_at, c.reversal_failures";
 
 #[async_trait]
 impl CorrelationStore for PostgresStore {
@@ -1206,6 +1208,9 @@ pub mod memory {
         /// rows under `COALESCE(last_polled_at, created_at)` ordering).
         pub fn set_created_at(&self, creator: &str, bundle_id: &str, created_at: OffsetDateTime) {
             let key = (creator.to_owned(), bundle_id.to_owned());
+            if let Some(row) = self.rows.lock().unwrap().get_mut(&key) {
+                row.created_at = created_at;
+            }
             self.meta.lock().unwrap().entry(key).or_default().created_at = Some(created_at);
         }
 
@@ -1220,6 +1225,7 @@ pub mod memory {
             let key = (creator.to_owned(), bundle_id.to_owned());
             if let Some(row) = self.rows.lock().unwrap().get_mut(&key) {
                 row.checkout_expires_at = None;
+                row.created_at = created_at;
             }
             self.meta.lock().unwrap().entry(key).or_default().created_at = Some(created_at);
         }
@@ -1243,6 +1249,7 @@ pub mod memory {
                     },
                 );
             }
+            let created_at = OffsetDateTime::now_utc();
             rows.insert(
                 key.clone(),
                 Correlation {
@@ -1262,13 +1269,14 @@ pub mod memory {
                     payment_intent: None,
                     amount_matched: false,
                     paid_at: None,
+                    created_at,
                     reversal_failures: 0,
                 },
             );
             self.meta.lock().unwrap().insert(
                 key,
                 RowMeta {
-                    created_at: Some(OffsetDateTime::now_utc()),
+                    created_at: Some(created_at),
                     ..RowMeta::default()
                 },
             );
