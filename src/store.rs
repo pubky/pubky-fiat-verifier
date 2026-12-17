@@ -164,6 +164,10 @@ pub struct SessionObservation {
     pub unreadable_since: Option<Option<OffsetDateTime>>,
     pub rechecked_at: Option<OffsetDateTime>,
     pub known_capture_id: Option<String>,
+    /// When `true` (order observed in `CREATED` or `PAYER_ACTION_REQUIRED`),
+    /// clears a prior `definitive` `capture_outcome` on an unclaimed session so
+    /// a subsequent return to `APPROVED` can attempt capture in poll-only mode.
+    pub reset_definitive_outcome: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -208,6 +212,53 @@ pub enum ReversalOutcome {
 pub struct CaptureClaim {
     pub lease_token: String,
     pub capture_attempt: i32,
+}
+
+/// What prompted a PayPal capture claim attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureTrigger {
+    /// Regular poll (worker tick, status poll, or non-approval webhook).
+    /// Never auto-retries an order whose previous capture was definitively refused.
+    Poll,
+    /// Fresh `CHECKOUT.ORDER.APPROVED` webhook naming this order.
+    /// Allows re-capturing a definitively refused order up to
+    /// [`crate::gate::MAX_DEFINITIVE_CAPTURE_ATTEMPTS`], rejecting delayed events
+    /// whose `event_time` predates or equals `capture_attempted_at`.
+    Reapproval { event_time: Option<OffsetDateTime> },
+}
+
+/// Shared guard used by both Postgres and Memory stores inside `claim_capture`.
+pub(crate) fn blocked_after_definitive_refusal(
+    claim_held_by_this: bool,
+    capture_attempt: i32,
+    capture_outcome: Option<CaptureOutcome>,
+    capture_attempted_at: Option<OffsetDateTime>,
+    trigger: CaptureTrigger,
+) -> bool {
+    if claim_held_by_this {
+        return false;
+    }
+    if capture_attempt >= crate::gate::MAX_DEFINITIVE_CAPTURE_ATTEMPTS {
+        return true;
+    }
+    if matches!(
+        capture_outcome,
+        Some(CaptureOutcome::Definitive | CaptureOutcome::Captured)
+    ) {
+        return match trigger {
+            CaptureTrigger::Poll => true,
+            CaptureTrigger::Reapproval { event_time } => {
+                matches!(
+                    (event_time, capture_attempted_at),
+                    // Compare at microsecond precision to match Postgres TIMESTAMPTZ storage.
+                    (Some(ev_t), Some(att_t))
+                        if ev_t.unix_timestamp_nanos().div_euclid(1_000)
+                            <= att_t.unix_timestamp_nanos().div_euclid(1_000)
+                )
+            }
+        };
+    }
+    false
 }
 
 /// Row from `operator_audit` for worker WARN logging (§4.6, §4.7).
@@ -441,6 +492,7 @@ pub trait CorrelationStore: Send + Sync {
         now: OffsetDateTime,
         lease_duration: Duration,
         approval_window: Duration,
+        trigger: CaptureTrigger,
     ) -> Result<Option<CaptureClaim>, StoreError>;
 
     #[allow(clippy::too_many_arguments)]

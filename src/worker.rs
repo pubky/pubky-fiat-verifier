@@ -115,7 +115,7 @@ async fn step_2_legacy_repair(
         for session in &sessions {
             let outcome =
                 pull_and_apply_session(store, processors, ctx, &corr, session, clock).await;
-            if outcome == PullOutcome::Unavailable {
+            if matches!(outcome, PullOutcome::Unavailable | PullOutcome::StoreError) {
                 saw_unavailable = true;
             }
             if let Ok(Some(refreshed)) = store.get(&corr.creator, &corr.bundle_id).await {
@@ -277,7 +277,7 @@ async fn step_5_watch_confirmed(
             continue;
         };
         match pull_and_apply_session(store, processors, ctx, &corr, &session, clock).await {
-            PullOutcome::Unavailable | PullOutcome::Reversed => {}
+            PullOutcome::Unavailable | PullOutcome::StoreError | PullOutcome::Reversed => {}
             PullOutcome::Paid { .. } | PullOutcome::Unpaid | PullOutcome::Duplicate => {
                 if let Err(error) = store
                     .mark_reversal_checked(&corr.creator, &corr.bundle_id, clock.now())
@@ -350,7 +350,7 @@ async fn step_6_rechecks_and_alerts(
     {
         for (corr, sess) in dups {
             match pull_and_apply_session(store, processors, ctx, &corr, &sess, clock).await {
-                PullOutcome::Reversed => {}
+                PullOutcome::Reversed | PullOutcome::StoreError => {}
                 PullOutcome::Unavailable
                 | PullOutcome::Paid { .. }
                 | PullOutcome::Duplicate

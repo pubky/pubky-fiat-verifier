@@ -58,12 +58,14 @@ mod tests {
     use time::OffsetDateTime;
 
     use super::*;
-    use crate::gate::{CaptureOutcome, GateResults, PAYPAL_APPROVAL_WINDOW};
+    use crate::gate::{
+        CaptureOutcome, GateResults, MAX_DEFINITIVE_CAPTURE_ATTEMPTS, PAYPAL_APPROVAL_WINDOW,
+    };
     use crate::http_tests::LogCapture;
     use crate::store::memory::MemoryStore;
     use crate::store::{
-        CorrelationState, CorrelationStore, InsertOutcome, LockOrderBarrier, NewCorrelation,
-        ReversalOutcome, SessionObservation, SessionPaid, SessionStatus,
+        CaptureTrigger, CorrelationState, CorrelationStore, InsertOutcome, LockOrderBarrier,
+        NewCorrelation, ReversalOutcome, SessionObservation, SessionPaid, SessionStatus,
     };
 
     const CREATOR: &str = "pubky_store_test_creator";
@@ -448,7 +450,8 @@ mod tests {
                 "pp_c1",
                 past_win,
                 lease,
-                PAYPAL_APPROVAL_WINDOW
+                PAYPAL_APPROVAL_WINDOW,
+                CaptureTrigger::Poll,
             )
             .await
             .unwrap()
@@ -463,6 +466,7 @@ mod tests {
                 now,
                 lease,
                 PAYPAL_APPROVAL_WINDOW,
+                CaptureTrigger::Poll,
             )
             .await
             .unwrap()
@@ -478,6 +482,7 @@ mod tests {
                 now + Duration::from_secs(10),
                 lease,
                 PAYPAL_APPROVAL_WINDOW,
+                CaptureTrigger::Poll,
             )
             .await
             .unwrap()
@@ -490,6 +495,7 @@ mod tests {
                 now + Duration::from_secs(10),
                 lease,
                 PAYPAL_APPROVAL_WINDOW,
+                CaptureTrigger::Poll,
             )
             .await
             .unwrap()
@@ -519,6 +525,7 @@ mod tests {
             .unwrap());
 
         // Record Definitive outcome & release with valid live token -> increments capture_attempt.
+        let refused_at = now + Duration::from_secs(1);
         assert!(store
             .record_capture_outcome(
                 CREATOR,
@@ -527,7 +534,7 @@ mod tests {
                 &claim.lease_token,
                 CaptureOutcome::Definitive,
                 None,
-                now + Duration::from_secs(1),
+                refused_at,
             )
             .await
             .unwrap());
@@ -543,7 +550,38 @@ mod tests {
             .await
             .unwrap());
 
-        // Re-claiming pp_c1 now yields capture_attempt = 1.
+        // After a Definitive refusal, automatic Poll triggers and stale/original
+        // Reapproval webhooks (event_time <= capture_attempted_at) must NOT re-claim.
+        assert!(store
+            .claim_capture(
+                CREATOR,
+                "B_CAP",
+                "pp_c1",
+                now + Duration::from_secs(3),
+                lease,
+                PAYPAL_APPROVAL_WINDOW,
+                CaptureTrigger::Poll,
+            )
+            .await
+            .unwrap()
+            .is_none());
+        assert!(store
+            .claim_capture(
+                CREATOR,
+                "B_CAP",
+                "pp_c1",
+                now + Duration::from_secs(3),
+                lease,
+                PAYPAL_APPROVAL_WINDOW,
+                CaptureTrigger::Reapproval {
+                    event_time: Some(refused_at),
+                },
+            )
+            .await
+            .unwrap()
+            .is_none());
+
+        // Fresh Reapproval after refusal yields capture_attempt = 1.
         let claim2 = store
             .claim_capture(
                 CREATOR,
@@ -552,11 +590,27 @@ mod tests {
                 now + Duration::from_secs(3),
                 lease,
                 PAYPAL_APPROVAL_WINDOW,
+                CaptureTrigger::Reapproval {
+                    event_time: Some(refused_at + Duration::from_secs(1)),
+                },
             )
             .await
             .unwrap()
-            .expect("second claim succeeds");
+            .expect("second claim succeeds on fresh reapproval");
         assert_eq!(claim2.capture_attempt, 1);
+        let refused_at_2 = now + Duration::from_secs(4);
+        assert!(store
+            .record_capture_outcome(
+                CREATOR,
+                "B_CAP",
+                "pp_c1",
+                &claim2.lease_token,
+                CaptureOutcome::Definitive,
+                None,
+                refused_at_2,
+            )
+            .await
+            .unwrap());
         assert!(store
             .end_capture_attempt(
                 CREATOR,
@@ -564,10 +618,105 @@ mod tests {
                 "pp_c1",
                 &claim2.lease_token,
                 true,
-                now + Duration::from_secs(4),
+                now + Duration::from_secs(5),
             )
             .await
             .unwrap());
+
+        // Poll-only recovery: observing a non-approved state (reset_definitive_outcome)
+        // clears the Definitive gate so a subsequent Poll can claim attempt = 2.
+        store
+            .mark_session_seen(
+                "paypal",
+                "pp_c1",
+                SessionObservation {
+                    reset_definitive_outcome: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let claim3 = store
+            .claim_capture(
+                CREATOR,
+                "B_CAP",
+                "pp_c1",
+                now + Duration::from_secs(6),
+                lease,
+                PAYPAL_APPROVAL_WINDOW,
+                CaptureTrigger::Poll,
+            )
+            .await
+            .unwrap()
+            .expect("third claim succeeds after reset_definitive_outcome");
+        assert_eq!(claim3.capture_attempt, 2);
+        let refused_at_3 = now + Duration::from_secs(7);
+        assert!(store
+            .record_capture_outcome(
+                CREATOR,
+                "B_CAP",
+                "pp_c1",
+                &claim3.lease_token,
+                CaptureOutcome::Definitive,
+                None,
+                refused_at_3,
+            )
+            .await
+            .unwrap());
+        assert!(store
+            .end_capture_attempt(
+                CREATOR,
+                "B_CAP",
+                "pp_c1",
+                &claim3.lease_token,
+                true,
+                now + Duration::from_secs(8),
+            )
+            .await
+            .unwrap());
+        assert_eq!(MAX_DEFINITIVE_CAPTURE_ATTEMPTS, 3);
+
+        // Hard cap reached (capture_attempt == 3): neither Poll, reset_definitive_outcome,
+        // nor a fresh Reapproval may claim pp_c1 again.
+        store
+            .mark_session_seen(
+                "paypal",
+                "pp_c1",
+                SessionObservation {
+                    reset_definitive_outcome: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(store
+            .claim_capture(
+                CREATOR,
+                "B_CAP",
+                "pp_c1",
+                now + Duration::from_secs(9),
+                lease,
+                PAYPAL_APPROVAL_WINDOW,
+                CaptureTrigger::Poll,
+            )
+            .await
+            .unwrap()
+            .is_none());
+        assert!(store
+            .claim_capture(
+                CREATOR,
+                "B_CAP",
+                "pp_c1",
+                now + Duration::from_secs(9),
+                lease,
+                PAYPAL_APPROVAL_WINDOW,
+                CaptureTrigger::Reapproval {
+                    event_time: Some(refused_at_3 + Duration::from_secs(10)),
+                },
+            )
+            .await
+            .unwrap()
+            .is_none());
 
         // Closed and unresolved orders cannot be claimed.
         assert!(store
@@ -583,9 +732,10 @@ mod tests {
                 CREATOR,
                 "B_CAP",
                 "pp_c1",
-                now + Duration::from_secs(5),
+                now + Duration::from_secs(10),
                 lease,
                 PAYPAL_APPROVAL_WINDOW,
+                CaptureTrigger::Poll,
             )
             .await
             .unwrap()
@@ -595,9 +745,10 @@ mod tests {
                 CREATOR,
                 "B_CAP",
                 "pp_c2",
-                now + Duration::from_secs(5),
+                now + Duration::from_secs(10),
                 lease,
                 PAYPAL_APPROVAL_WINDOW,
+                CaptureTrigger::Poll,
             )
             .await
             .unwrap()
@@ -655,7 +806,8 @@ mod tests {
                 "pp_p2",
                 now,
                 lease,
-                PAYPAL_APPROVAL_WINDOW
+                PAYPAL_APPROVAL_WINDOW,
+                CaptureTrigger::Poll,
             )
             .await
             .unwrap()
@@ -1254,7 +1406,8 @@ mod tests {
                 "pp_c1",
                 now,
                 lease,
-                PAYPAL_APPROVAL_WINDOW
+                PAYPAL_APPROVAL_WINDOW,
+                CaptureTrigger::Poll,
             ),
             pg.claim_capture(
                 CREATOR,
@@ -1262,7 +1415,8 @@ mod tests {
                 "pp_c2",
                 now,
                 lease,
-                PAYPAL_APPROVAL_WINDOW
+                PAYPAL_APPROVAL_WINDOW,
+                CaptureTrigger::Poll,
             ),
         );
         let holders = [c1.unwrap().is_some(), c2.unwrap().is_some()];
@@ -1402,6 +1556,7 @@ RETURNING id;
                 now,
                 Duration::from_secs(90),
                 PAYPAL_APPROVAL_WINDOW,
+                CaptureTrigger::Poll,
             )
             .await
             .unwrap()
@@ -1477,6 +1632,7 @@ RETURNING id;
                 now,
                 Duration::from_secs(90),
                 PAYPAL_APPROVAL_WINDOW,
+                CaptureTrigger::Poll,
             )
             .await
             .unwrap()
@@ -2012,6 +2168,10 @@ RETURNING id;
                 let row = mem.get(CREATOR, bundle).await.unwrap().unwrap();
                 assert_eq!(row.state, CorrelationState::Reversed);
                 assert!(row.paid_session_id.is_none());
+                assert!(row.reversal_seen_at.is_some());
+                let meta = mem.meta(CREATOR, bundle);
+                assert_eq!(meta.reversed_at, Some(now));
+                assert_eq!(meta.reversed_after_confirm, confirmed);
                 let (_, sess) = mem
                     .find_session("stripe", &format!("cs_unrel_{bundle}"))
                     .await
@@ -2076,6 +2236,22 @@ RETURNING id;
             let row = pg.get(CREATOR, bundle).await.unwrap().unwrap();
             assert_eq!(row.state, CorrelationState::Reversed);
             assert!(row.paid_session_id.is_none());
+            assert!(row.reversal_seen_at.is_some());
+            let (reversed_at, reversed_after_confirm): (Option<OffsetDateTime>, bool) =
+                sqlx::query_as(
+                    "SELECT reversed_at, reversed_after_confirm FROM correlations \
+                     WHERE creator = $1 AND bundle_id = $2",
+                )
+                .bind(CREATOR)
+                .bind(bundle)
+                .fetch_one(pg.pool())
+                .await
+                .unwrap();
+            assert!(
+                reversed_at.is_some(),
+                "mark_legacy_row_reversed must populate reversed_at for {bundle}"
+            );
+            assert_eq!(reversed_after_confirm, confirmed);
             let (_, sess) = pg
                 .find_session("stripe", &format!("cs_unrel_{bundle}"))
                 .await
@@ -2628,6 +2804,7 @@ RETURNING id;
                     now,
                     crate::gate::CAPTURE_LEASE,
                     crate::gate::PAYPAL_APPROVAL_WINDOW,
+                    CaptureTrigger::Poll,
                 )
                 .await
                 .unwrap();

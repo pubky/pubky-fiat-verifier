@@ -18,8 +18,8 @@ use crate::paypal::{
     PaypalProcessor,
 };
 use crate::store::{
-    Correlation, CorrelationStore, ReversalOutcome, SessionObservation, SessionPaid, SessionRecord,
-    SessionStatus,
+    CaptureTrigger, Correlation, CorrelationStore, ReversalOutcome, SessionObservation,
+    SessionPaid, SessionRecord, SessionStatus,
 };
 use crate::stripe::StripeProcessor;
 
@@ -122,6 +122,8 @@ pub enum PullOutcome {
     Unpaid,
     Reversed,
     Unavailable,
+    /// A database / store failure occurred while pulling or persisting the session.
+    StoreError,
 }
 
 pub enum Pulled {
@@ -137,6 +139,7 @@ pub enum Pulled {
         payment_reference: String,
     },
     Unavailable,
+    StoreError,
 }
 
 /// Records a verified session-scoped reversal (§4.3, C6).
@@ -223,6 +226,10 @@ pub fn observation_for_paypal_order(
         unreadable_since: Some(None),
         rechecked_at: mark_rechecked.then_some(now),
         known_capture_id: order.pending_capture().map(|c| c.id.clone()),
+        reset_definitive_outcome: matches!(
+            order.status.as_deref(),
+            Some("CREATED" | "PAYER_ACTION_REQUIRED")
+        ),
     }
 }
 
@@ -236,6 +243,27 @@ pub async fn pull_session(
     session: &SessionRecord,
     clock: &dyn Clock,
 ) -> Pulled {
+    pull_session_with_trigger(
+        processors,
+        store,
+        ctx,
+        correlation,
+        session,
+        CaptureTrigger::Poll,
+        clock,
+    )
+    .await
+}
+
+pub async fn pull_session_with_trigger(
+    processors: &Processors,
+    store: &Arc<dyn CorrelationStore>,
+    ctx: PullContext,
+    correlation: &Correlation,
+    session: &SessionRecord,
+    trigger: CaptureTrigger,
+    clock: &dyn Clock,
+) -> Pulled {
     let Some(kind) = ProcessorKind::parse(&session.processor) else {
         return Pulled::Unavailable;
     };
@@ -246,7 +274,7 @@ pub async fn pull_session(
         },
         ProcessorKind::Paypal => match processors.paypal.as_ref() {
             Some(paypal) => {
-                pull_paypal_session(paypal, store, ctx, correlation, session, clock).await
+                pull_paypal_session(paypal, store, ctx, correlation, session, trigger, clock).await
             }
             None => Pulled::Unavailable,
         },
@@ -307,7 +335,7 @@ pub async fn apply_session_pull(
                 Ok(SessionPaid::AlreadyReversed) => PullOutcome::Reversed,
                 Err(error) => {
                     tracing::error!(%error, "failed to persist paid observation");
-                    PullOutcome::Unavailable
+                    PullOutcome::StoreError
                 }
             }
         }
@@ -326,7 +354,7 @@ pub async fn apply_session_pull(
                 Ok(_) => PullOutcome::Reversed,
                 Err(error) => {
                     tracing::error!(%error, "failed to persist reversal");
-                    PullOutcome::Unavailable
+                    PullOutcome::StoreError
                 }
             }
         }
@@ -376,6 +404,7 @@ pub async fn apply_session_pull(
             PullOutcome::Unpaid
         }
         Pulled::Unavailable => PullOutcome::Unavailable,
+        Pulled::StoreError => PullOutcome::StoreError,
     }
 }
 
@@ -387,7 +416,30 @@ pub async fn pull_and_apply_session(
     session: &SessionRecord,
     clock: &dyn Clock,
 ) -> PullOutcome {
-    let pulled = pull_session(processors, store, ctx, correlation, session, clock).await;
+    pull_and_apply_session_with_trigger(
+        store,
+        processors,
+        ctx,
+        correlation,
+        session,
+        CaptureTrigger::Poll,
+        clock,
+    )
+    .await
+}
+
+pub async fn pull_and_apply_session_with_trigger(
+    store: &Arc<dyn CorrelationStore>,
+    processors: &Processors,
+    ctx: PullContext,
+    correlation: &Correlation,
+    session: &SessionRecord,
+    trigger: CaptureTrigger,
+    clock: &dyn Clock,
+) -> PullOutcome {
+    let pulled =
+        pull_session_with_trigger(processors, store, ctx, correlation, session, trigger, clock)
+            .await;
     apply_session_pull(store, correlation, session, pulled, clock.now()).await
 }
 
@@ -562,6 +614,7 @@ async fn pull_paypal_session(
     ctx: PullContext,
     correlation: &Correlation,
     session: &SessionRecord,
+    trigger: CaptureTrigger,
     clock: &dyn Clock,
 ) -> Pulled {
     let order_id = session.session_id.as_str();
@@ -750,6 +803,7 @@ async fn pull_paypal_session(
                 claim_now,
                 ctx.capture_lease,
                 ctx.paypal_approval_window,
+                trigger,
             )
             .await
         {
@@ -781,7 +835,7 @@ async fn pull_paypal_session(
             Ok(None) => {}
             Err(error) => {
                 tracing::error!(%error, order_id, "claim_capture store failure");
-                return Pulled::Unavailable;
+                return Pulled::StoreError;
             }
         }
     }

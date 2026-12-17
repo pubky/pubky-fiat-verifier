@@ -14,7 +14,9 @@ use crate::http_tests::{
     ORIGIN_A, ORIGIN_B,
 };
 use crate::rollback::run_rollback_check;
-use crate::store::{CorrelationState, NewCorrelation, SessionObservation, SessionStatus};
+use crate::store::{
+    CaptureTrigger, CorrelationState, NewCorrelation, SessionObservation, SessionStatus,
+};
 
 const NO_AUTO_CAPTURE: GateResults = GateResults {
     paypal_auto_capture: false,
@@ -857,6 +859,7 @@ async fn worker_step_6e_rotates_reversal_checked_at_on_unavailable_closed_attemp
             t0,
             crate::gate::CAPTURE_LEASE,
             crate::gate::PAYPAL_APPROVAL_WINDOW,
+            CaptureTrigger::Poll,
         )
         .await
         .unwrap();

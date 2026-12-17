@@ -41,6 +41,13 @@ pub const WEBHOOK_REDELIVERY_HORIZON: Duration = Duration::from_secs(7 * 86_400)
 /// `unresolved` with a single `WARN` (§4.1).
 pub const ABANDONED_UNREADABLE_QUIET_WINDOW: Duration = Duration::from_secs(24 * 3600);
 
+/// Maximum total capture attempts permitted on a single PayPal order across
+/// released definitive refusals (initial attempt `0`, plus up to 2 retries `1`
+/// and `2` after fresh re-approval). Prevents pushing PayPal into
+/// `MAX_NUMBER_OF_PAYMENT_ATTEMPTS_EXCEEDED`, which is classified `Ambiguous`
+/// and would hold `capture_claim` until operator release.
+pub const MAX_DEFINITIVE_CAPTURE_ATTEMPTS: i32 = 3;
+
 /// PayPal capture error names currently confirmed to create no capture
 /// (design §4.6 step 1, claim E13). Further documented refusals stay in the
 /// ambiguous class until the E13 sandbox matrix confirms them.

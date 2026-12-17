@@ -33,9 +33,9 @@ use crate::proxy::PaykitProxy;
 use crate::rate_limit::TokenBucket;
 use crate::store::memory::MemoryStore;
 use crate::store::{
-    CaptureClaim, Correlation, CorrelationState, CorrelationStore, InsertOutcome, NewCorrelation,
-    OperatorAuditEntry, ReversalOutcome, SessionObservation, SessionPaid, SessionRecord,
-    StoreError,
+    CaptureClaim, CaptureTrigger, Correlation, CorrelationState, CorrelationStore, InsertOutcome,
+    NewCorrelation, OperatorAuditEntry, ReversalOutcome, SessionObservation, SessionPaid,
+    SessionRecord, StoreError,
 };
 use crate::stripe::StripeProcessor;
 use crate::verification::{ProcessorKind, Processors, PullContext};
@@ -4097,6 +4097,7 @@ macro_rules! impl_delegating_store {
             now: OffsetDateTime,
             lease_duration: Duration,
             approval_window: Duration,
+            trigger: CaptureTrigger,
         ) -> Result<Option<CaptureClaim>, StoreError> {
             ($on_call)(self, "claim_capture");
             self.inner
@@ -4107,6 +4108,7 @@ macro_rules! impl_delegating_store {
                     now,
                     lease_duration,
                     approval_window,
+                    trigger,
                 )
                 .await
         }

@@ -36,13 +36,14 @@ use crate::proxy::PaykitProxy;
 use crate::rate_limit::TokenBucket;
 use crate::state::{report, Report};
 use crate::store::{
-    Correlation, CorrelationState, CorrelationStore, InsertOutcome, NewCorrelation,
+    CaptureTrigger, Correlation, CorrelationState, CorrelationStore, InsertOutcome, NewCorrelation,
     ReversalOutcome, SessionStatus, StoreError,
 };
 use crate::stripe::{client_reference, idempotency_key, StripeProcessor};
 use crate::verification::{
     apply_session_pull, apply_session_reversal, bound_processor, promote_if_still_paid,
-    pull_and_apply_session, pull_session, ProcessorKind, Processors, PullContext, PullOutcome,
+    pull_and_apply_session, pull_and_apply_session_with_trigger, pull_session, ProcessorKind,
+    Processors, PullContext, PullOutcome,
 };
 use crate::wire::{
     parse_lock_resource, validate_id, CheckoutSessionRequest, CheckoutSessionResponse,
@@ -1022,7 +1023,8 @@ async fn transaction_status(
                 PullOutcome::Paid { .. }
                 | PullOutcome::Duplicate
                 | PullOutcome::Unpaid
-                | PullOutcome::Unavailable,
+                | PullOutcome::Unavailable
+                | PullOutcome::StoreError,
             )
             | None => crate::wire::TransactionStatus {
                 status: crate::wire::StatusKind::Detected,
@@ -1548,6 +1550,7 @@ async fn pull_named_and_open_sessions(
     creator: &str,
     bundle_id: &str,
     named_session_id: Option<&str>,
+    named_trigger: CaptureTrigger,
 ) -> Result<(), Transient> {
     let correlation = match state.store.get(creator, bundle_id).await {
         Ok(Some(correlation)) => correlation,
@@ -1572,16 +1575,17 @@ async fn pull_named_and_open_sessions(
     if let Some(named_id) = named_session_id {
         match state.store.find_session(processor, named_id).await {
             Ok(Some((corr, session))) if corr.creator == creator && corr.bundle_id == bundle_id => {
-                let outcome = pull_and_apply_session(
+                let outcome = pull_and_apply_session_with_trigger(
                     &state.store,
                     &state.processors,
                     state.pull_ctx,
                     &corr,
                     &session,
+                    named_trigger,
                     state.clock.as_ref(),
                 )
                 .await;
-                if outcome == PullOutcome::Unavailable {
+                if matches!(outcome, PullOutcome::Unavailable | PullOutcome::StoreError) {
                     return Err(Transient);
                 }
                 pulled_named = Some(session.session_id);
@@ -1631,8 +1635,26 @@ async fn pull_named_and_open_sessions(
             state.clock.as_ref(),
         )
         .await;
-        if outcome == PullOutcome::Unavailable {
-            return Err(Transient);
+        match outcome {
+            PullOutcome::StoreError => return Err(Transient),
+            PullOutcome::Unavailable => {
+                if let Some(named_id) = pulled_named.as_deref() {
+                    tracing::warn!(
+                        processor,
+                        creator,
+                        bundle_id,
+                        named_session_id = named_id,
+                        sibling_session_id = %session.session_id,
+                        "sibling session unavailable during webhook pull after named session succeeded; leaving to poll worker"
+                    );
+                    continue;
+                }
+                return Err(Transient);
+            }
+            PullOutcome::Paid { .. }
+            | PullOutcome::Duplicate
+            | PullOutcome::Unpaid
+            | PullOutcome::Reversed => {}
         }
     }
     Ok(())
@@ -1694,7 +1716,7 @@ async fn reconcile_legacy_reversal(
             state.clock.as_ref(),
         )
         .await;
-        if outcome == PullOutcome::Unavailable {
+        if matches!(outcome, PullOutcome::Unavailable | PullOutcome::StoreError) {
             return Err(Transient);
         }
     }
@@ -1798,6 +1820,7 @@ async fn handle_stripe_event(
                 &creator,
                 &bundle_id,
                 named_session_id,
+                CaptureTrigger::Poll,
             )
             .await?;
         }
@@ -1961,6 +1984,7 @@ async fn route_paypal_capture_reversal(
             creator,
             bundle_id,
             named_order_id,
+            CaptureTrigger::Poll,
         )
         .await;
     }
@@ -2046,9 +2070,15 @@ async fn paypal_webhook(
         }
     }
     let resource = event.get("resource").cloned().unwrap_or(Value::Null);
+    let event_time = event
+        .get("create_time")
+        .and_then(Value::as_str)
+        .and_then(|ts| {
+            OffsetDateTime::parse(ts, &time::format_description::well_known::Rfc3339).ok()
+        });
     tracing::info!(event_id, event_type, "paypal webhook accepted (hint only)");
 
-    match handle_paypal_event(&state, paypal, event_id, event_type, &resource).await {
+    match handle_paypal_event(&state, paypal, event_id, event_type, event_time, &resource).await {
         Ok(()) => Json(json!({"received": true})).into_response(),
         Err(Transient) => release_webhook_event(&state, event_id).await,
     }
@@ -2059,6 +2089,7 @@ async fn handle_paypal_event(
     paypal: &Arc<crate::paypal::PaypalProcessor>,
     event_id: &str,
     event_type: &str,
+    event_time: Option<OffsetDateTime>,
     resource: &Value,
 ) -> Result<(), Transient> {
     match event_type {
@@ -2106,12 +2137,18 @@ async fn handle_paypal_event(
                 );
                 return Ok(());
             };
+            let named_trigger = if event_type == "CHECKOUT.ORDER.APPROVED" {
+                CaptureTrigger::Reapproval { event_time }
+            } else {
+                CaptureTrigger::Poll
+            };
             pull_named_and_open_sessions(
                 state,
                 ProcessorKind::Paypal.as_str(),
                 &creator,
                 &bundle_id,
                 named_order_id,
+                named_trigger,
             )
             .await?;
         }
@@ -2147,6 +2184,7 @@ async fn handle_paypal_event(
                             creator,
                             bundle_id,
                             named_order_id,
+                            CaptureTrigger::Poll,
                         )
                         .await?;
                     } else if let Some(order_id) = named_order_id {
@@ -2161,7 +2199,10 @@ async fn handle_paypal_event(
                                     state.clock.as_ref(),
                                 )
                                 .await;
-                                if outcome == PullOutcome::Unavailable {
+                                if matches!(
+                                    outcome,
+                                    PullOutcome::Unavailable | PullOutcome::StoreError
+                                ) {
                                     return Err(Transient);
                                 }
                             }

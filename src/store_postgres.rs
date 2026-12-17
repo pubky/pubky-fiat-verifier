@@ -14,9 +14,10 @@ use time::OffsetDateTime;
 
 use crate::gate::{fresh_lease_token, CaptureOutcome, GateResults, WEBHOOK_REDELIVERY_HORIZON};
 use crate::store::{
-    log_session_paid_alerts, CaptureClaim, Correlation, CorrelationState, CorrelationStore,
-    InsertOutcome, NewCorrelation, OperatorAuditEntry, ReversalOutcome, SessionObservation,
-    SessionPaid, SessionRecord, SessionStatus, StoreError,
+    blocked_after_definitive_refusal, log_session_paid_alerts, CaptureClaim, CaptureTrigger,
+    Correlation, CorrelationState, CorrelationStore, InsertOutcome, NewCorrelation,
+    OperatorAuditEntry, ReversalOutcome, SessionObservation, SessionPaid, SessionRecord,
+    SessionStatus, StoreError,
 };
 
 /// Advisory lock key serializing concurrent boots through `SCHEMA` (§4.7).
@@ -814,6 +815,7 @@ impl CorrelationStore for PostgresStore {
                 sqlx::query(
                     "UPDATE correlations \
                      SET state = 'reversed', \
+                         reversed_at = $3, \
                          reversal_seen_at = COALESCE(reversal_seen_at, $3), \
                          capture_claim = NULL, capture_claimed_at = NULL, \
                          capture_lease_token = NULL, capture_lease_until = NULL, \
@@ -832,6 +834,7 @@ impl CorrelationStore for PostgresStore {
                 sqlx::query(
                     "UPDATE correlations \
                      SET state = 'reversed', \
+                         reversed_at = $3, \
                          reversed_after_confirm = TRUE, \
                          reversal_seen_at = COALESCE(reversal_seen_at, $3), \
                          capture_claim = NULL, capture_claimed_at = NULL, \
@@ -1442,7 +1445,16 @@ impl CorrelationStore for PostgresStore {
                  WHEN $9 = 2 THEN NULL \
                  ELSE unreadable_since END, \
                rechecked_at = COALESCE(rechecked_at, $11), \
-               known_capture_id = COALESCE($12, known_capture_id) \
+               known_capture_id = COALESCE($12, known_capture_id), \
+               capture_outcome = CASE \
+                 WHEN $13 AND capture_outcome IN ('definitive', 'captured') \
+                   AND NOT EXISTS ( \
+                     SELECT 1 FROM correlations c \
+                     WHERE c.creator = checkout_sessions.creator \
+                       AND c.bundle_id = checkout_sessions.bundle_id \
+                       AND c.capture_claim = checkout_sessions.session_id \
+                   ) THEN NULL \
+                 ELSE capture_outcome END \
              WHERE processor = $1 AND session_id = $2",
         )
         .bind(processor)
@@ -1457,6 +1469,7 @@ impl CorrelationStore for PostgresStore {
         .bind(unreadable_ts)
         .bind(obs.rechecked_at)
         .bind(obs.known_capture_id)
+        .bind(obs.reset_definitive_outcome)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
@@ -1471,6 +1484,7 @@ impl CorrelationStore for PostgresStore {
         now: OffsetDateTime,
         lease_duration: Duration,
         approval_window: Duration,
+        trigger: CaptureTrigger,
     ) -> Result<Option<CaptureClaim>, StoreError> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         let Some(corr) = sqlx::query(
@@ -1486,7 +1500,8 @@ impl CorrelationStore for PostgresStore {
             return Ok(None);
         };
         let Some(sess) = sqlx::query(
-            "SELECT status, expires_at, capture_attempt FROM checkout_sessions \
+            "SELECT status, expires_at, capture_attempt, capture_outcome, capture_attempted_at \
+             FROM checkout_sessions \
              WHERE processor = 'paypal' AND session_id = $1 AND creator = $2 AND bundle_id = $3 \
              FOR UPDATE",
         )
@@ -1508,8 +1523,15 @@ impl CorrelationStore for PostgresStore {
         let sess_status: String = sess.try_get("status").map_err(db_err)?;
         let expires_at: i64 = sess.try_get("expires_at").map_err(db_err)?;
         let capture_attempt: i32 = sess.try_get("capture_attempt").map_err(db_err)?;
+        let capture_outcome = sess
+            .try_get::<Option<String>, _>("capture_outcome")
+            .map_err(db_err)?
+            .and_then(|s| CaptureOutcome::parse(&s));
+        let capture_attempted_at: Option<OffsetDateTime> =
+            sess.try_get("capture_attempted_at").map_err(db_err)?;
 
         let window_end = expires_at.saturating_add(approval_window.as_secs() as i64);
+        let claim_held_by_this = capture_claim.as_deref() == Some(session_id);
         if sess_status != "open"
             || now.unix_timestamp() >= window_end
             || state != "created"
@@ -1518,6 +1540,13 @@ impl CorrelationStore for PostgresStore {
                 .as_deref()
                 .is_some_and(|held| held != session_id)
             || lease_until.is_some_and(|until| until > now)
+            || blocked_after_definitive_refusal(
+                claim_held_by_this,
+                capture_attempt,
+                capture_outcome,
+                capture_attempted_at,
+                trigger,
+            )
         {
             return Ok(None);
         }

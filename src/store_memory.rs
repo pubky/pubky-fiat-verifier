@@ -11,9 +11,10 @@ use time::OffsetDateTime;
 
 use crate::gate::{fresh_lease_token, CaptureOutcome, GateResults, WEBHOOK_REDELIVERY_HORIZON};
 use crate::store::{
-    log_session_paid_alerts, CaptureClaim, Correlation, CorrelationState, CorrelationStore,
-    InsertOutcome, NewCorrelation, OperatorAuditEntry, ReversalOutcome, SessionObservation,
-    SessionPaid, SessionRecord, SessionStatus, StoreError,
+    blocked_after_definitive_refusal, log_session_paid_alerts, CaptureClaim, CaptureTrigger,
+    Correlation, CorrelationState, CorrelationStore, InsertOutcome, NewCorrelation,
+    OperatorAuditEntry, ReversalOutcome, SessionObservation, SessionPaid, SessionRecord,
+    SessionStatus, StoreError,
 };
 
 /// Columns `PostgresStore` keeps outside `Correlation`.
@@ -1105,6 +1106,10 @@ impl CorrelationStore for MemoryStore {
         session_id: &str,
         obs: SessionObservation,
     ) -> Result<(), StoreError> {
+        // Maintain lock order: `rows` before `sessions` whenever `rows` is inspected.
+        let rows = obs
+            .reset_definitive_outcome
+            .then(|| self.rows.lock().unwrap());
         let mut sessions = self.sessions.lock().unwrap();
         if let Some(sess) = sessions.get_mut(&(processor.to_owned(), session_id.to_owned())) {
             if let Some(ts) = obs.approved_seen {
@@ -1140,6 +1145,19 @@ impl CorrelationStore for MemoryStore {
             if let Some(id) = obs.known_capture_id {
                 sess.known_capture_id = Some(id);
             }
+            if let Some(rows_guard) = rows.as_ref() {
+                let claimed = rows_guard
+                    .get(&(sess.creator.clone(), sess.bundle_id.clone()))
+                    .is_some_and(|r| r.capture_claim.as_deref() == Some(session_id));
+                if !claimed
+                    && matches!(
+                        sess.capture_outcome,
+                        Some(CaptureOutcome::Definitive | CaptureOutcome::Captured)
+                    )
+                {
+                    sess.capture_outcome = None;
+                }
+            }
         }
         Ok(())
     }
@@ -1152,6 +1170,7 @@ impl CorrelationStore for MemoryStore {
         now: OffsetDateTime,
         lease_duration: Duration,
         approval_window: Duration,
+        trigger: CaptureTrigger,
     ) -> Result<Option<CaptureClaim>, StoreError> {
         let mut rows = self.rows.lock().unwrap();
         let Some(row) = rows.get_mut(&(creator.to_owned(), bundle_id.to_owned())) else {
@@ -1167,6 +1186,7 @@ impl CorrelationStore for MemoryStore {
         let window_end = sess
             .expires_at
             .saturating_add(approval_window.as_secs() as i64);
+        let claim_held_by_this = row.capture_claim.as_deref() == Some(session_id);
         if sess.status != SessionStatus::Open
             || now.unix_timestamp() >= window_end
             || row.state != CorrelationState::Created
@@ -1176,6 +1196,13 @@ impl CorrelationStore for MemoryStore {
                 .as_deref()
                 .is_some_and(|held| held != session_id)
             || row.capture_lease_until.is_some_and(|until| until > now)
+            || blocked_after_definitive_refusal(
+                claim_held_by_this,
+                sess.capture_attempt,
+                sess.capture_outcome,
+                sess.capture_attempted_at,
+                trigger,
+            )
         {
             return Ok(None);
         }
