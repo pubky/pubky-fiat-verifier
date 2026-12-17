@@ -152,15 +152,25 @@ pub async fn run(
     let mut clock = OffsetDateTime::now_utc;
     loop {
         ticker.tick().await;
+        let tick_started_at = clock();
         poll_open(&store, &processors, settlement_delay, &mut clock).await;
-        watch_confirmed(&store, &processors, reversal_watch, &mut clock).await;
+        watch_confirmed(
+            &store,
+            &processors,
+            reversal_watch,
+            tick_started_at,
+            &mut clock,
+        )
+        .await;
     }
 }
 
 /// One deterministic poll pass at `now` for tests: open correlations first,
-/// then the reversal watch. Production `run()` samples `now_utc()` per
-/// selection phase and after each processor pull so slow earlier pulls never
-/// backdate `paid_at` or consume reversal retry backoffs.
+/// then the reversal watch. Production `run()` samples `now_utc()` at tick
+/// start (for the reversal watch expiry cutoff), per selection phase, and
+/// around each processor pull so slow earlier pulls never expire a reversal
+/// check that was in-window when the tick started, backdate `paid_at`, or
+/// consume reversal retry backoffs.
 #[cfg(test)]
 pub async fn tick(
     store: &Arc<dyn CorrelationStore>,
@@ -182,8 +192,16 @@ pub async fn tick_with_clock(
     reversal_watch: ReversalWatch,
     mut clock: impl FnMut() -> OffsetDateTime,
 ) {
+    let tick_started_at = clock();
     poll_open(store, processors, settlement_delay, &mut clock).await;
-    watch_confirmed(store, processors, reversal_watch, &mut clock).await;
+    watch_confirmed(
+        store,
+        processors,
+        reversal_watch,
+        tick_started_at,
+        &mut clock,
+    )
+    .await;
 }
 
 fn unapproved_paypal_retire_at(
@@ -424,12 +442,18 @@ async fn watch_confirmed(
     store: &Arc<dyn CorrelationStore>,
     processors: &Processors,
     reversal_watch: ReversalWatch,
+    tick_started_at: OffsetDateTime,
     clock: &mut impl FnMut() -> OffsetDateTime,
 ) {
     let selection_now = clock();
+    // Anchor the watch-expiry cutoff to tick start so slow open-checkout polls
+    // earlier in this tick cannot drop a confirmed payment that was still
+    // inside the reversal watch when the tick began, while keeping current
+    // `selection_now` for due checks and post-pull `observed_at` for writes.
+    let watch_cutoff_now = tick_started_at.min(selection_now);
     let due = match store
         .confirmed_due_for_reversal_check(
-            checked_sub_duration(selection_now, reversal_watch.window),
+            checked_sub_duration(watch_cutoff_now, reversal_watch.window),
             checked_sub_duration(selection_now, reversal_watch.recheck_interval),
             selection_now,
         )

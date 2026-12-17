@@ -267,11 +267,12 @@ pub trait CorrelationStore: Send + Sync {
         verified_unpaid: bool,
     ) -> Result<(), StoreError>;
     /// Confirmed correlations still inside the reversal watch window
-    /// (`confirmed_at >= confirmed_after`) that are due at `now`: regular
-    /// scheduled rows (`reversal_retry_after IS NULL` and `reversal_checked_at`
-    /// missing or `<= checked_before`) plus due backoff retries
-    /// (`reversal_retry_after <= now`), combined with fair reserved quotas and
-    /// bidirectional spillover up to `REVERSAL_CHECK_BATCH_LIMIT`.
+    /// (`confirmed_at >= confirmed_after`, anchored to tick start so open-poll
+    /// latency in the same tick cannot drop an in-window row) that are due at
+    /// `now`: regular scheduled rows (`reversal_retry_after IS NULL` and
+    /// `reversal_checked_at` missing or `<= checked_before`) plus due backoff
+    /// retries (`reversal_retry_after <= now`), combined with fair reserved
+    /// quotas and bidirectional spillover up to `REVERSAL_CHECK_BATCH_LIMIT`.
     async fn confirmed_due_for_reversal_check(
         &self,
         confirmed_after: OffsetDateTime,
@@ -2186,7 +2187,8 @@ pub(crate) mod postgres_tests {
     /// Serializes bulk open-poll Postgres tests that populate 200+ rows in the
     /// shared `fiat_test` database so they cannot push each other's rows across
     /// batch limits.
-    static BULK_OPEN_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    pub(crate) static BULK_OPEN_TEST_LOCK: tokio::sync::Mutex<()> =
+        tokio::sync::Mutex::const_new(());
 
     async fn cleanup_bulk_test_rows(pool: &sqlx::PgPool) {
         sqlx::query(

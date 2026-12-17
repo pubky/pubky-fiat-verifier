@@ -78,7 +78,12 @@ impl CriterionSource for StaticCriteria {
 
 // -- mock Stripe -------------------------------------------------------------
 
-type AdvancingClock = (Arc<Mutex<OffsetDateTime>>, Duration);
+#[derive(Clone)]
+struct AdvancingClock {
+    clock: Arc<Mutex<OffsetDateTime>>,
+    step: Duration,
+    only_sessions: Option<std::collections::HashSet<String>>,
+}
 
 #[derive(Clone, Default)]
 struct MockStripe {
@@ -249,8 +254,14 @@ async fn mock_get_session(
     mock.session_reads
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     mock.session_read_ids.lock().unwrap().push(id.clone());
-    if let Some((clock, step)) = mock.session_read_clock.lock().unwrap().clone() {
-        *clock.lock().unwrap() += step;
+    if let Some(adv) = mock.session_read_clock.lock().unwrap().clone() {
+        if adv
+            .only_sessions
+            .as_ref()
+            .is_none_or(|allowed| allowed.contains(&id))
+        {
+            *adv.clock.lock().unwrap() += adv.step;
+        }
     }
     match mock.sessions.lock().unwrap().get(&id) {
         Some(session) => Json(session.clone()).into_response(),
@@ -2646,6 +2657,387 @@ async fn reversal_watch_catches_stripe_refund_at_max_accepted_recheck_interval()
 }
 
 #[tokio::test]
+async fn reversal_watch_uses_tick_start_for_expiry_with_advancing_open_poll_memory() {
+    let day = 86_400u64;
+    let poll = 60u64;
+    let max_recheck = crate::config::reversal_recheck_interval(day - poll, day, poll).unwrap();
+    let watch = crate::worker::ReversalWatch::new(Duration::from_secs(day), max_recheck);
+
+    let harness = harness().await;
+    let confirmed_at = confirm_stripe_purchase(&harness).await;
+    harness.stripe_mock.refund("cs_test_1", 1999);
+
+    // Add an unrelated live open Stripe checkout (`cs_test_2`) that poll_open
+    // will pull before watch_confirmed runs.
+    assert_eq!(
+        harness.invoice("usd", "OPENCHECK").await.status().as_u16(),
+        204
+    );
+    let live_exp = (confirmed_at + Duration::from_secs(2 * day)).unix_timestamp();
+    harness
+        .store
+        .set_session(
+            CREATOR,
+            "OPENCHECK",
+            "stripe",
+            "cs_test_2",
+            "https://checkout.stripe.test/c/pay/cs_test_2",
+            live_exp,
+            2,
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Tick at 86,339s (59s phase, 1s before the 86,340s recheck interval):
+    // open checkout is polled, confirmed row is too early.
+    harness.stripe_mock.session_read_ids.lock().unwrap().clear();
+    crate::worker::tick(
+        &harness.store,
+        &harness.processors,
+        harness.settlement_delay,
+        watch,
+        confirmed_at + Duration::from_secs(86_339),
+    )
+    .await;
+    assert_eq!(harness.state(BUNDLE).await, CorrelationState::Confirmed);
+    assert_eq!(
+        harness.memory.meta(CREATOR, BUNDLE).reversal_checked_at,
+        Some(confirmed_at)
+    );
+    assert!(
+        !harness
+            .stripe_mock
+            .session_read_ids
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|id| id == "cs_test_1"),
+        "confirmed session must not be read before recheck interval elapses"
+    );
+
+    // Next tick starts at 86,399s (1s before watch expiry). Polling OPENCHECK
+    // advances the clock by 2s to 86,401s before watch_confirmed runs. Because
+    // the watch expiry cutoff uses tick start (86,399s), BUNDLE is still
+    // checked and reversed.
+    harness.stripe_mock.session_read_ids.lock().unwrap().clear();
+    let clock = Arc::new(Mutex::new(confirmed_at + Duration::from_secs(86_399)));
+    *harness.stripe_mock.session_read_clock.lock().unwrap() = Some(AdvancingClock {
+        clock: clock.clone(),
+        step: Duration::from_secs(2),
+        only_sessions: None,
+    });
+    crate::worker::tick_with_clock(
+        &harness.store,
+        &harness.processors,
+        harness.settlement_delay,
+        watch,
+        || *clock.lock().unwrap(),
+    )
+    .await;
+    *harness.stripe_mock.session_read_clock.lock().unwrap() = None;
+
+    assert_eq!(harness.state(BUNDLE).await, CorrelationState::Reversed);
+    assert!(harness.memory.meta(CREATOR, BUNDLE).reversed_after_confirm);
+    assert_eq!(
+        harness.memory.meta(CREATOR, BUNDLE).reversed_at,
+        Some(confirmed_at + Duration::from_secs(86_403)),
+        "reversal write must record post-pull completion time, not tick start"
+    );
+    assert_eq!(
+        harness.memory.meta(CREATOR, "OPENCHECK").last_polled_at,
+        Some(confirmed_at + Duration::from_secs(86_401)),
+        "open-poll write must record post-pull completion time"
+    );
+    let read_ids = harness.stripe_mock.session_read_ids.lock().unwrap().clone();
+    assert!(read_ids.iter().any(|id| id == "cs_test_2"));
+    assert!(read_ids.iter().any(|id| id == "cs_test_1"));
+    assert_eq!(
+        *clock.lock().unwrap(),
+        confirmed_at + Duration::from_secs(86_403)
+    );
+
+    // A tick that STARTS after watch expiry (86,401s) still excludes expired rows.
+    let expired_harness = build_harness(HarnessOptions::default()).await;
+    let expired_confirmed_at = confirm_stripe_purchase(&expired_harness).await;
+    expired_harness.stripe_mock.refund("cs_test_1", 1999);
+    expired_harness
+        .stripe_mock
+        .session_read_ids
+        .lock()
+        .unwrap()
+        .clear();
+    crate::worker::tick(
+        &expired_harness.store,
+        &expired_harness.processors,
+        expired_harness.settlement_delay,
+        watch,
+        expired_confirmed_at + Duration::from_secs(86_401),
+    )
+    .await;
+    assert_eq!(
+        expired_harness.state(BUNDLE).await,
+        CorrelationState::Confirmed
+    );
+    assert!(expired_harness
+        .stripe_mock
+        .session_read_ids
+        .lock()
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn reversal_watch_uses_tick_start_for_expiry_with_advancing_open_poll_postgres() {
+    let _guard = crate::store::postgres_tests::BULK_OPEN_TEST_LOCK
+        .lock()
+        .await;
+    let Some(pg_store) = crate::store::postgres_tests::store().await else {
+        return;
+    };
+    let pool = pg_store.pool().clone();
+    sqlx::query("DELETE FROM correlations WHERE creator LIKE 'pubkytest_revtick_%'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let store: Arc<dyn CorrelationStore> = Arc::new(pg_store);
+    let harness = build_harness_with_store(HarnessOptions::default(), store.clone()).await;
+
+    let day = 86_400u64;
+    let poll = 60u64;
+    let max_recheck = crate::config::reversal_recheck_interval(day - poll, day, poll).unwrap();
+    let watch = crate::worker::ReversalWatch::new(Duration::from_secs(day), max_recheck);
+
+    let creator = format!(
+        "pubkytest_revtick_{}",
+        OffsetDateTime::now_utc().unix_timestamp_nanos()
+    );
+    // Use a far-future timeline so rows from any concurrent Postgres test
+    // cannot enter open_fiat_correlations or confirmed_due_for_reversal_check.
+    let confirmed_at = OffsetDateTime::from_unix_timestamp(
+        OffsetDateTime::now_utc().unix_timestamp() + 400 * 86_400,
+    )
+    .unwrap();
+    let live_exp = (confirmed_at + Duration::from_secs(2 * day)).unix_timestamp();
+
+    let insert_stripe_row = |bundle: &str, sid: &str, paid: bool, refunded: bool| {
+        let store = store.clone();
+        let stripe_mock = harness.stripe_mock.clone();
+        let creator = creator.clone();
+        let bundle = bundle.to_owned();
+        let sid = sid.to_owned();
+        async move {
+            assert_eq!(
+                store
+                    .insert_new(crate::store::NewCorrelation {
+                        creator: creator.clone(),
+                        bundle_id: bundle.clone(),
+                        lock_resource: format!("{creator}/pub/locks.app/{bundle}.json"),
+                        reader: READER.to_owned(),
+                        asset: "USD".to_owned(),
+                        amount_minor: 1999,
+                    })
+                    .await
+                    .unwrap(),
+                crate::store::InsertOutcome::Inserted
+            );
+            assert!(store
+                .set_session(
+                    &creator,
+                    &bundle,
+                    "stripe",
+                    &sid,
+                    &format!("https://checkout.stripe.test/c/pay/{sid}"),
+                    live_exp,
+                    1,
+                    None,
+                )
+                .await
+                .unwrap());
+            let pi = format!("pi_{sid}");
+            let ch = format!("ch_{sid}");
+            stripe_mock.sessions.lock().unwrap().insert(
+                sid.clone(),
+                json!({
+                    "id": sid,
+                    "object": "checkout.session",
+                    "status": if paid { "complete" } else { "open" },
+                    "payment_status": if paid { "paid" } else { "unpaid" },
+                    "payment_intent": pi,
+                    "amount_total": 1999,
+                    "currency": "usd",
+                    "expires_at": live_exp,
+                }),
+            );
+            stripe_mock.charges.lock().unwrap().insert(
+                ch.clone(),
+                json!({
+                    "id": ch,
+                    "object": "charge",
+                    "status": "succeeded",
+                    "amount": 1999,
+                    "amount_refunded": if refunded { 1999 } else { 0 },
+                    "refunded": refunded,
+                    "disputed": false,
+                    "payment_intent": pi,
+                }),
+            );
+        }
+    };
+
+    insert_stripe_row("CONFIRMEDPG", "cs_pg_confirmed", true, true).await;
+    store
+        .mark_paid(
+            &creator,
+            "CONFIRMEDPG",
+            true,
+            Some("pi_cs_pg_confirmed"),
+            confirmed_at - Duration::from_secs(300),
+        )
+        .await
+        .unwrap();
+    assert!(store
+        .mark_confirmed(&creator, "CONFIRMEDPG", confirmed_at)
+        .await
+        .unwrap());
+    insert_stripe_row("OPENPG", "cs_pg_open", false, false).await;
+
+    // Tick at 86,339s (1s before recheck interval): open checkout is polled;
+    // confirmed row is untouched in Postgres.
+    harness.stripe_mock.session_read_ids.lock().unwrap().clear();
+    crate::worker::tick(
+        &harness.store,
+        &harness.processors,
+        harness.settlement_delay,
+        watch,
+        confirmed_at + Duration::from_secs(86_339),
+    )
+    .await;
+    let (state_early, checked_early): (String, Option<OffsetDateTime>) = sqlx::query_as(
+        "SELECT state, reversal_checked_at FROM correlations WHERE creator = $1 AND bundle_id = $2",
+    )
+    .bind(&creator)
+    .bind("CONFIRMEDPG")
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(state_early, "confirmed");
+    assert_eq!(checked_early, Some(confirmed_at));
+    assert!(!harness
+        .stripe_mock
+        .session_read_ids
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|id| id == "cs_pg_confirmed"));
+
+    // Tick starts at 86,399s (59s offset). Polling OPENPG advances the clock
+    // by 2s to 86,401s before watch_confirmed runs. Postgres must still select
+    // CONFIRMEDPG using tick_started_at (86,399s) and reverse it.
+    harness.stripe_mock.session_read_ids.lock().unwrap().clear();
+    let clock = Arc::new(Mutex::new(confirmed_at + Duration::from_secs(86_399)));
+    *harness.stripe_mock.session_read_clock.lock().unwrap() = Some(AdvancingClock {
+        clock: clock.clone(),
+        step: Duration::from_secs(2),
+        only_sessions: Some(
+            ["cs_pg_open".to_owned(), "cs_pg_confirmed".to_owned()]
+                .into_iter()
+                .collect(),
+        ),
+    });
+    crate::worker::tick_with_clock(
+        &harness.store,
+        &harness.processors,
+        harness.settlement_delay,
+        watch,
+        || *clock.lock().unwrap(),
+    )
+    .await;
+    *harness.stripe_mock.session_read_clock.lock().unwrap() = None;
+
+    let (state_after, reversed_after_confirm, reversed_at): (String, bool, Option<OffsetDateTime>) =
+        sqlx::query_as(
+            "SELECT state, reversed_after_confirm, reversed_at FROM correlations WHERE creator = $1 AND bundle_id = $2",
+        )
+        .bind(&creator)
+        .bind("CONFIRMEDPG")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(state_after, "reversed");
+    assert!(reversed_after_confirm);
+    assert_eq!(
+        reversed_at,
+        Some(confirmed_at + Duration::from_secs(86_403)),
+        "Postgres reversal write must record post-pull completion time, not tick start"
+    );
+    let open_polled_at: Option<OffsetDateTime> = sqlx::query_scalar(
+        "SELECT last_polled_at FROM correlations WHERE creator = $1 AND bundle_id = $2",
+    )
+    .bind(&creator)
+    .bind("OPENPG")
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        open_polled_at,
+        Some(confirmed_at + Duration::from_secs(86_401))
+    );
+    let read_ids = harness.stripe_mock.session_read_ids.lock().unwrap().clone();
+    assert!(read_ids.iter().any(|id| id == "cs_pg_open"));
+    assert!(read_ids.iter().any(|id| id == "cs_pg_confirmed"));
+
+    // A tick that STARTS after watch expiry (86,401s) still excludes expired rows in Postgres.
+    insert_stripe_row("EXPIREDPG", "cs_pg_expired", true, true).await;
+    store
+        .mark_paid(
+            &creator,
+            "EXPIREDPG",
+            true,
+            Some("pi_cs_pg_expired"),
+            confirmed_at - Duration::from_secs(300),
+        )
+        .await
+        .unwrap();
+    assert!(store
+        .mark_confirmed(&creator, "EXPIREDPG", confirmed_at)
+        .await
+        .unwrap());
+    harness.stripe_mock.session_read_ids.lock().unwrap().clear();
+    crate::worker::tick(
+        &harness.store,
+        &harness.processors,
+        harness.settlement_delay,
+        watch,
+        confirmed_at + Duration::from_secs(86_401),
+    )
+    .await;
+    let (expired_state, expired_rev): (String, bool) = sqlx::query_as(
+        "SELECT state, reversed_after_confirm FROM correlations WHERE creator = $1 AND bundle_id = $2",
+    )
+    .bind(&creator)
+    .bind("EXPIREDPG")
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(expired_state, "confirmed");
+    assert!(!expired_rev);
+    assert!(!harness
+        .stripe_mock
+        .session_read_ids
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|id| id == "cs_pg_expired"));
+
+    sqlx::query("DELETE FROM correlations WHERE creator = $1")
+        .bind(&creator)
+        .execute(&pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn reversal_watch_backs_off_unavailable_rows_and_recovers() {
     let harness = harness().await;
     let confirmed_at = confirm_stripe_purchase(&harness).await;
@@ -3462,8 +3854,11 @@ async fn worker_timestamps_each_row_observation_with_advancing_clock() {
     harness.stripe_mock.set_payment_status("cs_test_18", "paid");
 
     let clock = Arc::new(Mutex::new(base));
-    *harness.stripe_mock.session_read_clock.lock().unwrap() =
-        Some((clock.clone(), Duration::from_secs(20)));
+    *harness.stripe_mock.session_read_clock.lock().unwrap() = Some(AdvancingClock {
+        clock: clock.clone(),
+        step: Duration::from_secs(20),
+        only_sessions: None,
+    });
     harness.tick_with_clock(|| *clock.lock().unwrap()).await;
     *harness.stripe_mock.session_read_clock.lock().unwrap() = None;
 
@@ -3559,8 +3954,11 @@ async fn worker_timestamps_each_row_observation_with_advancing_clock() {
 
     let t_watch = t_confirm + WATCH.recheck_interval + Duration::from_secs(60);
     let rev_clock = Arc::new(Mutex::new(t_watch));
-    *rev_harness.stripe_mock.session_read_clock.lock().unwrap() =
-        Some((rev_clock.clone(), Duration::from_secs(20)));
+    *rev_harness.stripe_mock.session_read_clock.lock().unwrap() = Some(AdvancingClock {
+        clock: rev_clock.clone(),
+        step: Duration::from_secs(20),
+        only_sessions: None,
+    });
     rev_harness
         .tick_with_clock(|| *rev_clock.lock().unwrap())
         .await;
