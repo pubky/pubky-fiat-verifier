@@ -238,7 +238,11 @@ impl Config {
             u32::try_from(parse_u64("FIAT_SYNTHESIZED_CONFIRMATIONS", 1)?).map_err(|_| {
                 ConfigError::Invalid("FIAT_SYNTHESIZED_CONFIRMATIONS", "too large".into())
             })?;
-        let poll_interval = Duration::from_secs(parse_u64("FIAT_POLL_INTERVAL_SECONDS", 60)?);
+        let poll_interval_seconds = positive(
+            "FIAT_POLL_INTERVAL_SECONDS",
+            parse_u64("FIAT_POLL_INTERVAL_SECONDS", 60)?,
+        )?;
+        let poll_interval = Duration::from_secs(poll_interval_seconds);
         let reversal_watch_days = parse_u64("FIAT_REVERSAL_WATCH_DAYS", 180)?;
         if reversal_watch_days == 0 || reversal_watch_days > 3650 {
             return Err(ConfigError::Invalid(
@@ -253,6 +257,7 @@ impl Config {
                 DEFAULT_REVERSAL_RECHECK_SECONDS,
             )?,
             reversal_watch_seconds,
+            poll_interval_seconds,
         )?;
 
         let allowed_assets = std::env::var("FIAT_ALLOWED_ASSETS")
@@ -436,14 +441,16 @@ fn checkout_lookup_wait(millis: u64) -> Result<Duration, ConfigError> {
     Ok(Duration::from_millis(millis))
 }
 
-/// Bounds `FIAT_REVERSAL_RECHECK_SECONDS` to `[1, watch_window_seconds)` so
-/// timestamp subtraction in the reversal watch can never overflow and every
-/// confirmed payment stays eligible for at least one reversal check inside the
-/// configured watch window (`mark_confirmed` sets `reversal_checked_at =
-/// confirmed_at`, so equality would match only at the exact expiry instant).
-fn reversal_recheck_interval(
+/// Bounds `FIAT_REVERSAL_RECHECK_SECONDS` so
+/// `recheck_interval + poll_interval <= watch_window`. `mark_confirmed` sets
+/// `reversal_checked_at = confirmed_at`, so leaving at least one full worker
+/// poll interval before watch expiry ensures a periodic worker schedule hits
+/// `[confirmed_at + recheck_interval, confirmed_at + watch_window]` regardless
+/// of tick phase (and also keeps timestamp subtraction overflow-free).
+pub(crate) fn reversal_recheck_interval(
     seconds: u64,
     watch_window_seconds: u64,
+    poll_interval_seconds: u64,
 ) -> Result<Duration, ConfigError> {
     if seconds == 0 {
         return Err(ConfigError::Invalid(
@@ -451,11 +458,26 @@ fn reversal_recheck_interval(
             "must be positive".to_owned(),
         ));
     }
-    if seconds >= watch_window_seconds {
+    if poll_interval_seconds == 0 {
+        return Err(ConfigError::Invalid(
+            "FIAT_POLL_INTERVAL_SECONDS",
+            "must be positive".to_owned(),
+        ));
+    }
+    let max_recheck_seconds = watch_window_seconds.saturating_sub(poll_interval_seconds);
+    if max_recheck_seconds == 0 {
         return Err(ConfigError::Invalid(
             "FIAT_REVERSAL_RECHECK_SECONDS",
             format!(
-                "must be strictly less than FIAT_REVERSAL_WATCH_DAYS ({watch_window_seconds}s)"
+                "FIAT_POLL_INTERVAL_SECONDS ({poll_interval_seconds}s) must be less than FIAT_REVERSAL_WATCH_DAYS ({watch_window_seconds}s)"
+            ),
+        ));
+    }
+    if seconds > max_recheck_seconds {
+        return Err(ConfigError::Invalid(
+            "FIAT_REVERSAL_RECHECK_SECONDS",
+            format!(
+                "must be at most FIAT_REVERSAL_WATCH_DAYS - FIAT_POLL_INTERVAL_SECONDS ({max_recheck_seconds}s)"
             ),
         ));
     }
@@ -602,17 +624,24 @@ mod tests {
     #[test]
     fn reversal_recheck_interval_is_bounded_by_watch_window() {
         let day = 86_400;
+        let poll = 60;
         assert_eq!(
-            reversal_recheck_interval(43_200, 180 * day).unwrap(),
+            reversal_recheck_interval(43_200, 180 * day, poll).unwrap(),
             Duration::from_secs(43_200)
         );
+        // Maximum accepted interval leaves one full poll interval before watch expiry.
         assert_eq!(
-            reversal_recheck_interval(day - 1, day).unwrap(),
-            Duration::from_secs(day - 1)
+            reversal_recheck_interval(day - poll, day, poll).unwrap(),
+            Duration::from_secs(day - poll)
         );
-        assert!(reversal_recheck_interval(0, 180 * day).is_err());
-        assert!(reversal_recheck_interval(day, day).is_err());
-        assert!(reversal_recheck_interval(day + 1, day).is_err());
-        assert!(reversal_recheck_interval(u64::MAX, 180 * day).is_err());
+        assert!(reversal_recheck_interval(0, 180 * day, poll).is_err());
+        assert!(reversal_recheck_interval(day - poll + 1, day, poll).is_err());
+        assert!(reversal_recheck_interval(day - 1, day, poll).is_err());
+        assert!(reversal_recheck_interval(day, day, poll).is_err());
+        assert!(reversal_recheck_interval(day + 1, day, poll).is_err());
+        assert!(reversal_recheck_interval(1, day, day).is_err());
+        assert!(reversal_recheck_interval(1, day, u64::MAX).is_err());
+        assert!(reversal_recheck_interval(43_200, 180 * day, 0).is_err());
+        assert!(reversal_recheck_interval(u64::MAX, 180 * day, poll).is_err());
     }
 }

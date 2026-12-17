@@ -237,8 +237,9 @@ async fn process_open_row(
     clock: &mut impl FnMut() -> OffsetDateTime,
     aged_post_grace: bool,
 ) -> PullOutcome {
-    let (outcome, observed_at) =
-        pull_and_apply_with_clock(store, processors, correlation, clock).await;
+    let observation = pull_and_apply_with_clock(store, processors, correlation, clock).await;
+    let outcome = observation.outcome;
+    let observed_at = observation.observed_at;
     let mut still_open = true;
     match outcome {
         PullOutcome::Reversed => {
@@ -254,7 +255,10 @@ async fn process_open_row(
             {
                 if refreshed.state == CorrelationState::Paid {
                     if let Some(paid_at) = refreshed.paid_at {
-                        if observed_at >= paid_at + settlement_delay {
+                        // Require the pull itself to have started at or after
+                        // the settlement deadline so a capture read before the
+                        // deadline cannot confirm a payment refunded mid-pull.
+                        if observation.started_at >= paid_at + settlement_delay {
                             match store
                                 .mark_confirmed(
                                     &refreshed.creator,
@@ -445,9 +449,9 @@ async fn watch_confirmed(
         );
     }
     for correlation in due {
-        let (outcome, observed_at) =
-            pull_and_apply_with_clock(store, processors, &correlation, clock).await;
-        match outcome {
+        let observation = pull_and_apply_with_clock(store, processors, &correlation, clock).await;
+        let observed_at = observation.observed_at;
+        match observation.outcome {
             PullOutcome::Unavailable => {
                 let next_failures = correlation.reversal_failures.saturating_add(1);
                 let backoff = reversal_failure_backoff(

@@ -348,6 +348,8 @@ fn paypal_mock_signature(
     hex::encode(mac.finalize().into_bytes())
 }
 
+type DisputeListHook = Box<dyn FnOnce(&MockPaypal) + Send>;
+
 #[derive(Clone, Default)]
 struct MockPaypal {
     /// (paypal_request_id, body) per create-order call.
@@ -377,6 +379,9 @@ struct MockPaypal {
     /// When set, `create_gate` waits for the next call that creates an
     /// order and lets request-id replays through.
     create_gate_skips_replays: Arc<Mutex<bool>>,
+    /// One-shot hook fired when `GET /v1/customer/disputes` runs, allowing
+    /// tests to advance a simulated clock and mutate capture state mid-pull.
+    on_next_dispute_list: Arc<Mutex<Option<DisputeListHook>>>,
 }
 
 impl MockPaypal {
@@ -636,6 +641,9 @@ async fn mock_paypal_list_disputes(
     State(mock): State<MockPaypal>,
     axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> axum::response::Response {
+    if let Some(hook) = mock.on_next_dispute_list.lock().unwrap().take() {
+        hook(&mock);
+    }
     if *mock.disputes_unavailable.lock().unwrap() {
         return (
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
@@ -2581,6 +2589,63 @@ async fn reversal_watch_stops_after_the_window() {
 }
 
 #[tokio::test]
+async fn reversal_watch_catches_stripe_refund_at_max_accepted_recheck_interval() {
+    let day = 86_400u64;
+    let poll = 60u64;
+    assert!(crate::config::reversal_recheck_interval(day - 1, day, poll).is_err());
+    assert!(crate::config::reversal_recheck_interval(day - poll + 1, day, poll).is_err());
+    let max_recheck = crate::config::reversal_recheck_interval(day - poll, day, poll).unwrap();
+    assert_eq!(max_recheck, Duration::from_secs(86_340));
+    let watch = crate::worker::ReversalWatch::new(Duration::from_secs(day), max_recheck);
+
+    // Phase 30s (exact schedule from review) plus boundary phases 0s and 59s.
+    for phase in [30u64, 0, 59] {
+        let harness = harness().await;
+        let confirmed_at = confirm_stripe_purchase(&harness).await;
+        harness.stripe_mock.refund("cs_test_1", 1999);
+        let reads_after_confirm = harness
+            .stripe_mock
+            .session_reads
+            .load(std::sync::atomic::Ordering::SeqCst);
+
+        let mut detected_at = None;
+        for elapsed in (phase..=day + poll).step_by(poll as usize) {
+            let now = confirmed_at + Duration::from_secs(elapsed);
+            crate::worker::tick(
+                &harness.store,
+                &harness.processors,
+                harness.settlement_delay,
+                watch,
+                now,
+            )
+            .await;
+            if harness.state(BUNDLE).await == CorrelationState::Reversed {
+                detected_at = Some(elapsed);
+                break;
+            }
+        }
+        let detected = detected_at.unwrap_or_else(|| {
+            panic!("phase={phase}s must detect refunded Stripe session before 1-day watch expires")
+        });
+        assert!(
+            (86_340..=day).contains(&detected),
+            "phase={phase}s should detect refund inside [86340, 86400], got {detected}s"
+        );
+        if phase == 30 {
+            assert_eq!(detected, 86_370);
+        }
+        assert!(
+            harness
+                .stripe_mock
+                .session_reads
+                .load(std::sync::atomic::Ordering::SeqCst)
+                > reads_after_confirm
+        );
+        assert!(harness.memory.meta(CREATOR, BUNDLE).reversed_after_confirm);
+    }
+}
+
+#[tokio::test]
 async fn reversal_watch_backs_off_unavailable_rows_and_recovers() {
     let harness = harness().await;
     let confirmed_at = confirm_stripe_purchase(&harness).await;
@@ -3549,6 +3614,63 @@ async fn worker_timestamps_each_row_observation_with_advancing_clock() {
     assert!(
         due_now.iter().any(|row| row.bundle_id == "REVFAIL"),
         "REVFAIL must become due once the full 120s backoff elapses"
+    );
+}
+
+#[tokio::test]
+async fn worker_does_not_confirm_paypal_payment_refunded_during_pre_deadline_dispute_lookup() {
+    let delay = Duration::from_secs(300);
+    let harness = harness_paypal_only(delay).await;
+
+    assert_eq!(harness.invoice("usd", BUNDLE).await.status().as_u16(), 204);
+    harness.paypal_mock.complete("pporder_1");
+
+    let t_paid = OffsetDateTime::now_utc();
+    harness.tick(t_paid).await;
+    assert_eq!(harness.state(BUNDLE).await, CorrelationState::Paid);
+    assert_eq!(
+        harness
+            .store
+            .get(CREATOR, BUNDLE)
+            .await
+            .unwrap()
+            .unwrap()
+            .paid_at,
+        Some(t_paid)
+    );
+
+    // Pull starts at second 295 (before the 300s settlement deadline), reads
+    // the COMPLETED capture, and while the dispute lookup runs the capture is
+    // refunded (at second 298) and the lookup completes at second 305.
+    let clock = Arc::new(Mutex::new(t_paid + Duration::from_secs(295)));
+    let clock_for_hook = clock.clone();
+    *harness.paypal_mock.on_next_dispute_list.lock().unwrap() = Some(Box::new(move |mock| {
+        mock.set_capture_status("pporder_1", "REFUNDED");
+        *clock_for_hook.lock().unwrap() = t_paid + Duration::from_secs(305);
+    }));
+
+    harness.tick_with_clock(|| *clock.lock().unwrap()).await;
+    assert_eq!(
+        harness.state(BUNDLE).await,
+        CorrelationState::Paid,
+        "a pull started before the settlement deadline must not confirm on a pre-deadline capture"
+    );
+    assert!(
+        !harness.memory.meta(CREATOR, BUNDLE).reversed_after_confirm,
+        "row must not have been confirmed before the refund"
+    );
+    assert_eq!(
+        harness.memory.meta(CREATOR, BUNDLE).last_polled_at,
+        Some(t_paid + Duration::from_secs(305)),
+        "post-pull completion timestamp must still be written to last_polled_at"
+    );
+
+    // The next tick pulls fresh after the refund and reverses cleanly before confirmation.
+    harness.tick(t_paid + Duration::from_secs(365)).await;
+    assert_eq!(harness.state(BUNDLE).await, CorrelationState::Reversed);
+    assert!(
+        !harness.memory.meta(CREATOR, BUNDLE).reversed_after_confirm,
+        "refund inside settlement delay must reverse before confirmation, not after"
     );
 }
 

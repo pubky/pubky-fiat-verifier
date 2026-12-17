@@ -157,6 +157,18 @@ pub async fn apply_reversal(
     Ok(outcome)
 }
 
+/// Outcome of a processor pull together with its start and completion times.
+/// `started_at` precedes the processor read (so settlement-delay confirmation
+/// verifies the read started after the delay elapsed), while `observed_at` is
+/// sampled after the pull completes (so slow pulls never backdate `paid_at`,
+/// reversals, `last_polled_at`, or retry backoffs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PullObservation {
+    pub outcome: PullOutcome,
+    pub started_at: OffsetDateTime,
+    pub observed_at: OffsetDateTime,
+}
+
 /// Pulls the correlation's session/order from its bound processor and
 /// applies the verified fact to the store. Returns what the pull established.
 pub async fn pull_and_apply(
@@ -167,30 +179,46 @@ pub async fn pull_and_apply(
 ) -> PullOutcome {
     pull_and_apply_with_clock(store, processors, correlation, &mut || now)
         .await
-        .0
+        .outcome
 }
 
-/// Like `pull_and_apply`, but samples `clock()` after the processor pull
-/// completes so slow earlier or in-flight pulls never backdate `paid_at`,
-/// reversals, or follow-up worker timestamps. Returns the outcome along with
-/// the post-pull observation timestamp.
+/// Like `pull_and_apply`, but samples `clock()` before and after the processor
+/// pull so callers can gate settlement-delay confirmation on `started_at`
+/// while using post-pull `observed_at` for writes and retry deadlines.
 pub async fn pull_and_apply_with_clock(
     store: &Arc<dyn CorrelationStore>,
     processors: &Processors,
     correlation: &Correlation,
     clock: &mut impl FnMut() -> OffsetDateTime,
-) -> (PullOutcome, OffsetDateTime) {
+) -> PullObservation {
+    let started_at = clock();
     let Some(kind) = bound_processor(correlation) else {
-        return (PullOutcome::Unpaid(UnpaidState::Pending), clock());
+        return PullObservation {
+            outcome: PullOutcome::Unpaid(UnpaidState::Pending),
+            started_at,
+            observed_at: started_at,
+        };
     };
     let pulled = match kind {
         ProcessorKind::Stripe => match processors.stripe.as_ref() {
             Some(stripe) => pull_stripe(stripe, correlation).await,
-            None => return (PullOutcome::Unavailable, clock()),
+            None => {
+                return PullObservation {
+                    outcome: PullOutcome::Unavailable,
+                    started_at,
+                    observed_at: started_at,
+                };
+            }
         },
         ProcessorKind::Paypal => match processors.paypal.as_ref() {
             Some(paypal) => pull_paypal(paypal, correlation).await,
-            None => return (PullOutcome::Unavailable, clock()),
+            None => {
+                return PullObservation {
+                    outcome: PullOutcome::Unavailable,
+                    started_at,
+                    observed_at: started_at,
+                };
+            }
         },
     };
     let observed_at = clock();
@@ -199,8 +227,20 @@ pub async fn pull_and_apply_with_clock(
             amount_matched,
             payment_reference,
         } => (amount_matched, payment_reference),
-        Pulled::Unpaid(state) => return (PullOutcome::Unpaid(state), observed_at),
-        Pulled::Unavailable => return (PullOutcome::Unavailable, observed_at),
+        Pulled::Unpaid(state) => {
+            return PullObservation {
+                outcome: PullOutcome::Unpaid(state),
+                started_at,
+                observed_at,
+            };
+        }
+        Pulled::Unavailable => {
+            return PullObservation {
+                outcome: PullOutcome::Unavailable,
+                started_at,
+                observed_at,
+            };
+        }
         Pulled::Reversed { payment_reference } => {
             let outcome = match apply_reversal(
                 store,
@@ -218,7 +258,11 @@ pub async fn pull_and_apply_with_clock(
                     PullOutcome::Unavailable
                 }
             };
-            return (outcome, observed_at);
+            return PullObservation {
+                outcome,
+                started_at,
+                observed_at,
+            };
         }
     };
     if !amount_matched {
@@ -243,7 +287,11 @@ pub async fn pull_and_apply_with_clock(
             .await
         {
             tracing::error!(%error, "failed to persist paid observation");
-            return (PullOutcome::Unavailable, observed_at);
+            return PullObservation {
+                outcome: PullOutcome::Unavailable,
+                started_at,
+                observed_at,
+            };
         }
         tracing::info!(
             creator = %correlation.creator,
@@ -253,7 +301,11 @@ pub async fn pull_and_apply_with_clock(
             "fiat payment detected (verified by API pull)"
         );
     }
-    (PullOutcome::Paid { amount_matched }, observed_at)
+    PullObservation {
+        outcome: PullOutcome::Paid { amount_matched },
+        started_at,
+        observed_at,
+    }
 }
 
 enum Pulled {
