@@ -149,9 +149,20 @@ pub async fn run_rollback_check(
     let mut report = RollbackCheckReport::default();
 
     for (corr, sess) in store.active_capture_claims().await? {
-        report
-            .active_claims
-            .push(blocker(&corr, &sess, "active capture claim held"));
+        match sess {
+            Some(sess) => {
+                report
+                    .active_claims
+                    .push(blocker(&corr, &sess, "active capture claim held"))
+            }
+            None => report.active_claims.push(OrderBlocker {
+                creator: corr.creator,
+                bundle_id: corr.bundle_id,
+                session_id: corr.capture_claim.unwrap_or_else(|| "<unknown>".to_owned()),
+                status: "missing_session".to_owned(),
+                reason: "active capture claim held (session row missing from ledger)".to_owned(),
+            }),
+        }
     }
 
     let scope = store.rollback_reconcile_scope(gate).await?;

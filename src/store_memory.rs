@@ -45,11 +45,58 @@ pub struct MemoryStore {
     gets: std::sync::atomic::AtomicUsize,
     record_session_pause: Mutex<Option<RecordSessionPause>>,
     mark_paid_pause: Mutex<Option<(String, RecordSessionPause)>>,
+    begin_retire_pause: Mutex<Option<RecordSessionPause>>,
+    fail_next_adopt: std::sync::atomic::AtomicBool,
+    fail_next_find_session: std::sync::atomic::AtomicBool,
 }
 
 impl MemoryStore {
     pub fn get_calls(&self) -> usize {
         self.gets.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn fail_next_adopt(&self) {
+        self.fail_next_adopt
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn fail_next_find_session(&self) {
+        self.fail_next_find_session
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn pause_next_begin_retire(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+        *self.begin_retire_pause.lock().unwrap() = Some(RecordSessionPause {
+            reached: reached_tx,
+            resume: resume_rx,
+        });
+        (reached_rx, resume_tx)
+    }
+
+    /// Test helper: sets `session_id` without a URL/expiry (simulates a
+    /// corrupt legacy row that `adopt_current_session` cannot backfill).
+    pub fn set_corrupt_legacy_session_without_url(
+        &self,
+        creator: &str,
+        bundle_id: &str,
+        session_id: &str,
+    ) {
+        let mut rows = self.rows.lock().unwrap();
+        let row = rows
+            .get_mut(&(creator.to_owned(), bundle_id.to_owned()))
+            .expect("row must exist");
+        row.processor = Some("stripe".to_owned());
+        row.session_id = Some(session_id.to_owned());
+        row.checkout_url = None;
+        row.checkout_expires_at = None;
+        row.session_attempt = 1;
     }
 
     pub fn pause_next_mark_session_paid_for(
@@ -304,7 +351,7 @@ impl MemoryStore {
         let Some(row) = rows.get_mut(&(creator.to_owned(), bundle_id.to_owned())) else {
             return false;
         };
-        if row.state != CorrelationState::Created {
+        if row.state != CorrelationState::Created || row.reversal_seen_at.is_some() {
             return false;
         }
         if session_attempt < row.session_attempt {
@@ -482,6 +529,14 @@ impl CorrelationStore for MemoryStore {
         bundle_id: &str,
         now: OffsetDateTime,
     ) -> Result<(), StoreError> {
+        if self
+            .fail_next_adopt
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(StoreError::Failed(
+                "injected adopt_current_session error".to_owned(),
+            ));
+        }
         let mut rows = self.rows.lock().unwrap();
         let mut sessions = self.sessions.lock().unwrap();
         if let Some(row) = rows.get_mut(&(creator.to_owned(), bundle_id.to_owned())) {
@@ -557,10 +612,12 @@ impl CorrelationStore for MemoryStore {
 
     async fn legacy_rows_awaiting_repair(
         &self,
+        warned_before: OffsetDateTime,
         limit: i64,
     ) -> Result<Vec<Correlation>, StoreError> {
         let rows = self.rows.lock().unwrap();
         let sessions = self.sessions.lock().unwrap();
+        let meta = self.meta.lock().unwrap();
         let mut out: Vec<_> = rows
             .values()
             .filter(|r| {
@@ -571,12 +628,28 @@ impl CorrelationStore for MemoryStore {
                         | CorrelationState::Reversed
                 ) && r.paid_session_id.is_none()
                     && r.payment_intent.is_some()
+                    && meta
+                        .get(&(r.creator.clone(), r.bundle_id.clone()))
+                        .and_then(|m| m.legacy_repair_warned_at)
+                        .is_none_or(|t| t <= warned_before)
             })
-            .map(|r| Self::hydrate_row(r, &sessions))
+            .map(|r| {
+                let warned = meta
+                    .get(&(r.creator.clone(), r.bundle_id.clone()))
+                    .and_then(|m| m.legacy_repair_warned_at);
+                (warned, Self::hydrate_row(r, &sessions))
+            })
             .collect();
-        out.sort_by(|a, b| (&a.creator, &a.bundle_id).cmp(&(&b.creator, &b.bundle_id)));
+        out.sort_by(|(wa, a), (wb, b)| {
+            (wa.is_some(), *wa, &a.creator, &a.bundle_id).cmp(&(
+                wb.is_some(),
+                *wb,
+                &b.creator,
+                &b.bundle_id,
+            ))
+        });
         out.truncate(limit.max(0) as usize);
-        Ok(out)
+        Ok(out.into_iter().map(|(_, c)| c).collect())
     }
 
     async fn mark_legacy_repair_warned(
@@ -592,11 +665,56 @@ impl CorrelationStore for MemoryStore {
         }
         let mut meta = self.meta.lock().unwrap();
         let entry = meta.entry(key).or_default();
-        if entry.legacy_repair_warned_at.is_none() {
-            entry.legacy_repair_warned_at = Some(at);
-            Ok(true)
-        } else {
-            Ok(false)
+        let was_null = entry.legacy_repair_warned_at.is_none();
+        entry.legacy_repair_warned_at = Some(at);
+        Ok(was_null)
+    }
+
+    async fn mark_legacy_row_reversed(
+        &self,
+        creator: &str,
+        bundle_id: &str,
+        reversed_at: OffsetDateTime,
+    ) -> Result<ReversalOutcome, StoreError> {
+        let key = (creator.to_owned(), bundle_id.to_owned());
+        let mut rows = self.rows.lock().unwrap();
+        let Some(row) = rows.get_mut(&key) else {
+            return Ok(ReversalOutcome::Unchanged);
+        };
+        if row.paid_session_id.is_some() || row.state == CorrelationState::Reversed {
+            return Ok(ReversalOutcome::Unchanged);
+        }
+        match row.state {
+            CorrelationState::Created => {
+                row.reversal_seen_at.get_or_insert(reversed_at);
+                Ok(ReversalOutcome::SessionOnly)
+            }
+            CorrelationState::Paid => {
+                row.state = CorrelationState::Reversed;
+                row.reversal_seen_at.get_or_insert(reversed_at);
+                row.capture_claim = None;
+                row.capture_claimed_at = None;
+                row.capture_lease_token = None;
+                row.capture_lease_until = None;
+                let mut meta = self.meta.lock().unwrap();
+                let entry = meta.entry(key).or_default();
+                entry.reversed_at = Some(reversed_at);
+                Ok(ReversalOutcome::Reversed)
+            }
+            CorrelationState::Confirmed => {
+                row.state = CorrelationState::Reversed;
+                row.reversal_seen_at.get_or_insert(reversed_at);
+                row.capture_claim = None;
+                row.capture_claimed_at = None;
+                row.capture_lease_token = None;
+                row.capture_lease_until = None;
+                let mut meta = self.meta.lock().unwrap();
+                let entry = meta.entry(key).or_default();
+                entry.reversed_at = Some(reversed_at);
+                entry.reversed_after_confirm = true;
+                Ok(ReversalOutcome::ReversedAfterConfirm)
+            }
+            CorrelationState::Reversed => Ok(ReversalOutcome::Unchanged),
         }
     }
 
@@ -633,8 +751,16 @@ impl CorrelationStore for MemoryStore {
         session_id: &str,
         at: OffsetDateTime,
     ) -> Result<bool, StoreError> {
+        let pause = self.begin_retire_pause.lock().unwrap().take();
+        if let Some(pause) = pause {
+            let _ = pause.reached.send(());
+            let _ = pause.resume.await;
+        }
         let rows = self.rows.lock().unwrap();
-        if !rows.contains_key(&(creator.to_owned(), bundle_id.to_owned())) {
+        let Some(row) = rows.get(&(creator.to_owned(), bundle_id.to_owned())) else {
+            return Ok(false);
+        };
+        if row.state != CorrelationState::Created || row.reversal_seen_at.is_some() {
             return Ok(false);
         }
         let mut sessions = self.sessions.lock().unwrap();
@@ -1204,7 +1330,14 @@ impl CorrelationStore for MemoryStore {
             .filter(|r| r.state == CorrelationState::Paid && r.session_id.is_some())
             .map(|r| Self::hydrate_row(r, &sessions))
             .collect();
-        out.sort_by(|a, b| (&a.creator, &a.bundle_id).cmp(&(&b.creator, &b.bundle_id)));
+        out.sort_by(|a, b| {
+            (!a.amount_matched, a.paid_at, &a.creator, &a.bundle_id).cmp(&(
+                !b.amount_matched,
+                b.paid_at,
+                &b.creator,
+                &b.bundle_id,
+            ))
+        });
         out.truncate(limit.max(0) as usize);
         Ok(out)
     }
@@ -1258,6 +1391,12 @@ impl CorrelationStore for MemoryStore {
         processor: &str,
         session_id: &str,
     ) -> Result<Option<(Correlation, SessionRecord)>, StoreError> {
+        if self
+            .fail_next_find_session
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(StoreError::Failed("injected find_session error".to_owned()));
+        }
         let rows = self.rows.lock().unwrap();
         let sessions = self.sessions.lock().unwrap();
         Ok(sessions
@@ -1558,15 +1697,17 @@ impl CorrelationStore for MemoryStore {
         Ok(false)
     }
 
-    async fn active_capture_claims(&self) -> Result<Vec<(Correlation, SessionRecord)>, StoreError> {
+    async fn active_capture_claims(
+        &self,
+    ) -> Result<Vec<(Correlation, Option<SessionRecord>)>, StoreError> {
         let rows = self.rows.lock().unwrap();
         let sessions = self.sessions.lock().unwrap();
         let mut out: Vec<_> = rows
             .values()
             .filter_map(|row| {
                 let claim = row.capture_claim.as_ref()?;
-                let sess = sessions.get(&("paypal".to_owned(), claim.clone()))?;
-                Some((Self::hydrate_row(row, &sessions), sess.clone()))
+                let sess = sessions.get(&("paypal".to_owned(), claim.clone())).cloned();
+                Some((Self::hydrate_row(row, &sessions), sess))
             })
             .collect();
         out.sort_by(|(a, _), (b, _)| (&a.creator, &a.bundle_id).cmp(&(&b.creator, &b.bundle_id)));
@@ -1588,7 +1729,11 @@ impl CorrelationStore for MemoryStore {
                     && s.capture_attempted_at.is_some()
                     && s.capture_seen_at.is_none()
                     && s.rechecked_at.is_none();
-                let followed = row.paid_session_id.as_deref().or(row.session_id.as_deref());
+                let followed = row.paid_session_id.as_deref().or_else(|| {
+                    (row.state == CorrelationState::Created)
+                        .then_some(row.session_id.as_deref())
+                        .flatten()
+                });
                 let in_scope_2 =
                     gate.paypal_auto_capture && followed != Some(s.session_id.as_str());
                 (in_scope_1 || in_scope_2).then(|| (Self::hydrate_row(row, &sessions), s.clone()))

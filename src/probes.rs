@@ -252,6 +252,10 @@ fn is_loopback_http(url: &str) -> bool {
     };
     parsed.scheme() == "http"
         && matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.query().is_none()
+        && parsed.fragment().is_none()
 }
 
 /// Fail-closed validation for Stripe probe targets: refuses live keys and
@@ -980,6 +984,11 @@ mod tests {
 
         assert!(validate_paypal_probe_target("https://api-m.paypal.com").is_err());
         assert!(validate_paypal_probe_target("https://evil.example").is_err());
+        assert!(validate_paypal_probe_target("https://sandbox.evil.com").is_err());
+        assert!(validate_paypal_probe_target("https://api-m.sandbox.paypal.com.evil.com").is_err());
+        assert!(validate_paypal_probe_target("http://user@127.0.0.1:9999").is_err());
+        assert!(validate_paypal_probe_target("http://127.0.0.1:9999?q=1").is_err());
+        assert!(validate_paypal_probe_target("http://127.0.0.1:9999#frag").is_err());
         assert!(validate_paypal_probe_target("https://api-m.sandbox.paypal.com").is_ok());
         assert!(validate_paypal_probe_target("http://127.0.0.1:9999").is_ok());
     }

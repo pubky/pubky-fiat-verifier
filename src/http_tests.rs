@@ -1556,13 +1556,28 @@ pub(crate) const WATCH: ReversalWatch = ReversalWatch {
 impl Harness {
     /// One poll-worker pass at `now`.
     pub(crate) async fn tick(&self, now: OffsetDateTime) {
+        let fixed = crate::gate::FixedClock(now);
         crate::worker::tick(
             &self.store,
             &self.processors,
             self.app.pull_ctx,
             self.settlement_delay,
             WATCH,
-            now,
+            &fixed,
+        )
+        .await;
+    }
+
+    /// One poll-worker pass using the harness's live `TestClock` (reads fresh
+    /// timestamps across processor HTTP calls).
+    pub(crate) async fn tick_live(&self) {
+        crate::worker::tick(
+            &self.store,
+            &self.processors,
+            self.app.pull_ctx,
+            self.settlement_delay,
+            WATCH,
+            &self.clock,
         )
         .await;
     }
@@ -3920,10 +3935,13 @@ macro_rules! impl_delegating_store {
         }
         async fn legacy_rows_awaiting_repair(
             &self,
+            warned_before: OffsetDateTime,
             limit: i64,
         ) -> Result<Vec<Correlation>, StoreError> {
             ($on_call)(self, "legacy_rows_awaiting_repair");
-            self.inner.legacy_rows_awaiting_repair(limit).await
+            self.inner
+                .legacy_rows_awaiting_repair(warned_before, limit)
+                .await
         }
         async fn mark_legacy_repair_warned(
             &self,
@@ -3934,6 +3952,17 @@ macro_rules! impl_delegating_store {
             ($on_call)(self, "mark_legacy_repair_warned");
             self.inner
                 .mark_legacy_repair_warned(creator, bundle_id, at)
+                .await
+        }
+        async fn mark_legacy_row_reversed(
+            &self,
+            creator: &str,
+            bundle_id: &str,
+            reversed_at: OffsetDateTime,
+        ) -> Result<ReversalOutcome, StoreError> {
+            ($on_call)(self, "mark_legacy_row_reversed");
+            self.inner
+                .mark_legacy_row_reversed(creator, bundle_id, reversed_at)
                 .await
         }
         async fn skip_session_attempt(
@@ -4315,7 +4344,7 @@ macro_rules! impl_delegating_store {
         }
         async fn active_capture_claims(
             &self,
-        ) -> Result<Vec<(Correlation, SessionRecord)>, StoreError> {
+        ) -> Result<Vec<(Correlation, Option<SessionRecord>)>, StoreError> {
             ($on_call)(self, "active_capture_claims");
             self.inner.active_capture_claims().await
         }

@@ -10,7 +10,7 @@ use std::time::Duration;
 use time::OffsetDateTime;
 
 use crate::gate::{
-    CaptureOutcome, GateResults, ABANDONED_UNREADABLE_QUIET_WINDOW, CAPTURE_DEADLINE,
+    CaptureOutcome, Clock, GateResults, ABANDONED_UNREADABLE_QUIET_WINDOW, CAPTURE_DEADLINE,
     CAPTURE_LEASE, CAPTURE_READ_SETTLE, PAYPAL_APPROVAL_WINDOW,
 };
 use crate::paypal::{
@@ -234,7 +234,7 @@ pub async fn pull_session(
     ctx: PullContext,
     correlation: &Correlation,
     session: &SessionRecord,
-    now: OffsetDateTime,
+    clock: &dyn Clock,
 ) -> Pulled {
     let Some(kind) = ProcessorKind::parse(&session.processor) else {
         return Pulled::Unavailable;
@@ -246,7 +246,7 @@ pub async fn pull_session(
         },
         ProcessorKind::Paypal => match processors.paypal.as_ref() {
             Some(paypal) => {
-                pull_paypal_session(paypal, store, ctx, correlation, session, now).await
+                pull_paypal_session(paypal, store, ctx, correlation, session, clock).await
             }
             None => Pulled::Unavailable,
         },
@@ -368,6 +368,10 @@ pub async fn apply_session_pull(
                         tracing::error!(%error, "failed to mark session unresolved");
                     }
                 }
+                // C7b: an initial open -> unresolved transition arose from an
+                // unreadable/404 processor response, so report Unavailable to
+                // callers (webhook handlers return 503 and release dedupe).
+                return PullOutcome::Unavailable;
             }
             PullOutcome::Unpaid
         }
@@ -381,10 +385,10 @@ pub async fn pull_and_apply_session(
     ctx: PullContext,
     correlation: &Correlation,
     session: &SessionRecord,
-    now: OffsetDateTime,
+    clock: &dyn Clock,
 ) -> PullOutcome {
-    let pulled = pull_session(processors, store, ctx, correlation, session, now).await;
-    apply_session_pull(store, correlation, session, pulled, now).await
+    let pulled = pull_session(processors, store, ctx, correlation, session, clock).await;
+    apply_session_pull(store, correlation, session, pulled, clock.now()).await
 }
 
 async fn pull_stripe_session(
@@ -558,21 +562,32 @@ async fn pull_paypal_session(
     ctx: PullContext,
     correlation: &Correlation,
     session: &SessionRecord,
-    now: OffsetDateTime,
+    clock: &dyn Clock,
 ) -> Pulled {
     let order_id = session.session_id.as_str();
     let window_end = session
         .expires_at
         .saturating_add(ctx.paypal_approval_window.as_secs() as i64);
-    let past_window = now.unix_timestamp() >= window_end;
-    let past_window_plus_settle =
-        now.unix_timestamp() >= window_end.saturating_add(ctx.capture_read_settle.as_secs() as i64);
     let claimed_on_this = correlation.capture_claim.as_deref() == Some(order_id);
-    let lease_live = correlation.capture_lease_until.is_some_and(|u| u > now);
 
     let order = match paypal.retrieve_order(order_id).await {
         Ok(order) => order,
         Err(error) => {
+            let now = clock.now();
+            if !matches!(
+                session.status,
+                SessionStatus::Open | SessionStatus::Unresolved
+            ) {
+                tracing::warn!(
+                    %error,
+                    order_id,
+                    status = session.status.as_str(),
+                    "paypal order pull failed on non-open session"
+                );
+                return Pulled::Unavailable;
+            }
+            let past_window = now.unix_timestamp() >= window_end;
+            let lease_live = correlation.capture_lease_until.is_some_and(|u| u > now);
             if !past_window {
                 tracing::warn!(%error, order_id, "paypal order pull failed inside window");
                 return Pulled::Unavailable;
@@ -704,12 +719,15 @@ async fn pull_paypal_session(
         }
     };
 
+    let read_now = clock.now();
+    let past_window_plus_settle = read_now.unix_timestamp()
+        >= window_end.saturating_add(ctx.capture_read_settle.as_secs() as i64);
     let mark_rechecked = session.status == SessionStatus::Closed && past_window_plus_settle;
     if let Err(error) = store
         .mark_session_seen(
             "paypal",
             order_id,
-            observation_for_paypal_order(&order, mark_rechecked, now),
+            observation_for_paypal_order(&order, mark_rechecked, read_now),
         )
         .await
     {
@@ -723,12 +741,13 @@ async fn pull_paypal_session(
     }
 
     if order.status.as_deref() == Some("APPROVED") {
+        let claim_now = clock.now();
         match store
             .claim_capture(
                 &correlation.creator,
                 &correlation.bundle_id,
                 order_id,
-                now,
+                claim_now,
                 ctx.capture_lease,
                 ctx.paypal_approval_window,
             )
@@ -743,7 +762,7 @@ async fn pull_paypal_session(
                     order_id,
                     &claim.lease_token,
                     claim.capture_attempt,
-                    now,
+                    clock,
                 );
                 return match tokio::time::timeout(ctx.capture_deadline, attempt).await {
                     Ok(pulled) => pulled,
@@ -773,8 +792,12 @@ async fn pull_paypal_session(
         Ok(Some(pair)) => pair,
         _ => (correlation.clone(), session.clone()),
     };
+    let after_now = clock.now();
+    let past_window = after_now.unix_timestamp() >= window_end;
     let claimed_now = fresh_corr.capture_claim.as_deref() == Some(order_id);
-    let lease_live_now = fresh_corr.capture_lease_until.is_some_and(|u| u > now);
+    let lease_live_now = fresh_corr
+        .capture_lease_until
+        .is_some_and(|u| u > after_now);
 
     if claimed_now {
         if lease_live_now {
@@ -797,7 +820,7 @@ async fn pull_paypal_session(
                     &fresh_corr.bundle_id,
                     order_id,
                     false,
-                    now,
+                    clock.now(),
                 )
                 .await;
             return Pulled::Unpaid {
@@ -808,7 +831,7 @@ async fn pull_paypal_session(
         // Terminal rule (§4.6): only while `terminal_rule_enabled = true`.
         let settled_past_attempt = fresh_sess
             .capture_attempted_at
-            .is_some_and(|at| now >= at + ctx.capture_read_settle);
+            .is_some_and(|at| after_now >= at + ctx.capture_read_settle);
         if ctx.gate.terminal_rule_enabled && past_window && settled_past_attempt {
             let _ = store
                 .release_claim_outside_attempt(
@@ -816,7 +839,7 @@ async fn pull_paypal_session(
                     &fresh_corr.bundle_id,
                     order_id,
                     true,
-                    now,
+                    clock.now(),
                 )
                 .await;
         }
@@ -838,7 +861,7 @@ async fn pull_paypal_session(
     let settled_after_window = past_window
         && fresh_sess
             .capture_attempted_at
-            .is_none_or(|at| now >= at + ctx.capture_read_settle);
+            .is_none_or(|at| after_now >= at + ctx.capture_read_settle);
     let paid_elsewhere = !ctx.gate.paypal_auto_capture
         && fresh_corr
             .paid_session_id
@@ -861,7 +884,7 @@ async fn run_paypal_capture_attempt(
     order_id: &str,
     lease_token: &str,
     capture_attempt: i32,
-    now: OffsetDateTime,
+    clock: &dyn Clock,
 ) -> Pulled {
     let request_id = format!("cap-{order_id}-{capture_attempt}");
     let (outcome, known_capture_id, inline_order) =
@@ -884,7 +907,8 @@ async fn run_paypal_capture_attempt(
             }
         };
 
-    // Step 1: persist classified outcome before any Step 2 re-read.
+    // Step 1: persist classified outcome before any Step 2 re-read using fresh
+    // wall-clock time so expired leases are fenced off (§4.6).
     let _ = store
         .record_capture_outcome(
             &correlation.creator,
@@ -893,7 +917,7 @@ async fn run_paypal_capture_attempt(
             lease_token,
             outcome,
             known_capture_id.as_deref(),
-            now,
+            clock.now(),
         )
         .await;
 
@@ -911,7 +935,7 @@ async fn run_paypal_capture_attempt(
                 order_id,
                 lease_token,
                 false,
-                now,
+                clock.now(),
             )
             .await;
         return Pulled::Unavailable;
@@ -921,7 +945,7 @@ async fn run_paypal_capture_attempt(
         .mark_session_seen(
             "paypal",
             order_id,
-            observation_for_paypal_order(&re_order, false, now),
+            observation_for_paypal_order(&re_order, false, clock.now()),
         )
         .await;
 
@@ -936,7 +960,7 @@ async fn run_paypal_capture_attempt(
                 order_id,
                 lease_token,
                 false,
-                now,
+                clock.now(),
             )
             .await;
         return pulled;
@@ -964,7 +988,7 @@ async fn run_paypal_capture_attempt(
             order_id,
             lease_token,
             release_claim,
-            now,
+            clock.now(),
         )
         .await;
 
@@ -981,7 +1005,7 @@ pub async fn promote_if_still_paid(
     processors: &Processors,
     ctx: PullContext,
     correlation: &Correlation,
-    now: OffsetDateTime,
+    clock: &dyn Clock,
 ) -> bool {
     let Some(kind) = bound_processor(correlation) else {
         return false;
@@ -996,7 +1020,7 @@ pub async fn promote_if_still_paid(
     let Ok(Some((_, session))) = store.find_session(kind.as_str(), target_sid).await else {
         return false;
     };
-    match pull_and_apply_session(store, processors, ctx, correlation, &session, now).await {
+    match pull_and_apply_session(store, processors, ctx, correlation, &session, clock).await {
         PullOutcome::Paid {
             amount_matched: true,
         } => {
@@ -1005,7 +1029,7 @@ pub async fn promote_if_still_paid(
                     &correlation.creator,
                     &correlation.bundle_id,
                     target_sid,
-                    now,
+                    clock.now(),
                 )
                 .await
             {

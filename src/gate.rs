@@ -151,6 +151,16 @@ impl Clock for SystemClock {
     }
 }
 
+/// Fixed timestamp clock for deterministic callers that supply an explicit `now`.
+#[derive(Clone, Copy, Debug)]
+pub struct FixedClock(pub OffsetDateTime);
+
+impl Clock for FixedClock {
+    fn now(&self) -> OffsetDateTime {
+        self.0
+    }
+}
+
 /// Generates a fresh random 32-hex-character lease token for PayPal capture
 /// attempts (§4.6). Reads 16 bytes from `/dev/urandom` on Unix and falls back
 /// to hashed entropy if unavailable.

@@ -5,8 +5,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use time::OffsetDateTime;
-
 use crate::gate::Clock;
 use crate::store::CorrelationStore;
 use crate::verification::{
@@ -43,7 +41,7 @@ pub async fn run(
             ctx,
             settlement_delay,
             reversal_watch,
-            clock.now(),
+            clock.as_ref(),
         )
         .await;
     }
@@ -56,17 +54,17 @@ pub async fn tick(
     ctx: PullContext,
     settlement_delay: Duration,
     reversal_watch: ReversalWatch,
-    now: OffsetDateTime,
+    clock: &dyn Clock,
 ) {
-    step_1_adopt(store, now).await;
-    step_2_legacy_repair(store, processors, ctx, now).await;
-    step_3_open_sessions(store, processors, ctx, now).await;
-    step_4_paid_promotions(store, processors, ctx, settlement_delay, now).await;
-    step_5_watch_confirmed(store, processors, ctx, reversal_watch, now).await;
-    step_6_rechecks_and_alerts(store, processors, ctx, reversal_watch, now).await;
+    step_1_adopt(store, clock).await;
+    step_2_legacy_repair(store, processors, ctx, reversal_watch, clock).await;
+    step_3_open_sessions(store, processors, ctx, clock).await;
+    step_4_paid_promotions(store, processors, ctx, settlement_delay, clock).await;
+    step_5_watch_confirmed(store, processors, ctx, reversal_watch, clock).await;
+    step_6_rechecks_and_alerts(store, processors, ctx, reversal_watch, clock).await;
 }
 
-async fn step_1_adopt(store: &Arc<dyn CorrelationStore>, now: OffsetDateTime) {
+async fn step_1_adopt(store: &Arc<dyn CorrelationStore>, clock: &dyn Clock) {
     let unadopted = match store.unadopted_correlations(WORKER_BATCH_LIMIT).await {
         Ok(rows) => rows,
         Err(error) => {
@@ -75,7 +73,10 @@ async fn step_1_adopt(store: &Arc<dyn CorrelationStore>, now: OffsetDateTime) {
         }
     };
     for (creator, bundle_id) in unadopted {
-        if let Err(error) = store.adopt_current_session(&creator, &bundle_id, now).await {
+        if let Err(error) = store
+            .adopt_current_session(&creator, &bundle_id, clock.now())
+            .await
+        {
             tracing::error!(%error, creator, bundle_id, "poll worker failed to adopt session");
         }
     }
@@ -85,9 +86,14 @@ async fn step_2_legacy_repair(
     store: &Arc<dyn CorrelationStore>,
     processors: &Processors,
     ctx: PullContext,
-    now: OffsetDateTime,
+    reversal_watch: ReversalWatch,
+    clock: &dyn Clock,
 ) {
-    let legacy = match store.legacy_rows_awaiting_repair(WORKER_BATCH_LIMIT).await {
+    let warned_before = clock.now() - reversal_watch.recheck_interval;
+    let legacy = match store
+        .legacy_rows_awaiting_repair(warned_before, WORKER_BATCH_LIMIT)
+        .await
+    {
         Ok(rows) => rows,
         Err(error) => {
             tracing::error!(%error, "poll worker could not list legacy rows awaiting repair");
@@ -107,7 +113,8 @@ async fn step_2_legacy_repair(
         let mut repaired = false;
         let mut saw_unavailable = false;
         for session in &sessions {
-            let outcome = pull_and_apply_session(store, processors, ctx, &corr, session, now).await;
+            let outcome =
+                pull_and_apply_session(store, processors, ctx, &corr, session, clock).await;
             if outcome == PullOutcome::Unavailable {
                 saw_unavailable = true;
             }
@@ -120,7 +127,7 @@ async fn step_2_legacy_repair(
         }
         if !repaired && !saw_unavailable {
             if let Ok(true) = store
-                .mark_legacy_repair_warned(&corr.creator, &corr.bundle_id, now)
+                .mark_legacy_repair_warned(&corr.creator, &corr.bundle_id, clock.now())
                 .await
             {
                 tracing::warn!(
@@ -138,7 +145,7 @@ async fn step_3_open_sessions(
     store: &Arc<dyn CorrelationStore>,
     processors: &Processors,
     ctx: PullContext,
-    now: OffsetDateTime,
+    clock: &dyn Clock,
 ) {
     let open = match store.open_sessions(WORKER_BATCH_LIMIT).await {
         Ok(open) => open,
@@ -148,10 +155,10 @@ async fn step_3_open_sessions(
         }
     };
     for (corr, session) in open {
-        let _ = pull_and_apply_session(store, processors, ctx, &corr, &session, now).await;
+        let _ = pull_and_apply_session(store, processors, ctx, &corr, &session, clock).await;
         // Always advance rotation, even after an Unavailable pull (P4-5).
         if let Err(error) = store
-            .mark_session_polled(&session.processor, &session.session_id, now)
+            .mark_session_polled(&session.processor, &session.session_id, clock.now())
             .await
         {
             tracing::error!(
@@ -169,7 +176,7 @@ async fn step_4_paid_promotions(
     processors: &Processors,
     ctx: PullContext,
     settlement_delay: Duration,
-    now: OffsetDateTime,
+    clock: &dyn Clock,
 ) {
     let paid = match store.paid_correlations(WORKER_BATCH_LIMIT).await {
         Ok(rows) => rows,
@@ -192,7 +199,7 @@ async fn step_4_paid_promotions(
         let Ok(Some((_, session))) = store.find_session(kind.as_str(), target_sid).await else {
             continue;
         };
-        let outcome = pull_and_apply_session(store, processors, ctx, &corr, &session, now).await;
+        let outcome = pull_and_apply_session(store, processors, ctx, &corr, &session, clock).await;
         if !matches!(
             outcome,
             PullOutcome::Paid {
@@ -207,6 +214,7 @@ async fn step_4_paid_promotions(
         let Some(paid_sid) = refreshed.paid_session_id.as_deref() else {
             continue;
         };
+        let now = clock.now();
         if let Some(paid_at) = refreshed.paid_at {
             if now >= paid_at + settlement_delay {
                 match store
@@ -238,8 +246,9 @@ async fn step_5_watch_confirmed(
     processors: &Processors,
     ctx: PullContext,
     reversal_watch: ReversalWatch,
-    now: OffsetDateTime,
+    clock: &dyn Clock,
 ) {
+    let now = clock.now();
     let due = match store
         .confirmed_due_for_reversal_check(
             now - reversal_watch.window,
@@ -267,11 +276,11 @@ async fn step_5_watch_confirmed(
         let Ok(Some((_, session))) = store.find_session(kind.as_str(), target_sid).await else {
             continue;
         };
-        match pull_and_apply_session(store, processors, ctx, &corr, &session, now).await {
+        match pull_and_apply_session(store, processors, ctx, &corr, &session, clock).await {
             PullOutcome::Unavailable | PullOutcome::Reversed => {}
             PullOutcome::Paid { .. } | PullOutcome::Unpaid | PullOutcome::Duplicate => {
                 if let Err(error) = store
-                    .mark_reversal_checked(&corr.creator, &corr.bundle_id, now)
+                    .mark_reversal_checked(&corr.creator, &corr.bundle_id, clock.now())
                     .await
                 {
                     tracing::error!(%error, "poll worker failed to record a reversal check");
@@ -286,12 +295,15 @@ async fn step_6_rechecks_and_alerts(
     processors: &Processors,
     ctx: PullContext,
     reversal_watch: ReversalWatch,
-    now: OffsetDateTime,
+    clock: &dyn Clock,
 ) {
     // 6a. Operator-released capture claims (§4.6).
     if let Ok(entries) = store.unlogged_operator_releases(WORKER_BATCH_LIMIT).await {
         for entry in entries {
-            if let Ok(true) = store.mark_operator_audit_logged(entry.id, now).await {
+            if let Ok(true) = store
+                .mark_operator_audit_logged(entry.id, clock.now())
+                .await
+            {
                 tracing::warn!(
                     id = entry.id,
                     action = %entry.action,
@@ -310,7 +322,7 @@ async fn step_6_rechecks_and_alerts(
     // 6b. Stuck capture claims (§4.6).
     let settle_offset = ctx.paypal_approval_window + ctx.capture_read_settle;
     if let Ok(stuck) = store
-        .stuck_capture_claims(now, settle_offset, WORKER_BATCH_LIMIT)
+        .stuck_capture_claims(clock.now(), settle_offset, WORKER_BATCH_LIMIT)
         .await
     {
         for (corr, sess) in stuck {
@@ -327,33 +339,48 @@ async fn step_6_rechecks_and_alerts(
     }
 
     // 6c. Duplicate and OnReversedRow reversal watch (§4.6).
+    let now_6c = clock.now();
     if let Ok(dups) = store
         .duplicates_due_for_reversal_check(
-            now - reversal_watch.window,
-            now - reversal_watch.recheck_interval,
+            now_6c - reversal_watch.window,
+            now_6c - reversal_watch.recheck_interval,
             WORKER_BATCH_LIMIT,
         )
         .await
     {
         for (corr, sess) in dups {
-            match pull_and_apply_session(store, processors, ctx, &corr, &sess, now).await {
-                PullOutcome::Unavailable | PullOutcome::Reversed => {}
-                PullOutcome::Paid { .. } | PullOutcome::Duplicate | PullOutcome::Unpaid => {
+            match pull_and_apply_session(store, processors, ctx, &corr, &sess, clock).await {
+                PullOutcome::Reversed => {}
+                PullOutcome::Unavailable
+                | PullOutcome::Paid { .. }
+                | PullOutcome::Duplicate
+                | PullOutcome::Unpaid => {
+                    // Advance reversal_checked_at on Unavailable too so unreadable
+                    // duplicates back off for recheck_interval instead of starving
+                    // the 200-row batch.
                     let _ = store
-                        .mark_session_reversal_checked(&sess.processor, &sess.session_id, now)
+                        .mark_session_reversal_checked(
+                            &sess.processor,
+                            &sess.session_id,
+                            clock.now(),
+                        )
                         .await;
                 }
             }
         }
     }
 
+    let now_6c_alert = clock.now();
     if let Ok(expired) = store
-        .duplicates_past_watch_window_unalerted(now - reversal_watch.window, WORKER_BATCH_LIMIT)
+        .duplicates_past_watch_window_unalerted(
+            now_6c_alert - reversal_watch.window,
+            WORKER_BATCH_LIMIT,
+        )
         .await
     {
         for (corr, sess) in expired {
             if let Ok(true) = store
-                .mark_duplicate_watch_alerted(&sess.processor, &sess.session_id, now)
+                .mark_duplicate_watch_alerted(&sess.processor, &sess.session_id, clock.now())
                 .await
             {
                 tracing::error!(
@@ -370,35 +397,37 @@ async fn step_6_rechecks_and_alerts(
 
     // 6d. Unresolved sessions rechecked on the reversal-watch cadence (§4.1).
     if let Ok(unresolved) = store
-        .unresolved_due_for_recheck(now - reversal_watch.recheck_interval, WORKER_BATCH_LIMIT)
+        .unresolved_due_for_recheck(
+            clock.now() - reversal_watch.recheck_interval,
+            WORKER_BATCH_LIMIT,
+        )
         .await
     {
         for (corr, sess) in unresolved {
-            let _ = pull_and_apply_session(store, processors, ctx, &corr, &sess, now).await;
+            let _ = pull_and_apply_session(store, processors, ctx, &corr, &sess, clock).await;
             let _ = store
-                .mark_session_reversal_checked(&sess.processor, &sess.session_id, now)
+                .mark_session_reversal_checked(&sess.processor, &sess.session_id, clock.now())
                 .await;
         }
     }
 
     // 6e. Closed PayPal orders with a capture attempt (§4.1).
+    let now_6e = clock.now();
     if let Ok(closed_attempted) = store
         .closed_attempted_due_for_recheck(
-            now - reversal_watch.window,
-            now - reversal_watch.recheck_interval,
+            now_6e - reversal_watch.window,
+            now_6e - reversal_watch.recheck_interval,
             WORKER_BATCH_LIMIT,
         )
         .await
     {
         for (corr, sess) in closed_attempted {
-            match pull_and_apply_session(store, processors, ctx, &corr, &sess, now).await {
-                PullOutcome::Unavailable => {}
-                _ => {
-                    let _ = store
-                        .mark_session_reversal_checked(&sess.processor, &sess.session_id, now)
-                        .await;
-                }
-            }
+            let _ = pull_and_apply_session(store, processors, ctx, &corr, &sess, clock).await;
+            // Always advance reversal_checked_at so purged/unreadable closed orders
+            // rotate on the reversal-watch cadence instead of starving the batch.
+            let _ = store
+                .mark_session_reversal_checked(&sess.processor, &sess.session_id, clock.now())
+                .await;
         }
     }
 }

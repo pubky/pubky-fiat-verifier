@@ -56,7 +56,7 @@ not a second backend: one URL, all rails. Cutover is an operator env change
 | `POST /invoices` | `X-Paykit-Signature` (pinned Lock Server key; canonical-JSON strict body) | Fetch the content lock from the creator's homeserver (public Pubky read), parse the `paykit-payment` criterion, dispatch by `asset`. BTC → proxy. Fiat → persist correlation, `204`; a hosted checkout is minted eagerly when exactly one processor is configured (see processor selection below). Exact replay → `204` (idempotent). Same identity, different binding → `409`. |
 | `POST /transactions/status` | same | Unknown or BTC correlation → proxy (the real Paykit Server owns every BTC invoice, including all pre-cutover ones). Fiat → answered from local state, advanced **only** by verified API pulls. |
 | `POST /checkout-sessions` | possession of `{creator, bundle_id}` (bearer material), rate-limited | Body `{creator, bundle_id, processor?, return_origin?}`. Returns `{checkout_url, processor, expires_at}`. Idempotent; re-mints on the **same** processor if the session expired. `404` unknown/BTC, `409` once paid, when `processor` names a different processor than the correlation is bound to, or when `return_origin` differs from the bound origin, `400` unknown processor value (`invalid_request`) or an origin off the allowlist (`invalid_return_origin`), `503` when the named processor is not configured or its create response lacks the checkout URL or expiry (Stripe `url` or `expires_at`, PayPal approval link or `create_time`), `503` `busy` with `Retry-After: 1` when a checkout database call gets no slot, or no checkout pool connection, within `FIAT_CHECKOUT_LOOKUP_WAIT_MS`, or when a second expired processor replay arrives in one request, `429` when a mint finds the checkout rate budget empty. |
-| `POST /webhooks/stripe` | `Stripe-Signature` (HMAC over raw body, ±300s tolerance, deduped by event id) | A **hint, never a fact**: schedules an API pull. `checkout.session.completed` / `async_payment_succeeded` → pull the session. `charge.refunded` (object = the charge) / `charge.dispute.created` (object = the dispute, whose `charge` is pulled) → pull the charge, and only a corroborating pull marks the correlation reversed, in any state including `confirmed`. A transient failure (processor or database unavailable) answers `503` and releases the event id, so Stripe's retry is processed instead of deduplicated. |
+| `POST /webhooks/stripe` | `Stripe-Signature` (HMAC over raw body, ±300s tolerance, deduped by event id) | A **hint, never a fact**: schedules an API pull. `checkout.session.completed` / `async_payment_succeeded` / `async_payment_failed` → pull the session. `charge.refunded` (object = the charge) / `charge.dispute.created` (object = the dispute, whose `charge` is pulled) → pull the charge, and only a corroborating pull marks the correlation reversed, in any state including `confirmed`. A transient failure (processor or database unavailable) answers `503` and releases the event id, so Stripe's retry is processed instead of deduplicated. |
 | `POST /webhooks/paypal` | PayPal transmission headers, verified via `POST /v1/notifications/verify-webhook-signature` over the exact raw body (requires `PAYPAL_WEBHOOK_ID`); deduped by event id | Same hint-only and transient-failure rules. `CHECKOUT.ORDER.APPROVED` / `CHECKOUT.ORDER.COMPLETED` / `PAYMENT.CAPTURE.COMPLETED` / `PENDING` → pull the order. `PAYMENT.CAPTURE.REFUNDED` / `REVERSED` / `DENIED` → pull the capture; `CUSTOMER.DISPUTE.CREATED` → pull the dispute (`GET /v1/customer/disputes/{id}`); only a corroborating pull marks the correlation reversed. |
 | `GET /health` | none | DB + processor wiring status (`stripe_enabled`, `stripe_webhook_configured`, `paypal_enabled`, `paypal_webhook_configured`, `default_processor`). |
 
@@ -246,6 +246,7 @@ curl -s https://api.stripe.com/v1/webhook_endpoints \
   -d "url=https://<fiat-verifier-domain>/webhooks/stripe" \
   -d "enabled_events[]=checkout.session.completed" \
   -d "enabled_events[]=checkout.session.async_payment_succeeded" \
+  -d "enabled_events[]=checkout.session.async_payment_failed" \
   -d "enabled_events[]=charge.refunded" \
   -d "enabled_events[]=charge.dispute.created"
 # → response field "secret" is STRIPE_WEBHOOK_SECRET
@@ -268,6 +269,7 @@ curl -s https://api-m.sandbox.paypal.com/v1/notifications/webhooks \
   -d '{"url": "https://<fiat-verifier-domain>/webhooks/paypal",
        "event_types": [
          {"name": "CHECKOUT.ORDER.APPROVED"},
+         {"name": "CHECKOUT.ORDER.COMPLETED"},
          {"name": "PAYMENT.CAPTURE.COMPLETED"},
          {"name": "PAYMENT.CAPTURE.PENDING"},
          {"name": "PAYMENT.CAPTURE.DENIED"},
@@ -371,7 +373,10 @@ SELECT s.processor, s.session_id, s.creator, s.bundle_id,
 FROM checkout_sessions s
 JOIN correlations c USING (creator, bundle_id)
 WHERE s.status = 'paid'
-  AND (c.paid_session_id IS NULL OR c.paid_session_id <> s.session_id)
+  AND (
+    (c.paid_session_id IS NOT NULL AND s.session_id <> c.paid_session_id)
+    OR (c.state = 'reversed' AND c.paid_session_id IS NULL AND c.payment_intent IS NULL)
+  )
 ORDER BY s.paid_at ASC NULLS LAST;
 ```
 

@@ -842,3 +842,101 @@ async fn claim_probes_pass_against_mock_stripe_and_mock_paypal() {
     };
     assert!(!report.has_failures());
 }
+
+#[tokio::test]
+async fn worker_step_6e_rotates_reversal_checked_at_on_unavailable_closed_attempted_orders() {
+    let harness = paypal_harness(GateResults::COMPILED).await;
+    assert_eq!(harness.invoice("usd", BUNDLE).await.status().as_u16(), 204);
+    let t0 = harness.clock.now();
+    harness
+        .store
+        .claim_capture(
+            CREATOR,
+            BUNDLE,
+            "pporder_1",
+            t0,
+            crate::gate::CAPTURE_LEASE,
+            crate::gate::PAYPAL_APPROVAL_WINDOW,
+        )
+        .await
+        .unwrap();
+    harness.clock.advance(Duration::from_secs(120));
+    assert!(harness
+        .memory
+        .operator_release_claim(
+            CREATOR,
+            BUNDLE,
+            "pporder_1",
+            "ops",
+            "ev",
+            harness.clock.now()
+        )
+        .is_some());
+
+    // Advance past recheck_interval so the closed-attempted order is due for step 6e,
+    // and make GET /v2/checkout/orders/pporder_1 fail transiently.
+    harness
+        .clock
+        .advance(crate::http_tests::WATCH.recheck_interval + Duration::from_secs(60));
+    *harness.paypal_mock.orders_unavailable.lock().unwrap() = true;
+    let reads_before = harness.paypal_mock.order_reads.load(Ordering::SeqCst);
+    harness.tick(harness.clock.now()).await;
+    let reads_after_first = harness.paypal_mock.order_reads.load(Ordering::SeqCst);
+    assert_eq!(reads_after_first, reads_before + 1);
+
+    // 60 s later (< recheck_interval 3600 s): reversal_checked_at rotated even on Unavailable,
+    // so the order backs off instead of starving the 200-row step 6e batch.
+    harness.clock.advance(Duration::from_secs(60));
+    harness.tick(harness.clock.now()).await;
+    assert_eq!(
+        harness.paypal_mock.order_reads.load(Ordering::SeqCst),
+        reads_after_first,
+        "unreadable closed-attempted order must back off for recheck_interval"
+    );
+}
+
+#[tokio::test]
+async fn rollback_check_refuses_dangling_capture_claim_with_missing_session_row() {
+    use crate::store::CorrelationStore;
+    let Some((pg, _schema)) = crate::store::postgres_tests::isolated_store("rb_dangling").await
+    else {
+        return;
+    };
+    let now = time::OffsetDateTime::now_utc();
+    pg.insert_new(crate::store::NewCorrelation {
+        creator: CREATOR.to_owned(),
+        bundle_id: "RB_DANGLE".to_owned(),
+        lock_resource: format!("{CREATOR}/pub/locks.app/usd.json"),
+        reader: "reader".to_owned(),
+        asset: "USD".to_owned(),
+        amount_minor: 1999,
+    })
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE correlations SET capture_claim = 'pp_dangling_only', capture_claimed_at = $2 \
+         WHERE creator = $1 AND bundle_id = 'RB_DANGLE'",
+    )
+    .bind(CREATOR)
+    .bind(now)
+    .execute(pg.pool())
+    .await
+    .unwrap();
+
+    let harness = paypal_harness(GateResults::COMPILED).await;
+    let store: std::sync::Arc<dyn crate::store::CorrelationStore> = std::sync::Arc::new(pg);
+    let report = run_rollback_check(
+        &store,
+        harness.processors.paypal.as_deref(),
+        GateResults::COMPILED,
+        now,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !report.is_clean(),
+        "rollback check must fail closed when a dangling capture_claim has no ledger session row"
+    );
+    assert_eq!(report.active_claims.len(), 1);
+    assert_eq!(report.active_claims[0].session_id, "pp_dangling_only");
+}

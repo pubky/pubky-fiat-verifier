@@ -326,8 +326,11 @@ pub trait CorrelationStore: Send + Sync {
     async fn unadopted_correlations(&self, limit: i64)
         -> Result<Vec<(String, String)>, StoreError>;
 
-    async fn legacy_rows_awaiting_repair(&self, limit: i64)
-        -> Result<Vec<Correlation>, StoreError>;
+    async fn legacy_rows_awaiting_repair(
+        &self,
+        warned_before: OffsetDateTime,
+        limit: i64,
+    ) -> Result<Vec<Correlation>, StoreError>;
 
     async fn mark_legacy_repair_warned(
         &self,
@@ -335,6 +338,18 @@ pub trait CorrelationStore: Send + Sync {
         bundle_id: &str,
         at: OffsetDateTime,
     ) -> Result<bool, StoreError>;
+
+    /// Marks an unrepaired legacy correlation row (`paid_session_id IS NULL`)
+    /// reversed directly when none of its recorded ledger sessions carried the
+    /// payment reference (pre-upgrade row whose paying session was never
+    /// recorded in `checkout_sessions`). Never writes `payment_intent` onto an
+    /// unrelated `checkout_sessions` row.
+    async fn mark_legacy_row_reversed(
+        &self,
+        creator: &str,
+        bundle_id: &str,
+        reversed_at: OffsetDateTime,
+    ) -> Result<ReversalOutcome, StoreError>;
 
     async fn skip_session_attempt(
         &self,
@@ -574,7 +589,9 @@ pub trait CorrelationStore: Send + Sync {
         at: OffsetDateTime,
     ) -> Result<bool, StoreError>;
 
-    async fn active_capture_claims(&self) -> Result<Vec<(Correlation, SessionRecord)>, StoreError>;
+    async fn active_capture_claims(
+        &self,
+    ) -> Result<Vec<(Correlation, Option<SessionRecord>)>, StoreError>;
 
     async fn rollback_reconcile_scope(
         &self,

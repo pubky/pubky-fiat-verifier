@@ -128,7 +128,10 @@ INSERT INTO checkout_sessions (processor, session_id, creator, bundle_id, attemp
         return_origin, checkout_url, expires_at, status)
 SELECT processor, session_id, creator, bundle_id, session_attempt,
        return_origin, checkout_url, checkout_expires_at, 'open'
-FROM correlations WHERE session_id IS NOT NULL
+FROM correlations
+WHERE session_id IS NOT NULL
+  AND checkout_url IS NOT NULL
+  AND checkout_expires_at IS NOT NULL
 ON CONFLICT (processor, session_id) DO NOTHING;
 "#;
 
@@ -518,7 +521,7 @@ impl CorrelationStore for PostgresStore {
     ) -> Result<bool, StoreError> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         let locked = sqlx::query(
-            "SELECT state, processor, session_id, return_origin, session_attempt \
+            "SELECT state, processor, session_id, return_origin, session_attempt, reversal_seen_at \
              FROM correlations WHERE creator = $1 AND bundle_id = $2 FOR UPDATE",
         )
         .bind(creator)
@@ -534,8 +537,10 @@ impl CorrelationStore for PostgresStore {
         let prev_session_id: Option<String> = row.try_get("session_id").map_err(db_err)?;
         let prev_origin: Option<String> = row.try_get("return_origin").map_err(db_err)?;
         let prev_attempt: i32 = row.try_get("session_attempt").map_err(db_err)?;
+        let reversal_seen_at: Option<OffsetDateTime> =
+            row.try_get("reversal_seen_at").map_err(db_err)?;
 
-        let state_ok = state == "created";
+        let state_ok = state == "created" && reversal_seen_at.is_none();
         let attempt_ok = session_attempt > prev_attempt
             || (session_attempt == prev_attempt
                 && prev_session_id
@@ -708,6 +713,7 @@ impl CorrelationStore for PostgresStore {
 
     async fn legacy_rows_awaiting_repair(
         &self,
+        warned_before: OffsetDateTime,
         limit: i64,
     ) -> Result<Vec<Correlation>, StoreError> {
         let rows = sqlx::query(&format!(
@@ -715,8 +721,12 @@ impl CorrelationStore for PostgresStore {
              WHERE c.state IN ('paid', 'confirmed', 'reversed') \
                AND c.paid_session_id IS NULL \
                AND c.payment_intent IS NOT NULL \
-             ORDER BY c.created_at ASC LIMIT $1"
+               AND (c.legacy_repair_warned_at IS NULL OR c.legacy_repair_warned_at <= $1) \
+             ORDER BY (c.legacy_repair_warned_at IS NOT NULL) ASC, \
+                      c.legacy_repair_warned_at ASC NULLS FIRST, \
+                      c.created_at ASC LIMIT $2"
         ))
+        .bind(warned_before)
         .bind(limit)
         .fetch_all(&self.pool)
         .await
@@ -730,17 +740,117 @@ impl CorrelationStore for PostgresStore {
         bundle_id: &str,
         at: OffsetDateTime,
     ) -> Result<bool, StoreError> {
-        let res = sqlx::query(
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let existing = sqlx::query(
+            "SELECT legacy_repair_warned_at FROM correlations \
+             WHERE creator = $1 AND bundle_id = $2 FOR UPDATE",
+        )
+        .bind(creator)
+        .bind(bundle_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let Some(row) = existing else {
+            return Ok(false);
+        };
+        let was_null: bool = row
+            .try_get::<Option<OffsetDateTime>, _>("legacy_repair_warned_at")
+            .map_err(db_err)?
+            .is_none();
+        sqlx::query(
             "UPDATE correlations SET legacy_repair_warned_at = $3 \
-             WHERE creator = $1 AND bundle_id = $2 AND legacy_repair_warned_at IS NULL",
+             WHERE creator = $1 AND bundle_id = $2",
         )
         .bind(creator)
         .bind(bundle_id)
         .bind(at)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
-        Ok(res.rows_affected() == 1)
+        tx.commit().await.map_err(db_err)?;
+        Ok(was_null)
+    }
+
+    async fn mark_legacy_row_reversed(
+        &self,
+        creator: &str,
+        bundle_id: &str,
+        reversed_at: OffsetDateTime,
+    ) -> Result<ReversalOutcome, StoreError> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let locked = sqlx::query(
+            "SELECT state, paid_session_id FROM correlations \
+             WHERE creator = $1 AND bundle_id = $2 FOR UPDATE",
+        )
+        .bind(creator)
+        .bind(bundle_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let Some(row) = locked else {
+            return Ok(ReversalOutcome::Unchanged);
+        };
+        let state: String = row.try_get("state").map_err(db_err)?;
+        let paid_session_id: Option<String> = row.try_get("paid_session_id").map_err(db_err)?;
+        if paid_session_id.is_some() || state == "reversed" {
+            return Ok(ReversalOutcome::Unchanged);
+        }
+        let outcome = match state.as_str() {
+            "created" => {
+                sqlx::query(
+                    "UPDATE correlations \
+                     SET reversal_seen_at = COALESCE(reversal_seen_at, $3), updated_at = now() \
+                     WHERE creator = $1 AND bundle_id = $2",
+                )
+                .bind(creator)
+                .bind(bundle_id)
+                .bind(reversed_at)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+                ReversalOutcome::SessionOnly
+            }
+            "paid" => {
+                sqlx::query(
+                    "UPDATE correlations \
+                     SET state = 'reversed', \
+                         reversal_seen_at = COALESCE(reversal_seen_at, $3), \
+                         capture_claim = NULL, capture_claimed_at = NULL, \
+                         capture_lease_token = NULL, capture_lease_until = NULL, \
+                         updated_at = now() \
+                     WHERE creator = $1 AND bundle_id = $2",
+                )
+                .bind(creator)
+                .bind(bundle_id)
+                .bind(reversed_at)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+                ReversalOutcome::Reversed
+            }
+            "confirmed" => {
+                sqlx::query(
+                    "UPDATE correlations \
+                     SET state = 'reversed', \
+                         reversed_after_confirm = TRUE, \
+                         reversal_seen_at = COALESCE(reversal_seen_at, $3), \
+                         capture_claim = NULL, capture_claimed_at = NULL, \
+                         capture_lease_token = NULL, capture_lease_until = NULL, \
+                         updated_at = now() \
+                     WHERE creator = $1 AND bundle_id = $2",
+                )
+                .bind(creator)
+                .bind(bundle_id)
+                .bind(reversed_at)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+                ReversalOutcome::ReversedAfterConfirm
+            }
+            _ => ReversalOutcome::Unchanged,
+        };
+        tx.commit().await.map_err(db_err)?;
+        Ok(outcome)
     }
 
     async fn skip_session_attempt(
@@ -786,14 +896,21 @@ impl CorrelationStore for PostgresStore {
     ) -> Result<bool, StoreError> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         let locked = sqlx::query(
-            "SELECT 1 FROM correlations WHERE creator = $1 AND bundle_id = $2 FOR UPDATE",
+            "SELECT state, reversal_seen_at FROM correlations \
+             WHERE creator = $1 AND bundle_id = $2 FOR UPDATE",
         )
         .bind(creator)
         .bind(bundle_id)
         .fetch_optional(&mut *tx)
         .await
         .map_err(db_err)?;
-        if locked.is_none() {
+        let Some(row) = locked else {
+            return Ok(false);
+        };
+        let state: String = row.try_get("state").map_err(db_err)?;
+        let reversal_seen_at: Option<OffsetDateTime> =
+            row.try_get("reversal_seen_at").map_err(db_err)?;
+        if state != "created" || reversal_seen_at.is_some() {
             return Ok(false);
         }
         let res = sqlx::query(
@@ -1645,7 +1762,7 @@ impl CorrelationStore for PostgresStore {
              FROM checkout_sessions s \
              JOIN correlations c USING (creator, bundle_id) \
              LEFT JOIN checkout_sessions cur \
-               ON cur.processor = c.processor AND cur.session_id = c.session_id \
+               ON cur.processor = COALESCE(c.processor, 'stripe') AND cur.session_id = c.session_id \
              WHERE s.status = 'open' \
              ORDER BY s.last_polled_at ASC NULLS FIRST, s.minted_at ASC LIMIT $1"
         ))
@@ -1679,7 +1796,7 @@ impl CorrelationStore for PostgresStore {
         let rows = sqlx::query(&format!(
             "SELECT {CORR_SELECT} {CORR_FROM} \
              WHERE c.state = 'paid' AND c.session_id IS NOT NULL \
-             ORDER BY c.created_at ASC LIMIT $1"
+             ORDER BY c.amount_matched DESC, c.paid_at ASC NULLS LAST, c.created_at ASC LIMIT $1"
         ))
         .bind(limit)
         .fetch_all(&self.pool)
@@ -1715,7 +1832,7 @@ impl CorrelationStore for PostgresStore {
              FROM checkout_sessions s \
              JOIN correlations c USING (creator, bundle_id) \
              LEFT JOIN checkout_sessions cur \
-               ON cur.processor = c.processor AND cur.session_id = c.session_id \
+               ON cur.processor = COALESCE(c.processor, 'stripe') AND cur.session_id = c.session_id \
              WHERE s.payment_reference = $1 LIMIT 1"
         ))
         .bind(reference)
@@ -1750,7 +1867,7 @@ impl CorrelationStore for PostgresStore {
              FROM checkout_sessions s \
              JOIN correlations c USING (creator, bundle_id) \
              LEFT JOIN checkout_sessions cur \
-               ON cur.processor = c.processor AND cur.session_id = c.session_id \
+               ON cur.processor = COALESCE(c.processor, 'stripe') AND cur.session_id = c.session_id \
              WHERE s.processor = $1 AND s.session_id = $2 LIMIT 1"
         ))
         .bind(processor)
@@ -1836,7 +1953,7 @@ impl CorrelationStore for PostgresStore {
              FROM checkout_sessions s \
              JOIN correlations c USING (creator, bundle_id) \
              LEFT JOIN checkout_sessions cur \
-               ON cur.processor = c.processor AND cur.session_id = c.session_id \
+               ON cur.processor = COALESCE(c.processor, 'stripe') AND cur.session_id = c.session_id \
              WHERE s.status = 'paid' \
                AND ( \
                  (c.paid_session_id IS NOT NULL AND s.session_id <> c.paid_session_id) \
@@ -1865,7 +1982,7 @@ impl CorrelationStore for PostgresStore {
              FROM checkout_sessions s \
              JOIN correlations c USING (creator, bundle_id) \
              LEFT JOIN checkout_sessions cur \
-               ON cur.processor = c.processor AND cur.session_id = c.session_id \
+               ON cur.processor = COALESCE(c.processor, 'stripe') AND cur.session_id = c.session_id \
              WHERE s.status = 'paid' \
                AND ( \
                  (c.paid_session_id IS NOT NULL AND s.session_id <> c.paid_session_id) \
@@ -1931,7 +2048,7 @@ impl CorrelationStore for PostgresStore {
              FROM checkout_sessions s \
              JOIN correlations c USING (creator, bundle_id) \
              LEFT JOIN checkout_sessions cur \
-               ON cur.processor = c.processor AND cur.session_id = c.session_id \
+               ON cur.processor = COALESCE(c.processor, 'stripe') AND cur.session_id = c.session_id \
              WHERE s.status = 'unresolved' \
                AND (s.reversal_checked_at IS NULL OR s.reversal_checked_at <= $1) \
              ORDER BY s.reversal_checked_at ASC NULLS FIRST, s.minted_at ASC LIMIT $2"
@@ -1955,7 +2072,7 @@ impl CorrelationStore for PostgresStore {
              FROM checkout_sessions s \
              JOIN correlations c USING (creator, bundle_id) \
              LEFT JOIN checkout_sessions cur \
-               ON cur.processor = c.processor AND cur.session_id = c.session_id \
+               ON cur.processor = COALESCE(c.processor, 'stripe') AND cur.session_id = c.session_id \
              WHERE s.processor = 'paypal' AND s.status = 'closed' \
                AND s.capture_attempted_at IS NOT NULL \
                AND s.closed_at >= $1 \
@@ -1983,7 +2100,7 @@ impl CorrelationStore for PostgresStore {
              JOIN checkout_sessions s \
                ON s.processor = 'paypal' AND s.session_id = c.capture_claim \
              LEFT JOIN checkout_sessions cur \
-               ON cur.processor = c.processor AND cur.session_id = c.session_id \
+               ON cur.processor = COALESCE(c.processor, 'stripe') AND cur.session_id = c.session_id \
              WHERE c.capture_claim IS NOT NULL \
                AND s.expires_at + $1 < $2 \
              ORDER BY c.capture_claimed_at ASC NULLS FIRST LIMIT $3"
@@ -2046,21 +2163,33 @@ impl CorrelationStore for PostgresStore {
         Ok(res.rows_affected() == 1)
     }
 
-    async fn active_capture_claims(&self) -> Result<Vec<(Correlation, SessionRecord)>, StoreError> {
+    async fn active_capture_claims(
+        &self,
+    ) -> Result<Vec<(Correlation, Option<SessionRecord>)>, StoreError> {
         let rows = sqlx::query(&format!(
             "SELECT {CORR_SELECT}, {SESSION_SELECT_ALIASED} \
              FROM correlations c \
-             JOIN checkout_sessions s \
+             LEFT JOIN checkout_sessions s \
                ON s.processor = 'paypal' AND s.session_id = c.capture_claim \
              LEFT JOIN checkout_sessions cur \
-               ON cur.processor = c.processor AND cur.session_id = c.session_id \
+               ON cur.processor = COALESCE(c.processor, 'stripe') AND cur.session_id = c.session_id \
              WHERE c.capture_claim IS NOT NULL \
              ORDER BY c.creator, c.bundle_id"
         ))
         .fetch_all(&self.pool)
         .await
         .map_err(db_err)?;
-        rows.iter().map(row_to_pair).collect()
+        rows.iter()
+            .map(|r| {
+                let corr = row_to_correlation(r)?;
+                let sid: Option<String> = r.try_get("s_session_id").map_err(db_err)?;
+                let sess = match sid {
+                    Some(_) => Some(row_to_session(r, "s_")?),
+                    None => None,
+                };
+                Ok((corr, sess))
+            })
+            .collect()
     }
 
     async fn rollback_reconcile_scope(
@@ -2073,7 +2202,9 @@ impl CorrelationStore for PostgresStore {
                 AND s.capture_attempted_at IS NOT NULL \
                 AND s.capture_seen_at IS NULL \
                 AND s.rechecked_at IS NULL) \
-               OR (s.session_id IS DISTINCT FROM COALESCE(c.paid_session_id, c.session_id)) \
+               OR (c.paid_session_id IS NOT NULL AND s.session_id <> c.paid_session_id) \
+               OR (c.paid_session_id IS NULL \
+                   AND (c.state <> 'created' OR s.session_id IS DISTINCT FROM c.session_id)) \
              )"
         } else {
             "s.processor = 'paypal' \
@@ -2087,7 +2218,7 @@ impl CorrelationStore for PostgresStore {
              FROM checkout_sessions s \
              JOIN correlations c USING (creator, bundle_id) \
              LEFT JOIN checkout_sessions cur \
-               ON cur.processor = c.processor AND cur.session_id = c.session_id \
+               ON cur.processor = COALESCE(c.processor, 'stripe') AND cur.session_id = c.session_id \
              WHERE {predicate} \
              ORDER BY s.creator, s.bundle_id, s.session_id"
         ))
@@ -2108,7 +2239,7 @@ impl CorrelationStore for PostgresStore {
                  FROM checkout_sessions s \
                  JOIN correlations c USING (creator, bundle_id) \
                  LEFT JOIN checkout_sessions cur \
-                   ON cur.processor = c.processor AND cur.session_id = c.session_id \
+                   ON cur.processor = COALESCE(c.processor, 'stripe') AND cur.session_id = c.session_id \
                  WHERE s.processor = 'paypal' \
                    AND s.capture_seen_at IS NOT NULL \
                    AND s.session_id IS DISTINCT FROM c.paid_session_id \
@@ -2129,7 +2260,7 @@ impl CorrelationStore for PostgresStore {
                  FROM checkout_sessions s \
                  JOIN correlations c USING (creator, bundle_id) \
                  LEFT JOIN checkout_sessions cur \
-                   ON cur.processor = c.processor AND cur.session_id = c.session_id \
+                   ON cur.processor = COALESCE(c.processor, 'stripe') AND cur.session_id = c.session_id \
                  WHERE s.processor = 'paypal' \
                    AND s.capture_seen_at IS NOT NULL \
                    AND s.session_id IS DISTINCT FROM c.paid_session_id \
@@ -2164,7 +2295,7 @@ impl CorrelationStore for PostgresStore {
              FROM checkout_sessions s \
              JOIN correlations c USING (creator, bundle_id) \
              LEFT JOIN checkout_sessions cur \
-               ON cur.processor = c.processor AND cur.session_id = c.session_id \
+               ON cur.processor = COALESCE(c.processor, 'stripe') AND cur.session_id = c.session_id \
              WHERE s.status = 'paid' \
                AND ( \
                  (c.paid_session_id IS NOT NULL AND s.session_id <> c.paid_session_id) \

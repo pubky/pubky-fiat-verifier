@@ -1015,7 +1015,7 @@ mod tests {
             .unwrap();
             mem.legacy_mark_paid(CREATOR, "REPAIR_ME", true, Some("pi_rep"), now);
 
-            let candidates = mem.legacy_rows_awaiting_repair(200).await.unwrap();
+            let candidates = mem.legacy_rows_awaiting_repair(now, 200).await.unwrap();
             assert_eq!(candidates.len(), 1);
             assert_eq!(candidates[0].bundle_id, "REPAIR_ME");
             let no_payer = mem.legacy_no_payer_reversed_rows().await.unwrap();
@@ -1106,7 +1106,7 @@ mod tests {
             .await
             .unwrap();
 
-            let candidates = pg.legacy_rows_awaiting_repair(200).await.unwrap();
+            let candidates = pg.legacy_rows_awaiting_repair(now, 200).await.unwrap();
             assert_eq!(candidates.len(), 1);
             assert_eq!(candidates[0].bundle_id, "REPAIR_ME");
             assert_eq!(pg.legacy_no_payer_reversed_rows().await.unwrap().len(), 250);
@@ -1694,7 +1694,7 @@ RETURNING id;
         }
 
         // No-payer reversed row is excluded from repair candidates and listed in no-payer query.
-        let awaiting = pg.legacy_rows_awaiting_repair(50).await.unwrap();
+        let awaiting = pg.legacy_rows_awaiting_repair(now, 50).await.unwrap();
         let awaiting_ids: Vec<&str> = awaiting.iter().map(|c| c.bundle_id.as_str()).collect();
         assert!(awaiting_ids.contains(&"B_PAID"));
         assert!(awaiting_ids.contains(&"B_CONF"));
@@ -1896,5 +1896,821 @@ RETURNING id;
             ids(pg.rollback_precondition_query_a(g3, now).await.unwrap()),
             vec!["D", "Q", "R2", "R8", "X2", "X8"]
         );
+    }
+
+    async fn check_record_and_retire_refuse_after_reversal_seen(store: &dyn CorrelationStore) {
+        let now = OffsetDateTime::now_utc();
+        let exp = now.unix_timestamp() + 3600;
+        store.insert_new(new_corr("P1_1")).await.unwrap();
+        assert!(store
+            .record_session(
+                CREATOR,
+                "P1_1",
+                "stripe",
+                "cs_p1_1",
+                "https://s/1",
+                exp,
+                1,
+                None,
+                now,
+            )
+            .await
+            .unwrap());
+
+        // Session reversal on a `created` row sets `reversal_seen_at` while keeping state = Created.
+        let outcome = store
+            .mark_reversed(CREATOR, "P1_1", "stripe", "cs_p1_1", "pi_p1_1", now)
+            .await
+            .unwrap();
+        assert_eq!(outcome, ReversalOutcome::SessionOnly);
+        let row = store.get(CREATOR, "P1_1").await.unwrap().unwrap();
+        assert_eq!(row.state, CorrelationState::Created);
+        assert!(row.reversal_seen_at.is_some());
+
+        // Both record_session (attempt 2) and begin_retire must refuse once reversal_seen_at is set.
+        assert!(!store
+            .record_session(
+                CREATOR,
+                "P1_1",
+                "stripe",
+                "cs_p1_2",
+                "https://s/2",
+                exp + 60,
+                2,
+                None,
+                now,
+            )
+            .await
+            .unwrap());
+        assert!(store
+            .find_session("stripe", "cs_p1_2")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(!store
+            .begin_retire(CREATOR, "P1_1", "stripe", "cs_p1_1", now)
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn record_session_and_begin_retire_refuse_after_reversal_seen_on_memory_and_postgres() {
+        let mem = MemoryStore::default();
+        check_record_and_retire_refuse_after_reversal_seen(&mem).await;
+
+        let Some((pg, _schema)) = isolated_store("p1_1").await else {
+            return;
+        };
+        check_record_and_retire_refuse_after_reversal_seen(&pg).await;
+    }
+
+    #[tokio::test]
+    async fn mark_legacy_row_reversed_reverses_only_correlation_without_touching_sessions() {
+        let now = OffsetDateTime::now_utc();
+        let exp = now.unix_timestamp() + 3600;
+
+        // Memory
+        {
+            let mem = MemoryStore::default();
+            for (bundle, confirmed) in [("LEG_PAID", false), ("LEG_CONF", true)] {
+                mem.insert_new(new_corr(bundle)).await.unwrap();
+                mem.record_session(
+                    CREATOR,
+                    bundle,
+                    "stripe",
+                    &format!("cs_unrel_{bundle}"),
+                    "https://s/u",
+                    exp,
+                    1,
+                    None,
+                    now,
+                )
+                .await
+                .unwrap();
+                mem.legacy_mark_paid(CREATOR, bundle, true, Some("pi_gone"), now);
+                if confirmed {
+                    mem.legacy_mark_confirmed(CREATOR, bundle, now);
+                }
+                let out = mem
+                    .mark_legacy_row_reversed(CREATOR, bundle, now)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    out,
+                    if confirmed {
+                        ReversalOutcome::ReversedAfterConfirm
+                    } else {
+                        ReversalOutcome::Reversed
+                    }
+                );
+                assert_eq!(
+                    mem.mark_legacy_row_reversed(CREATOR, bundle, now)
+                        .await
+                        .unwrap(),
+                    ReversalOutcome::Unchanged
+                );
+                let row = mem.get(CREATOR, bundle).await.unwrap().unwrap();
+                assert_eq!(row.state, CorrelationState::Reversed);
+                assert!(row.paid_session_id.is_none());
+                let (_, sess) = mem
+                    .find_session("stripe", &format!("cs_unrel_{bundle}"))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(sess.status, SessionStatus::Open);
+                assert!(sess.payment_reference.is_none());
+            }
+        }
+
+        // Postgres
+        let Some((pg, _schema)) = isolated_store("p1_3_leg_rev").await else {
+            return;
+        };
+        for (bundle, confirmed) in [("LEG_PAID", false), ("LEG_CONF", true)] {
+            pg.insert_new(new_corr(bundle)).await.unwrap();
+            pg.record_session(
+                CREATOR,
+                bundle,
+                "stripe",
+                &format!("cs_unrel_{bundle}"),
+                "https://s/u",
+                exp,
+                1,
+                None,
+                now,
+            )
+            .await
+            .unwrap();
+            sqlx::query(
+                "UPDATE correlations SET state = $3, amount_matched = TRUE, \
+                 payment_intent = 'pi_gone', paid_at = $4, confirmed_at = $5 \
+                 WHERE creator = $1 AND bundle_id = $2",
+            )
+            .bind(CREATOR)
+            .bind(bundle)
+            .bind(if confirmed { "confirmed" } else { "paid" })
+            .bind(now)
+            .bind(confirmed.then_some(now))
+            .execute(pg.pool())
+            .await
+            .unwrap();
+
+            let out = pg
+                .mark_legacy_row_reversed(CREATOR, bundle, now)
+                .await
+                .unwrap();
+            assert_eq!(
+                out,
+                if confirmed {
+                    ReversalOutcome::ReversedAfterConfirm
+                } else {
+                    ReversalOutcome::Reversed
+                }
+            );
+            assert_eq!(
+                pg.mark_legacy_row_reversed(CREATOR, bundle, now)
+                    .await
+                    .unwrap(),
+                ReversalOutcome::Unchanged
+            );
+            let row = pg.get(CREATOR, bundle).await.unwrap().unwrap();
+            assert_eq!(row.state, CorrelationState::Reversed);
+            assert!(row.paid_session_id.is_none());
+            let (_, sess) = pg
+                .find_session("stripe", &format!("cs_unrel_{bundle}"))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(sess.status, SessionStatus::Open);
+            assert!(sess.payment_reference.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn rollback_reconcile_scope_includes_unfollowed_non_created_null_paid_session_rows() {
+        let now = OffsetDateTime::now_utc();
+        let exp = now.unix_timestamp() + 3600;
+        let gate = GateResults {
+            paypal_auto_capture: true,
+            ..GateResults::COMPILED
+        };
+
+        let ids = |rows: Vec<(crate::store::Correlation, crate::store::SessionRecord)>| {
+            let mut v: Vec<String> = rows.into_iter().map(|(_, s)| s.session_id).collect();
+            v.sort();
+            v
+        };
+
+        // Memory
+        {
+            let mem = MemoryStore::default();
+            // 1. Legacy reversed no-payer row with session_id = pp_rev (must be INCLUDED).
+            mem.insert_new(new_corr("B_REV")).await.unwrap();
+            mem.record_session(
+                CREATOR,
+                "B_REV",
+                "paypal",
+                "pp_rev",
+                "https://p/r",
+                exp,
+                1,
+                None,
+                now,
+            )
+            .await
+            .unwrap();
+            mem.legacy_mark_reversed(CREATOR, "B_REV", now);
+
+            // 2. Unrepaired legacy paid row with session_id = pp_unrep (must be INCLUDED).
+            mem.insert_new(new_corr("B_UNREP")).await.unwrap();
+            mem.record_session(
+                CREATOR,
+                "B_UNREP",
+                "paypal",
+                "pp_unrep",
+                "https://p/u",
+                exp,
+                1,
+                None,
+                now,
+            )
+            .await
+            .unwrap();
+            mem.legacy_mark_paid(CREATOR, "B_UNREP", true, Some("cap_old"), now);
+
+            // 3. Normal created row: superseded pp_old included, current pp_cur excluded.
+            mem.insert_new(new_corr("B_CRE")).await.unwrap();
+            mem.record_session(
+                CREATOR,
+                "B_CRE",
+                "paypal",
+                "pp_old",
+                "https://p/o",
+                exp,
+                1,
+                None,
+                now,
+            )
+            .await
+            .unwrap();
+            mem.record_session(
+                CREATOR,
+                "B_CRE",
+                "paypal",
+                "pp_cur",
+                "https://p/c",
+                exp,
+                2,
+                None,
+                now,
+            )
+            .await
+            .unwrap();
+
+            // 4. Normal paid row: superseded pp_dup included, paying pp_payer excluded.
+            mem.insert_new(new_corr("B_PAID")).await.unwrap();
+            mem.record_session(
+                CREATOR,
+                "B_PAID",
+                "paypal",
+                "pp_payer",
+                "https://p/p",
+                exp,
+                1,
+                None,
+                now,
+            )
+            .await
+            .unwrap();
+            mem.record_session(
+                CREATOR,
+                "B_PAID",
+                "paypal",
+                "pp_dup",
+                "https://p/d",
+                exp,
+                2,
+                None,
+                now,
+            )
+            .await
+            .unwrap();
+            mem.mark_session_paid(
+                CREATOR,
+                "B_PAID",
+                "paypal",
+                "pp_payer",
+                true,
+                Some("cap_p"),
+                now,
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(
+                ids(mem.rollback_reconcile_scope(gate).await.unwrap()),
+                vec!["pp_dup", "pp_old", "pp_rev", "pp_unrep"]
+            );
+        }
+
+        // Postgres
+        let Some((pg, _schema)) = isolated_store("p1_5_scope").await else {
+            return;
+        };
+        pg.insert_new(new_corr("B_REV")).await.unwrap();
+        pg.record_session(
+            CREATOR,
+            "B_REV",
+            "paypal",
+            "pp_rev",
+            "https://p/r",
+            exp,
+            1,
+            None,
+            now,
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE correlations SET state = 'reversed', reversed_at = $3 \
+             WHERE creator = $1 AND bundle_id = $2",
+        )
+        .bind(CREATOR)
+        .bind("B_REV")
+        .bind(now)
+        .execute(pg.pool())
+        .await
+        .unwrap();
+
+        pg.insert_new(new_corr("B_UNREP")).await.unwrap();
+        pg.record_session(
+            CREATOR,
+            "B_UNREP",
+            "paypal",
+            "pp_unrep",
+            "https://p/u",
+            exp,
+            1,
+            None,
+            now,
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE correlations SET state = 'paid', amount_matched = TRUE, \
+             payment_intent = 'cap_old', paid_at = $3 WHERE creator = $1 AND bundle_id = $2",
+        )
+        .bind(CREATOR)
+        .bind("B_UNREP")
+        .bind(now)
+        .execute(pg.pool())
+        .await
+        .unwrap();
+
+        pg.insert_new(new_corr("B_CRE")).await.unwrap();
+        pg.record_session(
+            CREATOR,
+            "B_CRE",
+            "paypal",
+            "pp_old",
+            "https://p/o",
+            exp,
+            1,
+            None,
+            now,
+        )
+        .await
+        .unwrap();
+        pg.record_session(
+            CREATOR,
+            "B_CRE",
+            "paypal",
+            "pp_cur",
+            "https://p/c",
+            exp,
+            2,
+            None,
+            now,
+        )
+        .await
+        .unwrap();
+
+        pg.insert_new(new_corr("B_PAID")).await.unwrap();
+        pg.record_session(
+            CREATOR,
+            "B_PAID",
+            "paypal",
+            "pp_payer",
+            "https://p/p",
+            exp,
+            1,
+            None,
+            now,
+        )
+        .await
+        .unwrap();
+        pg.record_session(
+            CREATOR,
+            "B_PAID",
+            "paypal",
+            "pp_dup",
+            "https://p/d",
+            exp,
+            2,
+            None,
+            now,
+        )
+        .await
+        .unwrap();
+        pg.mark_session_paid(
+            CREATOR,
+            "B_PAID",
+            "paypal",
+            "pp_payer",
+            true,
+            Some("cap_p"),
+            now,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            ids(pg.rollback_reconcile_scope(gate).await.unwrap()),
+            vec!["pp_dup", "pp_old", "pp_rev", "pp_unrep"]
+        );
+    }
+
+    #[tokio::test]
+    async fn worker_batch_queries_prioritize_unwarned_legacy_and_amount_matched_paid_rows() {
+        let t0 = OffsetDateTime::now_utc();
+        let exp = t0.unix_timestamp() + 3600;
+
+        // Memory
+        {
+            let mem = MemoryStore::default();
+            for i in 0..205 {
+                let b = format!("WARN_{i:03}");
+                mem.insert_new(new_corr(&b)).await.unwrap();
+                mem.record_session(
+                    CREATOR,
+                    &b,
+                    "stripe",
+                    &format!("cs_w_{i}"),
+                    "https://s/w",
+                    exp,
+                    1,
+                    None,
+                    t0,
+                )
+                .await
+                .unwrap();
+                mem.legacy_mark_paid(CREATOR, &b, true, Some(&format!("pi_w_{i}")), t0);
+                assert!(mem
+                    .mark_legacy_repair_warned(CREATOR, &b, t0)
+                    .await
+                    .unwrap());
+                assert!(!mem
+                    .mark_legacy_repair_warned(CREATOR, &b, t0 + time::Duration::seconds(10))
+                    .await
+                    .unwrap());
+            }
+            mem.insert_new(new_corr("UNWARNED_206")).await.unwrap();
+            mem.record_session(
+                CREATOR,
+                "UNWARNED_206",
+                "stripe",
+                "cs_u",
+                "https://s/u",
+                exp,
+                1,
+                None,
+                t0,
+            )
+            .await
+            .unwrap();
+            mem.legacy_mark_paid(CREATOR, "UNWARNED_206", true, Some("pi_u"), t0);
+
+            // Recently warned rows are held back; unwarned row #206 is selected immediately.
+            let batch = mem
+                .legacy_rows_awaiting_repair(t0 - time::Duration::seconds(60), 200)
+                .await
+                .unwrap();
+            assert_eq!(batch.len(), 1);
+            assert_eq!(batch[0].bundle_id, "UNWARNED_206");
+
+            // 205 underpaid rows do not starve a newer amount_matched=true row in paid_correlations.
+            let mem_paid = MemoryStore::default();
+            for i in 0..205 {
+                let b = format!("UNDER_{i:03}");
+                mem_paid.insert_new(new_corr(&b)).await.unwrap();
+                mem_paid
+                    .record_session(
+                        CREATOR,
+                        &b,
+                        "stripe",
+                        &format!("cs_up_{i}"),
+                        "https://s/up",
+                        exp,
+                        1,
+                        None,
+                        t0,
+                    )
+                    .await
+                    .unwrap();
+                mem_paid
+                    .mark_session_paid(
+                        CREATOR,
+                        &b,
+                        "stripe",
+                        &format!("cs_up_{i}"),
+                        false,
+                        Some(&format!("pi_up_{i}")),
+                        t0,
+                    )
+                    .await
+                    .unwrap();
+            }
+            mem_paid.insert_new(new_corr("VALID_206")).await.unwrap();
+            mem_paid
+                .record_session(
+                    CREATOR,
+                    "VALID_206",
+                    "stripe",
+                    "cs_v",
+                    "https://s/v",
+                    exp,
+                    1,
+                    None,
+                    t0,
+                )
+                .await
+                .unwrap();
+            mem_paid
+                .mark_session_paid(
+                    CREATOR,
+                    "VALID_206",
+                    "stripe",
+                    "cs_v",
+                    true,
+                    Some("pi_v"),
+                    t0 + time::Duration::seconds(60),
+                )
+                .await
+                .unwrap();
+
+            let paid = mem_paid.paid_correlations(200).await.unwrap();
+            assert_eq!(paid.len(), 200);
+            assert_eq!(paid[0].bundle_id, "VALID_206");
+        }
+
+        // Postgres
+        let Some((pg, _schema)) = isolated_store("p2_1_batch").await else {
+            return;
+        };
+        for i in 0..205 {
+            let b = format!("WARN_{i:03}");
+            pg.insert_new(new_corr(&b)).await.unwrap();
+            pg.record_session(
+                CREATOR,
+                &b,
+                "stripe",
+                &format!("cs_w_{i}"),
+                "https://s/w",
+                exp,
+                1,
+                None,
+                t0,
+            )
+            .await
+            .unwrap();
+            sqlx::query(
+                "UPDATE correlations SET state = 'paid', amount_matched = TRUE, \
+                 payment_intent = $3, paid_at = $4 WHERE creator = $1 AND bundle_id = $2",
+            )
+            .bind(CREATOR)
+            .bind(&b)
+            .bind(format!("pi_w_{i}"))
+            .bind(t0)
+            .execute(pg.pool())
+            .await
+            .unwrap();
+            assert!(pg.mark_legacy_repair_warned(CREATOR, &b, t0).await.unwrap());
+            assert!(!pg
+                .mark_legacy_repair_warned(CREATOR, &b, t0 + time::Duration::seconds(10))
+                .await
+                .unwrap());
+        }
+        pg.insert_new(new_corr("UNWARNED_206")).await.unwrap();
+        pg.record_session(
+            CREATOR,
+            "UNWARNED_206",
+            "stripe",
+            "cs_u",
+            "https://s/u",
+            exp,
+            1,
+            None,
+            t0,
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE correlations SET state = 'paid', amount_matched = TRUE, \
+             payment_intent = 'pi_u', paid_at = $3 WHERE creator = $1 AND bundle_id = $2",
+        )
+        .bind(CREATOR)
+        .bind("UNWARNED_206")
+        .bind(t0)
+        .execute(pg.pool())
+        .await
+        .unwrap();
+
+        let batch = pg
+            .legacy_rows_awaiting_repair(t0 - time::Duration::seconds(60), 200)
+            .await
+            .unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].bundle_id, "UNWARNED_206");
+
+        let Some((pg_paid, _schema2)) = isolated_store("p2_1_paid").await else {
+            return;
+        };
+        for i in 0..205 {
+            let b = format!("UNDER_{i:03}");
+            pg_paid.insert_new(new_corr(&b)).await.unwrap();
+            pg_paid
+                .record_session(
+                    CREATOR,
+                    &b,
+                    "stripe",
+                    &format!("cs_up_{i}"),
+                    "https://s/up",
+                    exp,
+                    1,
+                    None,
+                    t0,
+                )
+                .await
+                .unwrap();
+            pg_paid
+                .mark_session_paid(
+                    CREATOR,
+                    &b,
+                    "stripe",
+                    &format!("cs_up_{i}"),
+                    false,
+                    Some(&format!("pi_up_{i}")),
+                    t0,
+                )
+                .await
+                .unwrap();
+        }
+        pg_paid.insert_new(new_corr("VALID_206")).await.unwrap();
+        pg_paid
+            .record_session(
+                CREATOR,
+                "VALID_206",
+                "stripe",
+                "cs_v",
+                "https://s/v",
+                exp,
+                1,
+                None,
+                t0,
+            )
+            .await
+            .unwrap();
+        pg_paid
+            .mark_session_paid(
+                CREATOR,
+                "VALID_206",
+                "stripe",
+                "cs_v",
+                true,
+                Some("pi_v"),
+                t0 + time::Duration::seconds(60),
+            )
+            .await
+            .unwrap();
+
+        let paid = pg_paid.paid_correlations(200).await.unwrap();
+        assert_eq!(paid.len(), 200);
+        assert_eq!(paid[0].bundle_id, "VALID_206");
+    }
+
+    #[tokio::test]
+    async fn boot_backfill_skips_null_url_or_expiry_and_active_claims_detects_dangling_claim() {
+        let now = OffsetDateTime::now_utc();
+        let exp = now.unix_timestamp() + 3600;
+
+        // Memory: dangling capture_claim with missing checkout_sessions row is still surfaced.
+        {
+            let mem = MemoryStore::default();
+            mem.insert_new(new_corr("DANGLE_MEM")).await.unwrap();
+            mem.record_session(
+                CREATOR,
+                "DANGLE_MEM",
+                "paypal",
+                "pp_ok",
+                "https://p/ok",
+                exp,
+                1,
+                None,
+                now,
+            )
+            .await
+            .unwrap();
+            let _ = mem
+                .claim_capture(
+                    CREATOR,
+                    "DANGLE_MEM",
+                    "pp_ok",
+                    now,
+                    crate::gate::CAPTURE_LEASE,
+                    crate::gate::PAYPAL_APPROVAL_WINDOW,
+                )
+                .await
+                .unwrap();
+            let claims = mem.active_capture_claims().await.unwrap();
+            assert_eq!(claims.len(), 1);
+            assert!(claims[0].1.is_some());
+        }
+
+        let Ok(url) = std::env::var("FIAT_TEST_DATABASE_URL") else {
+            eprintln!("FIAT_TEST_DATABASE_URL unset: skipping Postgres boot/dangling-claim test");
+            return;
+        };
+        let nanos = now.unix_timestamp_nanos();
+        let schema = format!("test_p3_2_3_{}", (nanos & 0xffff_ffff) as u32);
+        let init = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await
+            .unwrap();
+        sqlx::query(&format!("CREATE SCHEMA \"{schema}\""))
+            .execute(&init)
+            .await
+            .unwrap();
+        sqlx::query(&format!(
+            "CREATE TABLE \"{schema}\".correlations ( \
+                creator TEXT NOT NULL, bundle_id TEXT NOT NULL, lock_resource TEXT NOT NULL, \
+                reader TEXT NOT NULL, asset TEXT NOT NULL, amount_minor BIGINT NOT NULL, \
+                processor TEXT, session_id TEXT, checkout_url TEXT, checkout_expires_at BIGINT, \
+                return_origin TEXT, session_attempt INTEGER NOT NULL DEFAULT 0, \
+                state TEXT NOT NULL, payment_intent TEXT, amount_matched BOOLEAN NOT NULL DEFAULT FALSE, \
+                created_at TIMESTAMPTZ NOT NULL DEFAULT now(), paid_at TIMESTAMPTZ, \
+                confirmed_at TIMESTAMPTZ, reversed_at TIMESTAMPTZ, \
+                reversed_after_confirm BOOLEAN NOT NULL DEFAULT FALSE, \
+                reversal_checked_at TIMESTAMPTZ, updated_at TIMESTAMPTZ NOT NULL DEFAULT now(), \
+                PRIMARY KEY (creator, bundle_id) \
+            )"
+        ))
+        .execute(&init)
+        .await
+        .unwrap();
+
+        // Corrupt legacy row: session_id non-null, checkout_url and checkout_expires_at NULL.
+        sqlx::query(&format!(
+            "INSERT INTO \"{schema}\".correlations \
+             (creator, bundle_id, lock_resource, reader, asset, amount_minor, processor, session_id, checkout_url, checkout_expires_at, session_attempt, state) \
+             VALUES ($1, 'B_NULL_URL', 'r', 'reader', 'USD', 1999, 'stripe', 'cs_corrupt', NULL, NULL, 1, 'created'), \
+                    ($1, 'B_VALID', 'r', 'reader', 'USD', 1999, 'stripe', 'cs_valid', 'https://s/ok', $2, 1, 'created')"
+        ))
+        .bind(CREATOR)
+        .bind(exp)
+        .execute(&init)
+        .await
+        .unwrap();
+
+        // P3-2: Boot SCHEMA backfill must succeed without aborting on NULL checkout_url / checkout_expires_at.
+        let pg = PostgresStore::connect_in_schema(&url, TEST_CHECKOUT_POOL, &schema)
+            .await
+            .expect("boot schema should skip rows with NULL url/expiry")
+            .main;
+        assert!(pg
+            .find_session("stripe", "cs_valid")
+            .await
+            .unwrap()
+            .is_some());
+        assert!(pg
+            .find_session("stripe", "cs_corrupt")
+            .await
+            .unwrap()
+            .is_none());
+
+        // P3-3: Dangling capture_claim (no matching checkout_sessions row) must still be reported by active_capture_claims.
+        sqlx::query(
+            "UPDATE correlations SET capture_claim = 'pp_missing_row', capture_claimed_at = $2 \
+             WHERE creator = $1 AND bundle_id = 'B_VALID'",
+        )
+        .bind(CREATOR)
+        .bind(now)
+        .execute(pg.pool())
+        .await
+        .unwrap();
+        let claims = pg.active_capture_claims().await.unwrap();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].0.capture_claim.as_deref(), Some("pp_missing_row"));
+        assert!(claims[0].1.is_none());
     }
 }

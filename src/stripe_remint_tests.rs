@@ -754,7 +754,7 @@ async fn stripe_completion_webhook_naming_a_closed_session_that_is_paid_records_
         harness.app.pull_ctx,
         &corr2,
         &sess2,
-        harness.clock.now(),
+        &harness.clock,
     ))
     .await;
     assert_eq!(
@@ -812,4 +812,228 @@ async fn stripe_refund_webhook_resolves_the_paying_session_through_the_ledger() 
             .status,
         SessionStatus::Reversed
     );
+}
+
+#[tokio::test]
+async fn stripe_retire_returns_409_without_minting_when_reversed_before_begin_retire() {
+    let harness = harness().await;
+    assert_eq!(harness.invoice("usd", BUNDLE).await.status().as_u16(), 204);
+    assert_eq!(harness.stripe_mock.creates.lock().unwrap().len(), 1);
+
+    // Park checkout right before begin_retire, inject a concurrent reversal on cs_test_1
+    // (setting reversal_seen_at on the Created row), then resume.
+    let (reached, resume) = harness.memory.pause_next_begin_retire();
+    let checkout_fut = harness.checkout_with_origin(BUNDLE, None, Some(ORIGIN_A));
+    let race_fut = async {
+        reached.await.unwrap();
+        harness
+            .store
+            .mark_reversed(
+                CREATOR,
+                BUNDLE,
+                "stripe",
+                "cs_test_1",
+                "pi_cs_test_1",
+                harness.clock.now(),
+            )
+            .await
+            .unwrap();
+        resume.send(()).unwrap();
+    };
+    let (resp, ()) = tokio::join!(checkout_fut, race_fut);
+    assert_eq!(
+        resp.status().as_u16(),
+        409,
+        "retire_stripe_session must refuse replacement with 409 when begin_retire returns false after reversal"
+    );
+    assert_eq!(
+        harness.stripe_mock.creates.lock().unwrap().len(),
+        1,
+        "must not mint a second Stripe session after reversal_seen_at is set"
+    );
+}
+
+#[tokio::test]
+async fn checkout_session_fails_closed_503_on_adopt_error_or_corrupt_ledgerless_row() {
+    let harness = build_harness(HarnessOptions {
+        with_paypal: true,
+        ..HarnessOptions::default()
+    })
+    .await;
+
+    // Case A: adopt_current_session returns StoreError -> must answer 503 and mint nothing.
+    assert_eq!(
+        harness.invoice("usd", "ADOPTERR").await.status().as_u16(),
+        204
+    );
+    let exp = harness.clock.now().unix_timestamp() + 3600;
+    harness.memory.set_legacy_session_without_ledger(
+        CREATOR,
+        "ADOPTERR",
+        Some("stripe"),
+        "cs_legacy_err",
+        "https://checkout.stripe.test/c/pay/cs_legacy_err",
+        exp,
+        1,
+        None,
+    );
+    harness.memory.fail_next_adopt();
+    let resp = harness.checkout("ADOPTERR", Some("stripe")).await;
+    assert_eq!(resp.status().as_u16(), 503);
+    assert_eq!(
+        harness.stripe_mock.creates.lock().unwrap().len(),
+        0,
+        "must not mint a replacement Stripe session when adopt_current_session fails"
+    );
+
+    // Case B: corrupt legacy row with session_id non-null but NULL url/expiry ->
+    // adopt_current_session leaves session_status = None -> must fail closed 503.
+    assert_eq!(
+        harness.invoice("usd", "CORRUPTLEG").await.status().as_u16(),
+        204
+    );
+    harness
+        .memory
+        .set_corrupt_legacy_session_without_url(CREATOR, "CORRUPTLEG", "cs_corrupt_1");
+    let resp2 = harness.checkout("CORRUPTLEG", Some("stripe")).await;
+    assert_eq!(resp2.status().as_u16(), 503);
+    assert_eq!(harness.stripe_mock.creates.lock().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn stripe_legacy_reversal_webhook_on_inflight_race_attributes_only_true_payer_and_preserves_duplicate(
+) {
+    let harness = harness().await;
+    assert_eq!(harness.invoice("usd", BUNDLE).await.status().as_u16(), 204);
+    // Mint a second session cs_test_2 so correlations.session_id = cs_test_2 while
+    // cs_test_1 is also in checkout_sessions.
+    expire_eager_session(&harness, "stripe").await;
+    let r2 = harness
+        .checkout_with_origin(BUNDLE, None, Some(ORIGIN_A))
+        .await;
+    assert_eq!(r2.status().as_u16(), 200);
+    assert_eq!(
+        harness
+            .store
+            .get(CREATOR, BUNDLE)
+            .await
+            .unwrap()
+            .unwrap()
+            .session_id
+            .as_deref(),
+        Some("cs_test_2")
+    );
+
+    // Both cs_test_1 (pi_cs_test_1, now refunded) and cs_test_2 (pi_cs_test_2, still paid!)
+    // were paid in Stripe. Pre-ledger code wrote payment_intent = pi_cs_test_1, paid_session_id = NULL,
+    // state = Confirmed while session_id stayed cs_test_2.
+    harness.stripe_mock.set_payment_status("cs_test_1", "paid");
+    harness.stripe_mock.refund("cs_test_1", 1999);
+    harness.stripe_mock.set_payment_status("cs_test_2", "paid");
+    let now = harness.clock.now();
+    harness
+        .memory
+        .legacy_mark_paid(CREATOR, BUNDLE, true, Some("pi_cs_test_1"), now);
+    harness.memory.legacy_mark_confirmed(CREATOR, BUNDLE, now);
+
+    // Deliver charge.refunded for pi_cs_test_1 BEFORE worker repair runs.
+    let wh = harness
+        .send_webhook(&json!({
+            "id": "evt_leg_race_ref_1",
+            "type": "charge.refunded",
+            "data": {"object": {"id": "ch_cs_test_1", "payment_intent": "pi_cs_test_1"}}
+        }))
+        .await;
+    assert_eq!(wh.status().as_u16(), 200);
+
+    // True payer cs_test_1 was repaired & reversed; cs_test_2 keeps pi_cs_test_2 as Paid duplicate!
+    let row = harness.store.get(CREATOR, BUNDLE).await.unwrap().unwrap();
+    assert_eq!(row.state, CorrelationState::Reversed);
+    assert_eq!(row.paid_session_id.as_deref(), Some("cs_test_1"));
+    assert!(harness.memory.meta(CREATOR, BUNDLE).reversed_after_confirm);
+
+    let (_, s1) = harness
+        .store
+        .find_session("stripe", "cs_test_1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(s1.status, SessionStatus::Reversed);
+    assert_eq!(s1.payment_reference.as_deref(), Some("pi_cs_test_1"));
+
+    let (_, s2) = harness
+        .store
+        .find_session("stripe", "cs_test_2")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(s2.status, SessionStatus::Paid);
+    assert_eq!(s2.payment_reference.as_deref(), Some("pi_cs_test_2"));
+
+    let dups = harness
+        .store
+        .unrefunded_duplicates_and_no_payer()
+        .await
+        .unwrap();
+    assert_eq!(dups.len(), 1);
+    assert_eq!(dups[0].1.session_id, "cs_test_2");
+}
+
+#[tokio::test]
+async fn stripe_webhook_adopt_db_error_returns_503_and_releases_dedupe() {
+    let harness = build_harness(HarnessOptions {
+        with_paypal: true,
+        ..HarnessOptions::default()
+    })
+    .await;
+    assert_eq!(harness.invoice("usd", BUNDLE).await.status().as_u16(), 204);
+    let exp = harness.clock.now().unix_timestamp() + 3600;
+    harness.memory.set_legacy_session_without_ledger(
+        CREATOR,
+        BUNDLE,
+        Some("stripe"),
+        "cs_wh_leg",
+        "https://checkout.stripe.test/c/pay/cs_wh_leg",
+        exp,
+        1,
+        None,
+    );
+    harness.stripe_mock.sessions.lock().unwrap().insert(
+        "cs_wh_leg".into(),
+        json!({
+            "id": "cs_wh_leg",
+            "status": "complete",
+            "payment_status": "paid",
+            "payment_intent": "pi_wh_leg",
+            "amount_total": 1999,
+            "currency": "usd",
+            "expires_at": exp,
+            "url": "https://checkout.stripe.test/c/pay/cs_wh_leg"
+        }),
+    );
+    harness.stripe_mock.set_payment_status("cs_wh_leg", "paid");
+
+    harness.memory.fail_next_adopt();
+    let event = json!({
+        "id": "evt_adopt_fail_1",
+        "type": "checkout.session.completed",
+        "data": {"object": {
+            "id": "cs_wh_leg",
+            "client_reference_id": format!("{CREATOR}_{BUNDLE}")
+        }}
+    });
+    let first = harness.send_webhook(&event).await;
+    assert_eq!(
+        first.status().as_u16(),
+        503,
+        "DB error in adopt_current_session must answer 503 and release webhook dedupe"
+    );
+    assert_eq!(harness.state(BUNDLE).await, CorrelationState::Created);
+
+    // Retry with the exact same event id must NOT be deduplicated and must now process!
+    let retry = harness.send_webhook(&event).await;
+    assert_eq!(retry.status().as_u16(), 200);
+    let body: Value = retry.json().await.unwrap();
+    assert!(body.get("duplicate").is_none());
+    assert_eq!(harness.state(BUNDLE).await, CorrelationState::Paid);
 }
