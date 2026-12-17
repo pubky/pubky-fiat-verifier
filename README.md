@@ -201,12 +201,15 @@ new-checkout churn can starve older active `created` checkouts. Aged `created` c
 past their 24-hour post-expiry grace window (or 48 hours for legacy rows lacking
 `checkout_expires_at`) leave the active budget and move to a bounded 10-row-per-tick
 reconciliation tail (12-hour cadence up to a 30-day final horizon) until the processor
-affirmatively confirms a terminal non-payable state (such as an expired Stripe session or
-a voided or terminally declined PayPal order) after the grace cutoff. Non-terminal open
-or pending payments (async Stripe sessions, pending Stripe charges, pending PayPal
-captures, or PayPal orders awaiting payer action) stay in the 12-hour tail through the
-30-day horizon; unverified rows crossing the 30-day horizon are atomically marked in
-bounded batches for a single `ALERT` attempt per session. Confirmed rows are checked in
+affirmatively confirms a non-payable state after the grace cutoff (an expired Stripe
+session with no payment, a failed charge on a closed Stripe session, a voided or
+terminally declined PayPal order, or an unapproved PayPal `CREATED`/`SAVED`/
+`PAYER_ACTION_REQUIRED` order with no captures, since PayPal does not auto-void
+abandoned orders after their 3-hour approval window). Still-pending payments (async
+Stripe sessions, pending Stripe charges, pending PayPal captures, `APPROVED` PayPal
+orders failing capture, or unknown/unavailable processor responses) stay in the 12-hour
+tail through the 30-day horizon; unverified rows crossing the 30-day horizon are
+atomically marked in bounded batches for a single `ALERT` attempt per session. Confirmed rows are checked in
 batches of up to 50 per tick (40
 scheduled / 10 due-retry split with spillover) with exponential retry backoff on
 `Unavailable` processor responses.

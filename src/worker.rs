@@ -25,7 +25,7 @@ use time::OffsetDateTime;
 use crate::store::{
     Correlation, CorrelationState, CorrelationStore, OpenPollWindow, REVERSAL_CHECK_BATCH_LIMIT,
 };
-use crate::verification::{pull_and_apply, Processors, PullOutcome};
+use crate::verification::{pull_and_apply, Processors, PullOutcome, UnpaidState};
 
 /// Grace period after `checkout_expires_at` during which an unpaid `created`
 /// checkout stays in the active slow-poll pool (covers late async settlement
@@ -175,6 +175,7 @@ async fn process_open_row(
     correlation: &Correlation,
     settlement_delay: Duration,
     now: OffsetDateTime,
+    aged_post_grace: bool,
 ) -> PullOutcome {
     let outcome = pull_and_apply(store, processors, correlation, now).await;
     let mut still_open = true;
@@ -230,12 +231,16 @@ async fn process_open_row(
         PullOutcome::Paid {
             amount_matched: false,
         }
-        | PullOutcome::Unpaid { .. }
+        | PullOutcome::Unpaid(_)
         | PullOutcome::Unavailable => {}
     }
     if still_open {
         if let Some(session_id) = correlation.session_id.as_deref() {
-            let verified_unpaid = matches!(outcome, PullOutcome::Unpaid { terminal: true });
+            let verified_unpaid = match outcome {
+                PullOutcome::Unpaid(UnpaidState::Terminal) => true,
+                PullOutcome::Unpaid(UnpaidState::Unapproved) => aged_post_grace,
+                _ => false,
+            };
             if let Err(error) = store
                 .mark_open_polled(
                     &correlation.creator,
@@ -267,7 +272,15 @@ async fn poll_open(
     {
         Ok(open) => {
             for correlation in open {
-                process_open_row(store, processors, &correlation, settlement_delay, now).await;
+                process_open_row(
+                    store,
+                    processors,
+                    &correlation,
+                    settlement_delay,
+                    now,
+                    false,
+                )
+                .await;
             }
         }
         Err(error) => {
@@ -279,7 +292,8 @@ async fn poll_open(
         Ok(aged) => {
             for correlation in aged {
                 let _ =
-                    process_open_row(store, processors, &correlation, settlement_delay, now).await;
+                    process_open_row(store, processors, &correlation, settlement_delay, now, true)
+                        .await;
             }
         }
         Err(error) => {
@@ -371,7 +385,7 @@ async fn watch_confirmed(
             }
             // The row left `confirmed`; nothing left to watch.
             PullOutcome::Reversed => {}
-            PullOutcome::Paid { .. } | PullOutcome::Unpaid { .. } => {
+            PullOutcome::Paid { .. } | PullOutcome::Unpaid(_) => {
                 if let Err(error) = store
                     .mark_reversal_checked(&correlation.creator, &correlation.bundle_id, now)
                     .await

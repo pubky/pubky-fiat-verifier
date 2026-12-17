@@ -338,6 +338,8 @@ struct MockPaypal {
     counter: Arc<Mutex<u32>>,
     /// Incremented when a create-order call ARRIVES (before any gate).
     create_calls: Arc<std::sync::atomic::AtomicUsize>,
+    /// Order ids requested via `GET /v2/checkout/orders/:id`.
+    get_order_calls: Arc<Mutex<Vec<String>>>,
     /// One-shot gate: when armed, the next create-order call blocks until
     /// the test releases it (deterministic race windows, no sleeps).
     create_gate: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
@@ -523,6 +525,7 @@ async fn mock_paypal_get_order(
     State(mock): State<MockPaypal>,
     Path(id): Path<String>,
 ) -> axum::response::Response {
+    mock.get_order_calls.lock().unwrap().push(id.clone());
     match mock.orders.lock().unwrap().get(&id) {
         Some(order) => Json(order.clone()).into_response(),
         None => (
@@ -3189,7 +3192,8 @@ async fn worker_keeps_pending_paypal_capture_and_payer_action_until_settled_and_
         .checkout_expires_at
         .unwrap();
 
-    // Order 2: PayPal PAYER_ACTION_REQUIRED (non-terminal).
+    // Order 2: PayPal PAYER_ACTION_REQUIRED with no captures stays unretired
+    // during the active/grace window, then retires once the grace cutoff passes.
     assert_eq!(
         harness
             .invoice("usd", "PAYERACTION")
@@ -3225,6 +3229,17 @@ async fn worker_keeps_pending_paypal_capture_and_payer_action_until_settled_and_
 
     let grace_end = OffsetDateTime::from_unix_timestamp(expires_at).unwrap()
         + crate::worker::OPEN_CHECKOUT_EXPIRED_GRACE;
+    let before_grace = grace_end - Duration::from_secs(60);
+    harness.tick(before_grace).await;
+    assert_eq!(
+        harness
+            .memory
+            .meta(CREATOR, "PAYERACTION")
+            .unpaid_verified_at,
+        None,
+        "PayPal PAYER_ACTION_REQUIRED must not retire before the grace cutoff"
+    );
+
     let first_post_grace = grace_end + Duration::from_secs(60);
 
     harness.tick(first_post_grace).await;
@@ -3239,8 +3254,8 @@ async fn worker_keeps_pending_paypal_capture_and_payer_action_until_settled_and_
             .memory
             .meta(CREATOR, "PAYERACTION")
             .unpaid_verified_at,
-        None,
-        "PayPal PAYER_ACTION_REQUIRED must not retire as verified unpaid"
+        Some(first_post_grace),
+        "capture-free PayPal PAYER_ACTION_REQUIRED must retire after the grace cutoff"
     );
     assert_eq!(
         harness
@@ -3261,6 +3276,144 @@ async fn worker_keeps_pending_paypal_capture_and_payer_action_until_settled_and_
     assert_eq!(harness.state(BUNDLE).await, CorrelationState::Paid);
     harness.tick(settled_tick + harness.settlement_delay).await;
     assert_eq!(harness.state(BUNDLE).await, CorrelationState::Confirmed);
+}
+
+#[tokio::test]
+async fn worker_retires_abandoned_paypal_orders_after_grace_without_horizon_alert() {
+    let harness = harness_paypal_only(Duration::from_secs(300)).await;
+
+    for bundle in [
+        "PPCREATED",
+        "PPPAYERACT",
+        "PPSAVED",
+        "PPLEGACY",
+        "PPPENDING",
+        "PPUNAVAIL",
+        "PPUNKNOWN",
+        "PPWITHCAP",
+    ] {
+        assert_eq!(harness.invoice("usd", bundle).await.status().as_u16(), 204);
+    }
+
+    let expires_at = harness
+        .store
+        .get(CREATOR, "PPCREATED")
+        .await
+        .unwrap()
+        .unwrap()
+        .checkout_expires_at
+        .unwrap();
+    let grace_end = OffsetDateTime::from_unix_timestamp(expires_at).unwrap()
+        + crate::worker::OPEN_CHECKOUT_EXPIRED_GRACE;
+
+    // Configure order statuses:
+    // pporder_1: CREATED (default), no captures
+    // pporder_2: PAYER_ACTION_REQUIRED, no captures
+    // pporder_3: SAVED, no captures
+    // pporder_4: PAYER_ACTION_REQUIRED, no captures, legacy row without expiry
+    // pporder_5: COMPLETED with PENDING capture
+    // pporder_6: removed from PayPal -> 404 -> Unavailable
+    // pporder_7: unrecognized status, no captures
+    // pporder_8: PAYER_ACTION_REQUIRED carrying a PENDING capture (fail-safe)
+    harness.paypal_mock.complete("pporder_5");
+    harness
+        .paypal_mock
+        .set_capture_status("pporder_5", "PENDING");
+    harness.paypal_mock.complete("pporder_8");
+    harness
+        .paypal_mock
+        .set_capture_status("pporder_8", "PENDING");
+    {
+        let mut orders = harness.paypal_mock.orders.lock().unwrap();
+        orders.get_mut("pporder_2").unwrap()["status"] = json!("PAYER_ACTION_REQUIRED");
+        orders.get_mut("pporder_3").unwrap()["status"] = json!("SAVED");
+        orders.get_mut("pporder_4").unwrap()["status"] = json!("PAYER_ACTION_REQUIRED");
+        orders.remove("pporder_6");
+        orders.get_mut("pporder_7").unwrap()["status"] = json!("UNEXPECTED_STATUS");
+        orders.get_mut("pporder_8").unwrap()["status"] = json!("PAYER_ACTION_REQUIRED");
+    }
+    harness.memory.set_legacy_row_without_expiry(
+        CREATOR,
+        "PPLEGACY",
+        grace_end - crate::worker::LEGACY_OPEN_MAX_AGE,
+    );
+
+    // Before the grace cutoff, active capture-free unapproved orders stay open.
+    let before_grace = grace_end - Duration::from_secs(60);
+    harness.tick(before_grace).await;
+    for bundle in ["PPCREATED", "PPPAYERACT", "PPSAVED", "PPLEGACY"] {
+        assert_eq!(
+            harness.memory.meta(CREATOR, bundle).unpaid_verified_at,
+            None,
+            "{bundle} must not retire before the grace cutoff"
+        );
+    }
+
+    // First post-grace tick retires capture-free abandoned PayPal orders while
+    // keeping pending captures, unavailable orders, unknown statuses, and
+    // unexpected captures in the 30-day reconciliation tail.
+    let first_post_grace = grace_end + Duration::from_secs(60);
+    harness.tick(first_post_grace).await;
+    for bundle in ["PPCREATED", "PPPAYERACT", "PPSAVED", "PPLEGACY"] {
+        assert_eq!(
+            harness.memory.meta(CREATOR, bundle).unpaid_verified_at,
+            Some(first_post_grace),
+            "{bundle} must retire as verified unpaid after the grace cutoff"
+        );
+    }
+    for bundle in ["PPPENDING", "PPUNAVAIL", "PPUNKNOWN", "PPWITHCAP"] {
+        assert_eq!(
+            harness.memory.meta(CREATOR, bundle).unpaid_verified_at,
+            None,
+            "{bundle} must remain unverified in the aged reconciliation tail"
+        );
+    }
+
+    // Simulate PayPal later purging old unapproved orders (404) after retirement.
+    // Retired rows must never be re-polled during the 30-day tail.
+    {
+        let mut orders = harness.paypal_mock.orders.lock().unwrap();
+        for id in ["pporder_1", "pporder_2", "pporder_3", "pporder_4"] {
+            orders.remove(id);
+        }
+    }
+    harness.paypal_mock.get_order_calls.lock().unwrap().clear();
+    let mid_tail = first_post_grace + crate::worker::AGED_OPEN_RECHECK_INTERVAL;
+    harness.tick(mid_tail).await;
+    let mid_tail_calls = harness.paypal_mock.get_order_calls.lock().unwrap().clone();
+    for id in ["pporder_1", "pporder_2", "pporder_3", "pporder_4"] {
+        assert!(
+            !mid_tail_calls.iter().any(|called| called == id),
+            "retired abandoned PayPal order {id} must not be re-polled"
+        );
+    }
+    for id in ["pporder_5", "pporder_6", "pporder_7", "pporder_8"] {
+        assert!(
+            mid_tail_calls.iter().any(|called| called == id),
+            "unverified PayPal order {id} must stay in the 12h aged tail"
+        );
+    }
+
+    // Past the 30-day reconciliation horizon: retired abandoned orders must NOT
+    // emit a horizon ALERT, while pending-capture, unavailable, unknown-status,
+    // and capture-bearing unapproved orders MUST all be alerted.
+    let horizon_tick =
+        grace_end + crate::worker::AGED_OPEN_RECONCILIATION_HORIZON + Duration::from_secs(60);
+    harness.tick(horizon_tick).await;
+    for bundle in ["PPCREATED", "PPPAYERACT", "PPSAVED", "PPLEGACY"] {
+        assert_eq!(
+            harness.memory.meta(CREATOR, bundle).aged_alerted_at,
+            None,
+            "abandoned PayPal checkout {bundle} must not emit a horizon ALERT"
+        );
+    }
+    for bundle in ["PPPENDING", "PPUNAVAIL", "PPUNKNOWN", "PPWITHCAP"] {
+        assert_eq!(
+            harness.memory.meta(CREATOR, bundle).aged_alerted_at,
+            Some(horizon_tick),
+            "unverified PayPal checkout {bundle} must emit a horizon ALERT"
+        );
+    }
 }
 
 #[tokio::test]
