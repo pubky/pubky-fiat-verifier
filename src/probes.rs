@@ -767,6 +767,11 @@ fn check_intervening_order_read(
             blank.id
         ));
     }
+    if read.status.as_deref() == Some("VOIDED") {
+        return Err(format!(
+            "{phase} of order {approved_id} returned terminal status=VOIDED"
+        ));
+    }
     check_order_status_for_active_captures(phase, approved_id, read)?;
     let read_snap = capture_snapshot(read);
     let disallowed = read_snap.disallowed_other_captures(Some(expected_cap_id));
@@ -846,15 +851,22 @@ fn check_order_status_for_active_captures(
 #[derive(Clone, Copy, Debug)]
 enum UpdateTimeMonotonicity {
     /// Enforce monotonic non-decreasing `update_time` against the tracked
-    /// `latest_update_time` (all live `GET` progressions and initial
-    /// `POST /capture` responses).
+    /// `latest_update_time` (all live `GET` progressions, initial
+    /// `POST /capture` responses, and state-advancing replays).
     Enforce,
-    /// Allow a cached historical response (idempotent `POST /capture` replay)
-    /// or lagging pre-visibility E17 poll to return an `update_time` older than
+    /// Allow a cached historical response (6 h retention `POST /capture`
+    /// replay where initial capture predated this run, or lagging
+    /// pre-visibility E17 poll) to return an `update_time` older than
     /// `latest_update_time` without lowering `latest_update_time`, while still
     /// enforcing `ut >= floor` when provided, exact `create_time` equality,
     /// `ut >= create_time`, and updating `earliest_update_time`.
     AllowHistorical { floor: Option<OffsetDateTime> },
+    /// Allow either the exact cached `update_time` from the initial capture
+    /// response (`ut == cached`) or a monotonic live update (`ut >= latest`).
+    /// Used only on unchanged immediate replays so fabricated intermediate
+    /// timestamps (`cached < ut < latest`) and regressions (`ut < cached`)
+    /// fail closed.
+    AllowExactCachedOrEnforce { cached: OffsetDateTime },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -862,10 +874,17 @@ enum CaptureUpdateTimeMonotonicity<'a> {
     /// Enforce monotonic non-decreasing `update_time` on every capture.
     Enforce,
     /// Allow historical capture `update_time`s (stale pre-visibility E17 polls
-    /// or cached idempotent `POST /capture` replays), enforcing an optional
-    /// per-capture floor when present in `floors`.
+    /// or 6 h retention cached replays), enforcing an optional per-capture
+    /// floor when present in `floors`.
     AllowHistorical {
         floors: Option<&'a HashMap<String, OffsetDateTime>>,
+    },
+    /// For unchanged immediate replays: allow each capture's exact cached
+    /// `update_time` from the initial capture response (`cached`) or a
+    /// monotonic live update, enforcing monotonicity when the initial capture
+    /// response omitted that capture's `update_time`.
+    AllowExactCachedOrEnforce {
+        cached: &'a HashMap<String, OffsetDateTime>,
     },
 }
 
@@ -956,6 +975,20 @@ fn record_order_timestamps(
                             format_rfc3339_instant(ut),
                             format_rfc3339_instant(floor_ut),
                         ));
+                    }
+                }
+            }
+            UpdateTimeMonotonicity::AllowExactCachedOrEnforce { cached } => {
+                if ut != cached {
+                    if let Some(prev_latest) = next.latest_update_time {
+                        if ut < prev_latest {
+                            return Err(format!(
+                                "{phase} of order {expected_id} returned update_time ({}) neither matching cached capture update_time ({}) nor >= earlier update_time ({})",
+                                format_rfc3339_instant(ut),
+                                format_rfc3339_instant(cached),
+                                format_rfc3339_instant(prev_latest),
+                            ));
+                        }
                     }
                 }
             }
@@ -1073,6 +1106,20 @@ fn record_single_capture_timestamps(
                     }
                 }
             }
+            UpdateTimeMonotonicity::AllowExactCachedOrEnforce { cached } => {
+                if ut != cached {
+                    if let Some(prev_latest) = next.latest_update_time {
+                        if ut < prev_latest {
+                            return Err(format!(
+                                "{phase} of capture {cap_id} on order {order_id} returned update_time ({}) neither matching cached capture update_time ({}) nor >= earlier capture update_time ({})",
+                                format_rfc3339_instant(ut),
+                                format_rfc3339_instant(cached),
+                                format_rfc3339_instant(prev_latest),
+                            ));
+                        }
+                    }
+                }
+            }
         }
         next.earliest_update_time = Some(next.earliest_update_time.map_or(ut, |prev| prev.min(ut)));
         next.latest_update_time = Some(next.latest_update_time.map_or(ut, |prev| prev.max(ut)));
@@ -1138,6 +1185,13 @@ fn record_all_order_capture_timestamps(
             CaptureUpdateTimeMonotonicity::AllowHistorical { floors } => {
                 UpdateTimeMonotonicity::AllowHistorical {
                     floor: floors.and_then(|m| m.get(&cap.id).copied()),
+                }
+            }
+            CaptureUpdateTimeMonotonicity::AllowExactCachedOrEnforce { cached } => {
+                if let Some(&cached_ut) = cached.get(&cap.id) {
+                    UpdateTimeMonotonicity::AllowExactCachedOrEnforce { cached: cached_ut }
+                } else {
+                    UpdateTimeMonotonicity::Enforce
                 }
             }
         };
@@ -1427,6 +1481,19 @@ fn evaluate_e8_order(
         );
     }
     let effective_ct = order.created_at().or(known_order_ct);
+    if let Some(supplied_at) = approved_instructed_at {
+        if supplied_at > now {
+            return make(
+                E8Verdict::Failed,
+                ProbeStatus::Failed,
+                format!(
+                    "supplied --paypal-approved-instructed-at ({}) is in the future (now={})",
+                    format_rfc3339_instant(supplied_at),
+                    format_rfc3339_instant(now)
+                ),
+            );
+        }
+    }
     if let (Some(created_at), Some(supplied_at)) = (effective_ct, approved_instructed_at) {
         if supplied_at < created_at {
             return make(
@@ -1488,10 +1555,28 @@ fn evaluate_e8_order(
         order.completed_capture().is_some() || order.pending_capture().is_some();
     if has_completed_or_pending_cap {
         if let Some(supplied_at) = approved_instructed_at {
+            if let Some(order_ut) = order.updated_at() {
+                if order_ut < supplied_at {
+                    return make(
+                        E8Verdict::Failed,
+                        ProbeStatus::Failed,
+                        format!(
+                            "instructed wallet order {} update_time ({}) precedes supplied --paypal-approved-instructed-at ({}); cannot attribute capture to this approval",
+                            order.id,
+                            format_rfc3339_instant(order_ut),
+                            format_rfc3339_instant(supplied_at)
+                        ),
+                    );
+                }
+            }
+            let mut all_active_caps_have_ts = true;
             for cap in order
                 .all_captures()
                 .filter(|c| matches!(c.status.as_deref(), Some("COMPLETED" | "PENDING")))
             {
+                if cap.created_at().is_none() && cap.updated_at().is_none() {
+                    all_active_caps_have_ts = false;
+                }
                 if let Some(ct) = cap.created_at() {
                     if ct < supplied_at {
                         return make(
@@ -1522,6 +1607,17 @@ fn evaluate_e8_order(
                         );
                     }
                 }
+            }
+            if order.updated_at().is_none() && !all_active_caps_have_ts {
+                return make(
+                    E8Verdict::Skipped,
+                    ProbeStatus::Skipped,
+                    format!(
+                        "instructed wallet order {} has COMPLETED/PENDING capture(s) without capture timestamps or order update_time; cannot verify capture occurred at or after supplied --paypal-approved-instructed-at ({})",
+                        order.id,
+                        format_rfc3339_instant(supplied_at)
+                    ),
+                );
             }
         }
         return make(
@@ -1737,7 +1833,7 @@ fn reconcile_e8_second_read(
                 "later E14 read of shared instructed order {} failed E8 checks: {}",
                 obs.order_id, second_eval.detail
             ),
-            false,
+            true,
         ));
     }
     let second_snap = capture_snapshot(order);
@@ -1851,8 +1947,25 @@ fn reconcile_e8_second_read(
         }
         saw_any
     };
-    if obs.first_eval.verdict == E8Verdict::AutoCaptured {
+    let first_had_active_cap = obs.first_eval.verdict == E8Verdict::AutoCaptured
+        || !obs.first_snap.completed_ids.is_empty()
+        || !obs.first_snap.pending_ids.is_empty();
+    if first_had_active_cap {
         if let Some(supplied_at) = approved_instructed_at {
+            if let Some(order_ut) = order.updated_at() {
+                if order_ut < supplied_at {
+                    return Some((
+                        ProbeStatus::Failed,
+                        format!(
+                            "later E14 read of shared instructed order {} showed order update_time ({}) preceding supplied --paypal-approved-instructed-at ({})",
+                            obs.order_id,
+                            format_rfc3339_instant(order_ut),
+                            format_rfc3339_instant(supplied_at)
+                        ),
+                        true,
+                    ));
+                }
+            }
             for cap_id in obs
                 .first_snap
                 .completed_ids
@@ -1870,7 +1983,7 @@ fn reconcile_e8_second_read(
                                     format_rfc3339_instant(ct),
                                     format_rfc3339_instant(supplied_at)
                                 ),
-                                false,
+                                true,
                             ));
                         }
                     }
@@ -1884,13 +1997,15 @@ fn reconcile_e8_second_read(
                                     format_rfc3339_instant(ut),
                                     format_rfc3339_instant(supplied_at)
                                 ),
-                                false,
+                                true,
                             ));
                         }
                     }
                 }
             }
         }
+    }
+    if obs.first_eval.verdict == E8Verdict::AutoCaptured {
         let active_ids = |snap: &CaptureSnapshot| -> Vec<String> {
             let mut ids: Vec<String> = snap
                 .completed_ids
@@ -3087,6 +3202,11 @@ async fn run_paypal_probes_with_env_ttl_result(
                     }
                     Err(err) => imm_ts_anomalies.push(err),
                 }
+                if before.status.as_deref() == Some("VOIDED") {
+                    imm_ts_anomalies.push(format!(
+                        "pre-capture read of order {approved_id} returned terminal status=VOIDED"
+                    ));
+                }
                 if let Err(err) =
                     check_order_status_for_active_captures("pre-capture read", approved_id, &before)
                 {
@@ -3153,6 +3273,11 @@ async fn run_paypal_probes_with_env_ttl_result(
                             }
                             Err(err) => imm_ts_anomalies.push(err),
                         }
+                        if captured.status.as_deref() == Some("VOIDED") {
+                            imm_ts_anomalies.push(format!(
+                                "initial capture response of order {approved_id} returned terminal status=VOIDED"
+                            ));
+                        }
                         if let Err(err) = check_order_status_for_active_captures(
                             "initial capture response",
                             approved_id,
@@ -3196,6 +3321,7 @@ async fn run_paypal_probes_with_env_ttl_result(
                         let mut saw_capture = false;
                         let mut saw_expected_completed =
                             captured_expected_status == Some("COMPLETED");
+                        let mut latest_pending_order_ut: Option<OffsetDateTime> = None;
                         let mut last_read_err: Option<String> = None;
                         let mut intervening_anomalies: Vec<String> = Vec::new();
                         let reads = opts.settle_probe_reads.max(1);
@@ -3214,9 +3340,22 @@ async fn run_paypal_probes_with_env_ttl_result(
                                         intervening_anomalies.push(anomaly);
                                     }
                                     if read.id == approved_id {
-                                        let is_settled_read =
-                                            read.capture_by_id(&expected_cap_id).is_some();
-                                        let order_mono = if is_settled_read {
+                                        let expected_in_read = read.capture_by_id(&expected_cap_id);
+                                        if expected_in_read.and_then(|c| c.status.as_deref())
+                                            == Some("PENDING")
+                                        {
+                                            if let Some(ut) = read.updated_at() {
+                                                if captured_order_ut.is_none_or(|c| ut > c) {
+                                                    latest_pending_order_ut = Some(
+                                                        latest_pending_order_ut
+                                                            .map_or(ut, |prev| prev.max(ut)),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        let is_settled_or_voided = expected_in_read.is_some()
+                                            || read.status.as_deref() == Some("VOIDED");
+                                        let order_mono = if is_settled_or_voided {
                                             UpdateTimeMonotonicity::Enforce
                                         } else {
                                             UpdateTimeMonotonicity::AllowHistorical {
@@ -3231,7 +3370,7 @@ async fn run_paypal_probes_with_env_ttl_result(
                                             order_mono,
                                         ) {
                                             Ok(_) => {
-                                                if !is_settled_read {
+                                                if !is_settled_or_voided {
                                                     if let Some(ut) = read.updated_at() {
                                                         stale_poll_order_ut = Some(
                                                             stale_poll_order_ut
@@ -3245,7 +3384,7 @@ async fn run_paypal_probes_with_env_ttl_result(
                                         let known_order_ct = order_times
                                             .get(approved_id.trim())
                                             .and_then(|t| t.create_time);
-                                        let cap_mono = if is_settled_read {
+                                        let cap_mono = if is_settled_or_voided {
                                             CaptureUpdateTimeMonotonicity::Enforce
                                         } else {
                                             CaptureUpdateTimeMonotonicity::AllowHistorical {
@@ -3265,7 +3404,7 @@ async fn run_paypal_probes_with_env_ttl_result(
                                                     approved_id.trim().to_owned(),
                                                     imm_cap_times.clone(),
                                                 );
-                                                if !is_settled_read {
+                                                if !is_settled_or_voided {
                                                     for cap in read.all_captures() {
                                                         if let Some(ut) = cap.updated_at() {
                                                             stale_poll_cap_uts
@@ -3347,35 +3486,46 @@ async fn run_paypal_probes_with_env_ttl_result(
                         let mut replayed_snap_opt: Option<CaptureSnapshot> = None;
                         let (replay_ok, replay_detail) = match &replay {
                             Ok(replayed) => {
+                                let replayed_snap = capture_snapshot(replayed);
                                 if replayed.id == approved_id {
-                                    let replay_order_floor = captured_order_ut.or(before_order_ut);
+                                    let replayed_is_unchanged = replayed_snap.all_captures
+                                        == captured_snap.all_captures
+                                        && replayed.status == captured.status;
+                                    let order_replay_mono = if !replayed_is_unchanged {
+                                        UpdateTimeMonotonicity::Enforce
+                                    } else if let Some(cached_ut) = captured_order_ut {
+                                        UpdateTimeMonotonicity::AllowExactCachedOrEnforce {
+                                            cached: cached_ut,
+                                        }
+                                    } else {
+                                        UpdateTimeMonotonicity::Enforce
+                                    };
                                     if let Err(err) = record_order_timestamps(
                                         &mut order_times,
                                         "immediate replay response",
                                         approved_id,
                                         replayed,
-                                        UpdateTimeMonotonicity::AllowHistorical {
-                                            floor: replay_order_floor,
-                                        },
+                                        order_replay_mono,
                                     ) {
                                         imm_ts_anomalies.push(err);
                                     }
                                     let known_order_ct = order_times
                                         .get(approved_id.trim())
                                         .and_then(|t| t.create_time);
-                                    let mut replay_cap_floors = before_cap_uts.clone();
-                                    for (cap_id, ut) in &captured_cap_uts {
-                                        replay_cap_floors.insert(cap_id.clone(), *ut);
-                                    }
+                                    let cap_replay_mono = if !replayed_is_unchanged {
+                                        CaptureUpdateTimeMonotonicity::Enforce
+                                    } else {
+                                        CaptureUpdateTimeMonotonicity::AllowExactCachedOrEnforce {
+                                            cached: &captured_cap_uts,
+                                        }
+                                    };
                                     match record_all_order_capture_timestamps(
                                         &mut imm_cap_times,
                                         "immediate replay response",
                                         approved_id,
                                         replayed,
                                         known_order_ct,
-                                        CaptureUpdateTimeMonotonicity::AllowHistorical {
-                                            floors: Some(&replay_cap_floors),
-                                        },
+                                        cap_replay_mono,
                                     ) {
                                         Ok(()) => {
                                             order_capture_times.insert(
@@ -3385,6 +3535,29 @@ async fn run_paypal_probes_with_env_ttl_result(
                                         }
                                         Err(err) => imm_ts_anomalies.push(err),
                                     }
+                                    if let Some(pending_order_ut) = latest_pending_order_ut {
+                                        for cap in replayed
+                                            .all_captures()
+                                            .filter(|c| c.id == expected_cap_id)
+                                        {
+                                            if cap.status.as_deref() == Some("COMPLETED") {
+                                                if let Some(cap_ut) = cap.updated_at() {
+                                                    if cap_ut < pending_order_ut {
+                                                        imm_ts_anomalies.push(format!(
+                                                            "immediate replay response of capture {expected_cap_id} on order {approved_id} reported COMPLETED with update_time ({}) preceding later PENDING order update_time ({})",
+                                                            format_rfc3339_instant(cap_ut),
+                                                            format_rfc3339_instant(pending_order_ut),
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if replayed.status.as_deref() == Some("VOIDED") {
+                                        imm_ts_anomalies.push(format!(
+                                            "immediate replay response of order {approved_id} returned terminal status=VOIDED"
+                                        ));
+                                    }
                                     if let Err(err) = check_order_status_for_active_captures(
                                         "immediate replay response",
                                         approved_id,
@@ -3393,7 +3566,6 @@ async fn run_paypal_probes_with_env_ttl_result(
                                         imm_ts_anomalies.push(err);
                                     }
                                 }
-                                let replayed_snap = capture_snapshot(replayed);
                                 let same_order =
                                     captured.id == approved_id && replayed.id == approved_id;
                                 let matches_id = replayed.capture_by_id(&expected_cap_id).is_some();
@@ -3493,6 +3665,33 @@ async fn run_paypal_probes_with_env_ttl_result(
                                                 )
                                             })
                                             .and_then(|()| {
+                                                if after_imm.status.as_deref() == Some("VOIDED") {
+                                                    return Err(format!(
+                                                        "post-replay immediate read of order {approved_id} returned terminal status=VOIDED"
+                                                    ));
+                                                }
+                                                if let Some(pending_order_ut) =
+                                                    latest_pending_order_ut
+                                                {
+                                                    for cap in after_imm
+                                                        .all_captures()
+                                                        .filter(|c| c.id == expected_cap_id)
+                                                    {
+                                                        if cap.status.as_deref()
+                                                            == Some("COMPLETED")
+                                                        {
+                                                            if let Some(cap_ut) = cap.updated_at() {
+                                                                if cap_ut < pending_order_ut {
+                                                                    return Err(format!(
+                                                                        "post-replay immediate read of capture {expected_cap_id} on order {approved_id} reported COMPLETED with update_time ({}) preceding later PENDING order update_time ({})",
+                                                                        format_rfc3339_instant(cap_ut),
+                                                                        format_rfc3339_instant(pending_order_ut),
+                                                                    ));
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
                                                 check_order_status_for_active_captures(
                                                     "post-replay immediate read",
                                                     approved_id,
