@@ -1889,8 +1889,14 @@ struct CaptureTimestampReport {
     /// `update_time`) observed on this response across all non-blank captures,
     /// retained per-field even when a capture's sibling timestamp failed.
     validated_capture_timestamps: Vec<OffsetDateTime>,
-    /// Per-capture individually validated `update_time` from this response.
+    /// Per-capture unanimous individually validated `update_time` from this
+    /// response (used for exact-cached replay allowance, never populated for
+    /// captures with intra-response conflicts).
     validated_update_times_by_id: HashMap<String, OffsetDateTime>,
+    /// Per-capture maximum individually validated `update_time` floor from this
+    /// response (including the max valid `update_time` across duplicated
+    /// entries, used for monotonic pre-visibility poll floors).
+    validated_update_time_floors_by_id: HashMap<String, OffsetDateTime>,
 }
 
 impl CaptureTimestampReport {
@@ -2108,7 +2114,7 @@ fn record_all_order_capture_timestamps(
         let (cap_err, cap_direct_err): (Option<String>, Option<String>) =
             if candidate.intra_response_conflict_err.is_some() && group_err.is_some() {
                 record_group_order_uts(&mut candidate);
-                let validated_scratch_ct = distinct_ct_opts
+                let validated_scratch_cts: Vec<OffsetDateTime> = distinct_ct_opts
                     .iter()
                     .flatten()
                     .copied()
@@ -2136,15 +2142,16 @@ fn record_all_order_capture_timestamps(
                         )
                         .validated_create_time
                     })
-                    .min();
-                let validated_scratch_ut = distinct_ut_opts
+                    .collect();
+                let min_validated_scratch_ct = validated_scratch_cts.iter().copied().min();
+                let validated_scratch_uts: Vec<OffsetDateTime> = distinct_ut_opts
                     .iter()
                     .flatten()
                     .copied()
                     .filter_map(|ut| {
                         let mut scratch = candidate.clone();
                         let obs = CaptureGroupObservation {
-                            create_time: validated_scratch_ct,
+                            create_time: min_validated_scratch_ct,
                             update_time: Some(ut),
                             is_active: active_status.is_some(),
                             active_status,
@@ -2165,13 +2172,18 @@ fn record_all_order_capture_timestamps(
                         )
                         .validated_update_time
                     })
-                    .min();
-                if let Some(ct) = validated_scratch_ct {
-                    report.validated_capture_timestamps.push(ct);
+                    .collect();
+                report
+                    .validated_capture_timestamps
+                    .extend(validated_scratch_cts);
+                if let Some(max_ut) = validated_scratch_uts.iter().copied().max() {
+                    report
+                        .validated_update_time_floors_by_id
+                        .insert(cap_id.to_owned(), max_ut);
                 }
-                if let Some(ut) = validated_scratch_ut {
-                    report.validated_capture_timestamps.push(ut);
-                }
+                report
+                    .validated_capture_timestamps
+                    .extend(validated_scratch_uts);
                 (group_err.clone(), group_err)
             } else {
                 let group_ct = if unparseable_ct.is_none() && distinct_ct_opts.len() == 1 {
@@ -2211,6 +2223,9 @@ fn record_all_order_capture_timestamps(
                     report.validated_capture_timestamps.push(ut);
                     report
                         .validated_update_times_by_id
+                        .insert(cap_id.to_owned(), ut);
+                    report
+                        .validated_update_time_floors_by_id
                         .insert(cap_id.to_owned(), ut);
                 }
                 let fresh_err = group_err.or(res.err);
@@ -4980,7 +4995,7 @@ async fn run_paypal_probes_with_env_ttl_result(
                                         }
                                         if is_valid_pre_visibility_poll {
                                             for (cap_id, &ut) in
-                                                &read_cap_report.validated_update_times_by_id
+                                                &read_cap_report.validated_update_time_floors_by_id
                                             {
                                                 stale_poll_cap_uts
                                                     .entry(cap_id.clone())

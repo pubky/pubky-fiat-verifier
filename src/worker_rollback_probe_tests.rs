@@ -23928,6 +23928,8 @@ async fn claim_probes_round19_finding3_pending_uses_individually_validated_dates
         .format(&Rfc3339)
         .expect("rfc3339");
     let t_8h = fmt(TimeDuration::hours(8));
+    let t_2m = fmt(TimeDuration::minutes(2));
+    let t_30s = fmt(TimeDuration::seconds(30));
     let t_20s = fmt(TimeDuration::seconds(20));
     let t_10s = fmt(TimeDuration::seconds(10));
 
@@ -24156,8 +24158,10 @@ async fn claim_probes_round19_finding3_pending_uses_individually_validated_dates
         );
     }
 
-    // 3C: Duplicate cap_b with one malformed copy still retains the valid copy's
-    // timestamp for the pending floor.
+    // 3C: Duplicate cap_b with one malformed copy OR two valid disagreeing
+    // dates (create_time or update_time, in BOTH entry orders) retains every
+    // individually validated timestamp (so the later valid date T-10s enforces
+    // the pending floor against E14 completing cap_a at T-20s).
     for (tag, cap_b_entries) in [
         (
             "dup_b_bad_ut_sibling",
@@ -24171,6 +24175,48 @@ async fn claim_probes_round19_finding3_pending_uses_individually_validated_dates
             vec![
                 make_cap("cap_b", "DECLINED", Some(&t_10s), None),
                 make_cap("cap_b", "DECLINED", Some("not-a-date"), None),
+            ],
+        ),
+        (
+            "dup_b_conflict_ct_fwd",
+            vec![
+                make_cap("cap_b", "DECLINED", Some(&t_30s), None),
+                make_cap("cap_b", "DECLINED", Some(&t_10s), None),
+            ],
+        ),
+        (
+            "dup_b_conflict_ct_rev",
+            vec![
+                make_cap("cap_b", "DECLINED", Some(&t_10s), None),
+                make_cap("cap_b", "DECLINED", Some(&t_30s), None),
+            ],
+        ),
+        (
+            "dup_b_conflict_ut_fwd",
+            vec![
+                make_cap("cap_b", "DECLINED", Some(&t_30s), Some(&t_30s)),
+                make_cap("cap_b", "DECLINED", Some(&t_30s), Some(&t_10s)),
+            ],
+        ),
+        (
+            "dup_b_conflict_ut_rev",
+            vec![
+                make_cap("cap_b", "DECLINED", Some(&t_30s), Some(&t_10s)),
+                make_cap("cap_b", "DECLINED", Some(&t_30s), Some(&t_30s)),
+            ],
+        ),
+        (
+            "dup_b_conflict_ut_no_ct_fwd",
+            vec![
+                make_cap("cap_b", "DECLINED", None, Some(&t_30s)),
+                make_cap("cap_b", "DECLINED", None, Some(&t_10s)),
+            ],
+        ),
+        (
+            "dup_b_conflict_ut_no_ct_rev",
+            vec![
+                make_cap("cap_b", "DECLINED", None, Some(&t_10s)),
+                make_cap("cap_b", "DECLINED", None, Some(&t_30s)),
             ],
         ),
     ] {
@@ -24304,5 +24350,185 @@ async fn claim_probes_round19_finding3_pending_uses_individually_validated_dates
         .await;
         let e17 = find(&out, "E17");
         assert_eq!(e17.status, ProbeStatus::Passed, "{tag}: {}", e17.detail);
+    }
+
+    // 3D-dup (Positive control): duplicated sibling cap_b with one valid date
+    // (T-30s) and one future date (T+10m) in BOTH entry orders MUST reject the
+    // future date in scratch validation so cap_a completing legitimately at
+    // T-20s keeps E17 Passed.
+    for (tag, cap_b_entries) in [
+        (
+            "pos_dup_b_future_ct_fwd",
+            vec![
+                make_cap("cap_b", "DECLINED", Some(&t_30s), None),
+                make_cap("cap_b", "DECLINED", Some(&t_future), None),
+            ],
+        ),
+        (
+            "pos_dup_b_future_ct_rev",
+            vec![
+                make_cap("cap_b", "DECLINED", Some(&t_future), None),
+                make_cap("cap_b", "DECLINED", Some(&t_30s), None),
+            ],
+        ),
+        (
+            "pos_dup_b_future_ut_fwd",
+            vec![
+                make_cap("cap_b", "DECLINED", Some(&t_30s), Some(&t_30s)),
+                make_cap("cap_b", "DECLINED", Some(&t_30s), Some(&t_future)),
+            ],
+        ),
+        (
+            "pos_dup_b_future_ut_rev",
+            vec![
+                make_cap("cap_b", "DECLINED", Some(&t_30s), Some(&t_future)),
+                make_cap("cap_b", "DECLINED", Some(&t_30s), Some(&t_30s)),
+            ],
+        ),
+    ] {
+        let h = dual_harness(NO_AUTO_CAPTURE).await;
+        let ord_id = format!("pp_r19_f3_{tag}");
+        let before = make_ord(&ord_id, "APPROVED", Some(&t_8h), None, vec![]);
+        let pending_undated = make_ord(
+            &ord_id,
+            "COMPLETED",
+            Some(&t_8h),
+            None,
+            vec![make_cap("cap_a", "PENDING", None, None)],
+        );
+        let mut caps = vec![make_cap("cap_a", "PENDING", None, None)];
+        caps.extend(cap_b_entries);
+        let second_dup_b = make_ord(&ord_id, "COMPLETED", Some(&t_8h), None, caps);
+        let e14_valid = make_ord(
+            &ord_id,
+            "COMPLETED",
+            Some(&t_8h),
+            None,
+            vec![make_cap("cap_a", "COMPLETED", Some(&t_20s), Some(&t_20s))],
+        );
+        {
+            let mut scripts = h.paypal_mock.order_get_scripts.lock().unwrap();
+            let q = scripts.entry(ord_id.clone()).or_default();
+            q.push_back((200, before));
+            q.push_back((200, pending_undated.clone()));
+            q.push_back((200, e14_valid));
+        }
+        {
+            let mut by_req = h.paypal_mock.capture_scripts_by_request_id.lock().unwrap();
+            let req0 = by_req.entry(format!("cap-{ord_id}-0")).or_default();
+            req0.push_back(ok_cap(pending_undated.clone()));
+            req0.push_back(ok_cap(pending_undated));
+            by_req
+                .entry(format!("cap-{ord_id}-1"))
+                .or_default()
+                .push_back(ok_cap(second_dup_b));
+        }
+        let out = run_paypal_probes(
+            h.processors.paypal.as_deref().unwrap(),
+            tag,
+            &PaypalProbeOptions {
+                approved_order_id: Some(ord_id.clone()),
+                completed_order_id: Some(ord_id),
+                order_ttl_seconds: Some(3 * 3600),
+                now: Some(now),
+                ..PaypalProbeOptions::default()
+            },
+        )
+        .await;
+        let e17 = find(&out, "E17");
+        assert_eq!(e17.status, ProbeStatus::Passed, "{tag}: {}", e17.detail);
+    }
+
+    // 3E (Symmetric `validated_update_time_floors_by_id` / `stale_poll_cap_uts`):
+    // Pre-visibility intervening poll #1 duplicating prior capture cap_p with
+    // conflicting valid update_times [T-30s, T-10s] (both orders) MUST commit
+    // max(T-10s) to `stale_poll_cap_uts` so pre-visibility poll #2 regressing
+    // cap_p to T-20s reports a fresh direct monotonicity regression on poll #2.
+    for reversed in [false, true] {
+        let h = dual_harness(NO_AUTO_CAPTURE).await;
+        let tag = if reversed {
+            "stale_poll_dup_floor_rev"
+        } else {
+            "stale_poll_dup_floor_fwd"
+        };
+        let ord_id = format!("pp_r19_f3_{tag}");
+        let before = make_ord(
+            &ord_id,
+            "APPROVED",
+            Some(&t_8h),
+            Some(&t_2m),
+            vec![make_cap("cap_p", "DECLINED", Some(&t_2m), Some(&t_2m))],
+        );
+        let captured = make_ord(
+            &ord_id,
+            "COMPLETED",
+            Some(&t_8h),
+            Some(&t_10s),
+            vec![
+                make_cap("cap_p", "DECLINED", Some(&t_2m), Some(&t_10s)),
+                make_cap("cap_a", "COMPLETED", Some(&t_10s), Some(&t_10s)),
+            ],
+        );
+        let p_early = make_cap("cap_p", "DECLINED", Some(&t_2m), Some(&t_30s));
+        let p_late = make_cap("cap_p", "DECLINED", Some(&t_2m), Some(&t_10s));
+        let poll1_dup_p = make_ord(
+            &ord_id,
+            "APPROVED",
+            Some(&t_8h),
+            Some(&t_2m),
+            if reversed {
+                vec![p_late, p_early]
+            } else {
+                vec![p_early, p_late]
+            },
+        );
+        let poll2_regress_p = make_ord(
+            &ord_id,
+            "APPROVED",
+            Some(&t_8h),
+            Some(&t_2m),
+            vec![make_cap("cap_p", "DECLINED", Some(&t_2m), Some(&t_20s))],
+        );
+        {
+            let mut scripts = h.paypal_mock.order_get_scripts.lock().unwrap();
+            let q = scripts.entry(ord_id.clone()).or_default();
+            q.push_back((200, before));
+            q.push_back((200, poll1_dup_p));
+            q.push_back((200, poll2_regress_p));
+            q.push_back((200, captured.clone()));
+            q.push_back((200, captured.clone()));
+        }
+        {
+            let mut by_req = h.paypal_mock.capture_scripts_by_request_id.lock().unwrap();
+            let req0 = by_req.entry(format!("cap-{ord_id}-0")).or_default();
+            req0.push_back(ok_cap(captured.clone()));
+            req0.push_back(ok_cap(captured));
+            by_req
+                .entry(format!("cap-{ord_id}-1"))
+                .or_default()
+                .push_back(already_captured());
+        }
+        let out = run_paypal_probes(
+            h.processors.paypal.as_deref().unwrap(),
+            tag,
+            &PaypalProbeOptions {
+                approved_order_id: Some(ord_id),
+                order_ttl_seconds: Some(3 * 3600),
+                settle_probe_reads: 3,
+                now: Some(now),
+                ..PaypalProbeOptions::default()
+            },
+        )
+        .await;
+        let e17 = find(&out, "E17");
+        assert_eq!(e17.status, ProbeStatus::Failed, "{tag}: {}", e17.detail);
+        assert!(
+            e17.detail.contains("intervening read #2 of capture cap_p")
+                && e17
+                    .detail
+                    .contains("preceding earlier pre-capture/capture update_time"),
+            "{tag}: {}",
+            e17.detail
+        );
     }
 }
