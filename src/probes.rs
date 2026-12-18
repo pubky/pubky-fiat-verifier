@@ -916,8 +916,9 @@ fn check_capture_response_intent(
     Ok(())
 }
 
-/// Tracks the latest `order.update_time` and `capture.update_time` observed
-/// while `expected_cap_id` is `PENDING` (and not yet `COMPLETED`).
+/// Tracks the latest `order.update_time` and `capture.create_time` /
+/// `capture.update_time` observed while `expected_cap_id` is `PENDING` (and not
+/// yet `COMPLETED`).
 fn record_pending_timestamps(
     order: &PaypalOrder,
     expected_cap_id: &str,
@@ -940,8 +941,8 @@ fn record_pending_timestamps(
         *latest_pending_order_ut = Some(latest_pending_order_ut.map_or(ut, |prev| prev.max(ut)));
     }
     for cap in order.all_captures().filter(|c| c.id == expected_cap_id) {
-        if let Some(ut) = cap.updated_at() {
-            *latest_pending_cap_ut = Some(latest_pending_cap_ut.map_or(ut, |prev| prev.max(ut)));
+        for ts in cap.created_at().into_iter().chain(cap.updated_at()) {
+            *latest_pending_cap_ut = Some(latest_pending_cap_ut.map_or(ts, |prev| prev.max(ts)));
         }
     }
 }
@@ -949,7 +950,8 @@ fn record_pending_timestamps(
 /// Enforces cross-field monotonicity when a previously `PENDING` capture is
 /// observed as `COMPLETED`: `capture.update_time` cannot precede the latest
 /// `order.update_time` seen while `PENDING`, and `order.update_time` cannot
-/// precede the latest `capture.update_time` seen while `PENDING`.
+/// precede the latest `capture.create_time` / `capture.update_time` seen while
+/// `PENDING`.
 fn check_pending_to_completed_timestamps(
     phase: &str,
     order_id: &str,
@@ -980,13 +982,19 @@ fn check_pending_to_completed_timestamps(
             }
         }
     }
-    if let Some(pending_cap_ut) = latest_pending_cap_ut {
+    let effective_pending_cap_ts = order
+        .all_captures()
+        .filter(|c| c.id == expected_cap_id)
+        .filter_map(crate::paypal::Capture::created_at)
+        .chain(latest_pending_cap_ut)
+        .max();
+    if let Some(pending_cap_ts) = effective_pending_cap_ts {
         if let Some(order_ut) = order.updated_at() {
-            if order_ut < pending_cap_ut {
+            if order_ut < pending_cap_ts {
                 return Err(format!(
-                    "{phase} of order {order_id} reported COMPLETED capture {expected_cap_id} with order update_time ({}) preceding PENDING capture update_time ({})",
+                    "{phase} of order {order_id} reported COMPLETED capture {expected_cap_id} with order update_time ({}) preceding PENDING capture update_time/create_time ({})",
                     format_rfc3339_instant(order_ut),
-                    format_rfc3339_instant(pending_cap_ut),
+                    format_rfc3339_instant(pending_cap_ts),
                 ));
             }
         }
@@ -2005,15 +2013,32 @@ fn reconcile_e8_second_read(
             ),
         ));
     }
+    let max_prior_cap_ts = obs
+        .cap_times
+        .values()
+        .flat_map(|t| t.create_time.into_iter().chain(t.latest_update_time))
+        .chain(obs.first_snap.pending_ids.iter().flat_map(|cap_id| {
+            order
+                .all_captures()
+                .filter(move |c| c.id == *cap_id)
+                .flat_map(|c| {
+                    let ut = if c.status.as_deref() == Some("PENDING") {
+                        c.updated_at()
+                    } else {
+                        None
+                    };
+                    c.created_at().into_iter().chain(ut)
+                })
+        }))
+        .max();
     for cap_id in &obs.first_snap.pending_ids {
-        let pending_cap_ut = obs.cap_times.get(cap_id).and_then(|t| t.latest_update_time);
         if let Err(err) = check_pending_to_completed_timestamps(
             "later E14 read",
             &obs.order_id,
             cap_id,
             order,
             obs.first_order_ut,
-            pending_cap_ut,
+            max_prior_cap_ts,
         ) {
             return Some((ProbeStatus::Failed, err));
         }
@@ -3647,26 +3672,16 @@ async fn run_paypal_probes_with_env_ttl_result(
                         let mut saw_capture = false;
                         let mut saw_expected_completed =
                             captured_expected_status == Some("COMPLETED");
-                        let mut latest_pending_order_ut: Option<OffsetDateTime> = if captured.id
-                            == approved_id
-                            && captured_expected_status == Some("PENDING")
-                        {
-                            captured.updated_at()
-                        } else {
-                            None
-                        };
-                        let mut latest_pending_cap_ut: Option<OffsetDateTime> = if captured.id
-                            == approved_id
-                            && captured_expected_status == Some("PENDING")
-                        {
-                            captured
-                                .all_captures()
-                                .filter(|c| c.id == expected_cap_id)
-                                .filter_map(|c| c.updated_at())
-                                .max()
-                        } else {
-                            None
-                        };
+                        let mut latest_pending_order_ut: Option<OffsetDateTime> = None;
+                        let mut latest_pending_cap_ut: Option<OffsetDateTime> = None;
+                        if captured.id == approved_id {
+                            record_pending_timestamps(
+                                &captured,
+                                &expected_cap_id,
+                                &mut latest_pending_order_ut,
+                                &mut latest_pending_cap_ut,
+                            );
+                        }
                         let mut last_read_err: Option<String> = None;
                         let mut intervening_anomalies: Vec<String> = Vec::new();
                         let reads = opts.settle_probe_reads.max(1);
@@ -5024,8 +5039,12 @@ async fn run_paypal_probes_with_env_ttl_result(
                                 .iter_mut()
                                 .find(|o| o.claim == "E16" && o.processor == ProbeProcessor::Paypal)
                             {
-                                e16.status = ProbeStatus::Failed;
-                                e16.detail.push_str(&format!("; {violation}"));
+                                if e16.status == ProbeStatus::Failed {
+                                    e16.detail.push_str(&format!("; {violation}"));
+                                } else {
+                                    e16.status = ProbeStatus::Failed;
+                                    e16.detail = violation;
+                                }
                             }
                         }
                     }
