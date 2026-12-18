@@ -196,18 +196,22 @@ pub struct Capture {
 }
 
 impl Capture {
-    pub fn created_at_unix(&self) -> Option<i64> {
+    pub fn created_at(&self) -> Option<OffsetDateTime> {
         let create_time = self.create_time.as_deref()?;
-        OffsetDateTime::parse(create_time, &time::format_description::well_known::Rfc3339)
-            .ok()
-            .map(OffsetDateTime::unix_timestamp)
+        OffsetDateTime::parse(create_time, &time::format_description::well_known::Rfc3339).ok()
+    }
+
+    pub fn created_at_unix(&self) -> Option<i64> {
+        self.created_at().map(OffsetDateTime::unix_timestamp)
+    }
+
+    pub fn updated_at(&self) -> Option<OffsetDateTime> {
+        let update_time = self.update_time.as_deref()?;
+        OffsetDateTime::parse(update_time, &time::format_description::well_known::Rfc3339).ok()
     }
 
     pub fn updated_at_unix(&self) -> Option<i64> {
-        let update_time = self.update_time.as_deref()?;
-        OffsetDateTime::parse(update_time, &time::format_description::well_known::Rfc3339)
-            .ok()
-            .map(OffsetDateTime::unix_timestamp)
+        self.updated_at().map(OffsetDateTime::unix_timestamp)
     }
 }
 
@@ -268,18 +272,22 @@ impl Order {
         obj.len() == 1 && obj.get("paypal").is_some_and(serde_json::Value::is_object)
     }
 
-    pub fn created_at_unix(&self) -> Option<i64> {
+    pub fn created_at(&self) -> Option<OffsetDateTime> {
         let create_time = self.create_time.as_deref()?;
-        OffsetDateTime::parse(create_time, &time::format_description::well_known::Rfc3339)
-            .ok()
-            .map(OffsetDateTime::unix_timestamp)
+        OffsetDateTime::parse(create_time, &time::format_description::well_known::Rfc3339).ok()
+    }
+
+    pub fn created_at_unix(&self) -> Option<i64> {
+        self.created_at().map(OffsetDateTime::unix_timestamp)
+    }
+
+    pub fn updated_at(&self) -> Option<OffsetDateTime> {
+        let update_time = self.update_time.as_deref()?;
+        OffsetDateTime::parse(update_time, &time::format_description::well_known::Rfc3339).ok()
     }
 
     pub fn updated_at_unix(&self) -> Option<i64> {
-        let update_time = self.update_time.as_deref()?;
-        OffsetDateTime::parse(update_time, &time::format_description::well_known::Rfc3339)
-            .ok()
-            .map(OffsetDateTime::unix_timestamp)
+        self.updated_at().map(OffsetDateTime::unix_timestamp)
     }
 
     /// The buyer's hosted approval URL: `payer-action` (payment_source
