@@ -49,6 +49,9 @@ pub struct MemoryStore {
     begin_retire_pause: Mutex<Option<RecordSessionPause>>,
     fail_next_adopt: std::sync::atomic::AtomicBool,
     fail_next_find_session: std::sync::atomic::AtomicBool,
+    fail_next_record_capture_outcome: std::sync::atomic::AtomicBool,
+    fail_mark_session_seen_countdown: std::sync::atomic::AtomicUsize,
+    fail_next_end_capture_attempt: std::sync::atomic::AtomicBool,
 }
 
 impl MemoryStore {
@@ -63,6 +66,21 @@ impl MemoryStore {
 
     pub fn fail_next_find_session(&self) {
         self.fail_next_find_session
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn fail_next_record_capture_outcome(&self) {
+        self.fail_next_record_capture_outcome
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn fail_mark_session_seen_on_call(&self, nth: usize) {
+        self.fail_mark_session_seen_countdown
+            .store(nth, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn fail_next_end_capture_attempt(&self) {
+        self.fail_next_end_capture_attempt
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
@@ -308,11 +326,13 @@ impl MemoryStore {
             if let Some(sess) = sessions.get(&(proc, sid.clone())) {
                 out.session_status = Some(sess.status);
                 out.retiring_at = sess.retiring_at;
+                out.session_capture_attempt = Some(sess.capture_attempt);
                 return out;
             }
         }
         out.session_status = None;
         out.retiring_at = None;
+        out.session_capture_attempt = None;
         out
     }
 
@@ -477,6 +497,7 @@ impl CorrelationStore for MemoryStore {
                 mint_nonce: 0,
                 session_status: None,
                 retiring_at: None,
+                session_capture_attempt: None,
             },
         );
         self.meta.lock().unwrap().entry(key).or_default().created_at =
@@ -1106,6 +1127,19 @@ impl CorrelationStore for MemoryStore {
         session_id: &str,
         obs: SessionObservation,
     ) -> Result<(), StoreError> {
+        let prev = self
+            .fail_mark_session_seen_countdown
+            .fetch_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |n| n.checked_sub(1),
+            )
+            .unwrap_or(0);
+        if prev == 1 {
+            return Err(StoreError::Failed(
+                "injected mark_session_seen store error".to_owned(),
+            ));
+        }
         // Maintain lock order: `rows` before `sessions` whenever `rows` is inspected.
         let rows = obs
             .reset_definitive_outcome
@@ -1229,6 +1263,14 @@ impl CorrelationStore for MemoryStore {
         known_capture_id: Option<&str>,
         now: OffsetDateTime,
     ) -> Result<bool, StoreError> {
+        if self
+            .fail_next_record_capture_outcome
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(StoreError::Failed(
+                "injected record_capture_outcome store error".to_owned(),
+            ));
+        }
         let rows = self.rows.lock().unwrap();
         let Some(row) = rows.get(&(creator.to_owned(), bundle_id.to_owned())) else {
             return Ok(false);
@@ -1257,8 +1299,17 @@ impl CorrelationStore for MemoryStore {
         session_id: &str,
         lease_token: &str,
         release_claim: bool,
+        reset_definitive_outcome: bool,
         now: OffsetDateTime,
     ) -> Result<bool, StoreError> {
+        if self
+            .fail_next_end_capture_attempt
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(StoreError::Failed(
+                "injected end_capture_attempt store error".to_owned(),
+            ));
+        }
         let mut rows = self.rows.lock().unwrap();
         let Some(row) = rows.get_mut(&(creator.to_owned(), bundle_id.to_owned())) else {
             return Ok(false);
@@ -1276,6 +1327,14 @@ impl CorrelationStore for MemoryStore {
             let mut sessions = self.sessions.lock().unwrap();
             if let Some(sess) = sessions.get_mut(&("paypal".to_owned(), session_id.to_owned())) {
                 sess.capture_attempt += 1;
+                if reset_definitive_outcome
+                    && matches!(
+                        sess.capture_outcome,
+                        Some(CaptureOutcome::Definitive | CaptureOutcome::Captured)
+                    )
+                {
+                    sess.capture_outcome = None;
+                }
             }
         }
         Ok(true)

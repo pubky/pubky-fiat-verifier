@@ -321,7 +321,8 @@ const CORR_SELECT: &str = "\
     c.return_origin, c.session_attempt, c.payment_intent, c.amount_matched, \
     c.paid_at, c.paid_session_id, c.capture_claim, c.capture_claimed_at, \
     c.capture_lease_token, c.capture_lease_until, c.reversal_seen_at, c.mint_nonce, \
-    cur.status AS session_status, cur.retiring_at AS retiring_at";
+    cur.status AS session_status, cur.retiring_at AS retiring_at, \
+    cur.capture_attempt AS session_capture_attempt";
 
 const CORR_FROM: &str = "\
     FROM correlations c \
@@ -387,6 +388,7 @@ fn row_to_correlation(row: &sqlx::postgres::PgRow) -> Result<Correlation, StoreE
             })
             .transpose()?,
         retiring_at: row.try_get("retiring_at").map_err(db_err)?,
+        session_capture_attempt: row.try_get("session_capture_attempt").map_err(db_err)?,
     })
 }
 
@@ -1652,6 +1654,7 @@ impl CorrelationStore for PostgresStore {
         session_id: &str,
         lease_token: &str,
         release_claim: bool,
+        reset_definitive_outcome: bool,
         now: OffsetDateTime,
     ) -> Result<bool, StoreError> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
@@ -1688,12 +1691,17 @@ impl CorrelationStore for PostgresStore {
             .await
             .map_err(db_err)?;
             sqlx::query(
-                "UPDATE checkout_sessions SET capture_attempt = capture_attempt + 1 \
+                "UPDATE checkout_sessions \
+                 SET capture_attempt = capture_attempt + 1, \
+                     capture_outcome = CASE \
+                       WHEN $4 AND capture_outcome IN ('definitive', 'captured') THEN NULL \
+                       ELSE capture_outcome END \
                  WHERE processor = 'paypal' AND session_id = $3 AND creator = $1 AND bundle_id = $2",
             )
             .bind(creator)
             .bind(bundle_id)
             .bind(session_id)
+            .bind(reset_definitive_outcome)
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;

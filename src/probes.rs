@@ -5,13 +5,20 @@
 //! host (`api-m.sandbox.paypal.com`) or a loopback test server. Never logs or
 //! prints secret values.
 
-use std::time::Instant;
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
+use time::OffsetDateTime;
 
-use crate::gate::{GateResults, CANDIDATE_CAPTURE_REFUSALS, DEFINITIVE_CAPTURE_REFUSALS};
+use crate::gate::{
+    GateResults, CANDIDATE_CAPTURE_REFUSALS, DEFAULT_PAYPAL_ORDER_TTL_SECONDS,
+    DEFINITIVE_CAPTURE_REFUSALS, PAYPAL_APPROVAL_WINDOW,
+};
 use crate::paypal::{classify_capture_error, PaypalError, PaypalProcessor};
 use crate::stripe::{StripeError, StripeProcessor};
+
+const PAYPAL_REQUEST_ID_RETENTION: Duration = Duration::from_secs(6 * 3600);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -297,13 +304,30 @@ pub struct StripeProbeOptions {
 
 #[derive(Clone, Debug, Default)]
 pub struct PaypalProbeOptions {
-    /// Already-approved order id for E8/E16/E17 probes (in sandbox, approved via
+    /// Already-approved order id created WITH `ORDER_COMPLETE_ON_PAYMENT_APPROVAL`
+    /// for E8 post-approval observation.
+    pub approved_instructed_order_id: Option<String>,
+    /// Already-approved order id for E16/E17 probes (in sandbox, approved via
     /// the buyer redirect URL; in mock tests, approved programmatically).
     pub approved_order_id: Option<String>,
     /// Expired never-approved order id for E7.
     pub expired_order_id: Option<String>,
-    /// Already-completed order id past its window for E14.
+    /// Already-completed (or PENDING-capture) order id past its window for E14.
     pub completed_order_id: Option<String>,
+    /// Optional PayPal order redirect TTL seconds used to check E14's elapsed
+    /// window (`ttl + PAYPAL_APPROVAL_WINDOW`; defaults to `DEFAULT_PAYPAL_ORDER_TTL_SECONDS`).
+    pub order_ttl_seconds: Option<u64>,
+    /// Pre-captured order id whose `PayPal-Request-Id` retention (>= 6 h) is
+    /// replayed for E16.
+    pub retention_order_id: Option<String>,
+    /// `PayPal-Request-Id` originally sent when capturing `retention_order_id`.
+    pub retention_request_id: Option<String>,
+    /// Capture id originally returned for `retention_order_id` / `retention_request_id`.
+    pub retention_expected_capture_id: Option<String>,
+    /// Timestamp when `retention_order_id` was originally captured.
+    pub retention_captured_at: Option<OffsetDateTime>,
+    /// Optional wall-clock override for deterministic tests (defaults to UTC now).
+    pub now: Option<OffsetDateTime>,
     /// Number of immediate read iterations for E17 capture-read settle lag.
     pub settle_probe_reads: usize,
 }
@@ -348,8 +372,10 @@ pub async fn run_stripe_probes(
     let success_url = "https://example.test/marketplace?checkout=return";
     let cancel_url = "https://example.test/marketplace?checkout=cancel";
 
-    // E1 + E4: create an open session (without payment_method_types), inspect methods,
-    // expire it, then verify expiring an already-expired session returns a 4xx error.
+    // E1 + E2 + E4: create an open session (without payment_method_types), inspect
+    // offered payment methods, expire it, verify repeat expire returns 4xx, and
+    // require a verified `complete` session for E1 (complete expire refusal) and
+    // E2 (complete status + Checkout PaymentIntent cancel refusal).
     let e1_key = format!("probe-e1-{run_tag}");
     match stripe
         .create_checkout_session(
@@ -364,21 +390,32 @@ pub async fn run_stripe_probes(
         .await
     {
         Ok(created) => {
-            outcomes.push(ProbeOutcome {
-                claim: "E4",
-                processor: ProbeProcessor::Stripe,
-                status: ProbeStatus::Passed,
-                detail: format!(
-                    "created session {} offered payment_method_types={:?}",
-                    created.id, created.payment_method_types
-                ),
-            });
+            if created.payment_method_types.is_empty() {
+                outcomes.push(ProbeOutcome {
+                    claim: "E4",
+                    processor: ProbeProcessor::Stripe,
+                    status: ProbeStatus::Skipped,
+                    detail: format!(
+                        "created session {} omitted payment_method_types; dynamic methods not observed",
+                        created.id
+                    ),
+                });
+            } else {
+                outcomes.push(ProbeOutcome {
+                    claim: "E4",
+                    processor: ProbeProcessor::Stripe,
+                    status: ProbeStatus::Passed,
+                    detail: format!(
+                        "created session {} offered payment_method_types={:?}",
+                        created.id, created.payment_method_types
+                    ),
+                });
+            }
             match stripe.expire_session(&created.id).await {
                 Ok(expired) if expired.status.as_deref() == Some("expired") => {
-                    // Expiring an already-expired session must return 4xx.
                     let second = stripe.expire_session(&created.id).await;
                     let second_ok = matches!(&second, Err(e) if e.is_client_error());
-                    let mut detail = match &second {
+                    let base_detail = match &second {
                         Err(e) => format!(
                             "open->expired succeeded; repeat expire returned {}",
                             format_stripe_err_shape(e)
@@ -388,63 +425,199 @@ pub async fn run_stripe_probes(
                             s.status
                         ),
                     };
-                    let mut passed = second_ok;
+
                     if let Some(complete_id) = opts.complete_session_id.as_deref() {
-                        match stripe.expire_session(complete_id).await {
-                            Err(e) if e.is_client_error() => {
-                                detail.push_str(&format!(
-                                    "; complete session expire returned {}",
-                                    format_stripe_err_shape(&e)
-                                ));
+                        match stripe.retrieve_session(complete_id).await {
+                            Ok(complete_sess) => {
+                                if complete_sess.status.as_deref() != Some("complete") {
+                                    outcomes.push(ProbeOutcome {
+                                        claim: "E1",
+                                        processor: ProbeProcessor::Stripe,
+                                        status: if second_ok {
+                                            ProbeStatus::Skipped
+                                        } else {
+                                            ProbeStatus::Failed
+                                        },
+                                        detail: format!(
+                                            "{base_detail}; supplied session {complete_id} has status={:?} (expected complete)",
+                                            complete_sess.status
+                                        ),
+                                    });
+                                    outcomes.push(ProbeOutcome {
+                                        claim: "E2",
+                                        processor: ProbeProcessor::Stripe,
+                                        status: if created.status.as_deref() == Some("open") {
+                                            ProbeStatus::Skipped
+                                        } else {
+                                            ProbeStatus::Failed
+                                        },
+                                        detail: format!(
+                                            "observed open={:?} -> expired={:?}, but supplied session {complete_id} has status={:?} (expected complete)",
+                                            created.status, expired.status, complete_sess.status
+                                        ),
+                                    });
+                                } else {
+                                    let complete_expire = stripe.expire_session(complete_id).await;
+                                    let complete_expire_ok =
+                                        matches!(&complete_expire, Err(e) if e.is_client_error());
+                                    outcomes.push(ProbeOutcome {
+                                        claim: "E1",
+                                        processor: ProbeProcessor::Stripe,
+                                        status: if second_ok && complete_expire_ok {
+                                            ProbeStatus::Passed
+                                        } else {
+                                            ProbeStatus::Failed
+                                        },
+                                        detail: format!(
+                                            "{base_detail}; complete session {complete_id} expire returned {}",
+                                            match &complete_expire {
+                                                Err(e) => format_stripe_err_shape(e),
+                                                Ok(s) => format!("unexpected 2xx status={:?}", s.status),
+                                            }
+                                        ),
+                                    });
+
+                                    if created.status.as_deref() != Some("open") {
+                                        outcomes.push(ProbeOutcome {
+                                            claim: "E2",
+                                            processor: ProbeProcessor::Stripe,
+                                            status: ProbeStatus::Failed,
+                                            detail: format!(
+                                                "newly created session had unexpected status={:?} (expected open)",
+                                                created.status
+                                            ),
+                                        });
+                                    } else if let Some(pi_id) =
+                                        complete_sess.payment_intent.as_deref()
+                                    {
+                                        match stripe.cancel_payment_intent(pi_id).await {
+                                            Err(e) if e.is_client_error() => {
+                                                outcomes.push(ProbeOutcome {
+                                                    claim: "E2",
+                                                    processor: ProbeProcessor::Stripe,
+                                                    status: ProbeStatus::Passed,
+                                                    detail: format!(
+                                                        "observed statuses open/expired/complete; PI {pi_id} cancel refused with {}",
+                                                        format_stripe_err_shape(&e)
+                                                    ),
+                                                });
+                                            }
+                                            Err(e) => {
+                                                outcomes.push(ProbeOutcome {
+                                                    claim: "E2",
+                                                    processor: ProbeProcessor::Stripe,
+                                                    status: ProbeStatus::Failed,
+                                                    detail: format!(
+                                                        "PI {pi_id} cancel probe errored: {}",
+                                                        format_stripe_err_shape(&e)
+                                                    ),
+                                                });
+                                            }
+                                            Ok(pi) => {
+                                                outcomes.push(ProbeOutcome {
+                                                    claim: "E2",
+                                                    processor: ProbeProcessor::Stripe,
+                                                    status: ProbeStatus::Failed,
+                                                    detail: format!(
+                                                        "PI {} cancel unexpectedly succeeded (status={:?})",
+                                                        pi.id, pi.status
+                                                    ),
+                                                });
+                                            }
+                                        }
+                                    } else {
+                                        outcomes.push(ProbeOutcome {
+                                            claim: "E2",
+                                            processor: ProbeProcessor::Stripe,
+                                            status: ProbeStatus::Skipped,
+                                            detail: format!(
+                                                "observed open/expired/complete, but complete session {complete_id} has no payment_intent to test merchant cancel refusal"
+                                            ),
+                                        });
+                                    }
+                                }
                             }
-                            other => {
-                                passed = false;
-                                detail.push_str(&format!(
-                                    "; complete session expire unexpected: {other:?}"
-                                ));
+                            Err(err) => {
+                                let msg = format!(
+                                    "retrieve complete session {complete_id} failed: {}",
+                                    format_stripe_err_shape(&err)
+                                );
+                                outcomes.push(ProbeOutcome {
+                                    claim: "E1",
+                                    processor: ProbeProcessor::Stripe,
+                                    status: ProbeStatus::Failed,
+                                    detail: format!("{base_detail}; {msg}"),
+                                });
+                                outcomes.push(ProbeOutcome {
+                                    claim: "E2",
+                                    processor: ProbeProcessor::Stripe,
+                                    status: ProbeStatus::Failed,
+                                    detail: msg,
+                                });
                             }
                         }
+                    } else {
+                        outcomes.push(ProbeOutcome {
+                            claim: "E1",
+                            processor: ProbeProcessor::Stripe,
+                            status: if second_ok {
+                                ProbeStatus::Skipped
+                            } else {
+                                ProbeStatus::Failed
+                            },
+                            detail: format!(
+                                "{base_detail}; pass --stripe-complete-session <cs_test_...> to verify expiring a complete session is refused"
+                            ),
+                        });
+                        outcomes.push(ProbeOutcome {
+                            claim: "E2",
+                            processor: ProbeProcessor::Stripe,
+                            status: if created.status.as_deref() == Some("open") {
+                                ProbeStatus::Skipped
+                            } else {
+                                ProbeStatus::Failed
+                            },
+                            detail: format!(
+                                "observed statuses open={:?} -> expired={:?}; pass --stripe-complete-session <cs_test_...> to observe complete status and PI cancel refusal",
+                                created.status, expired.status
+                            ),
+                        });
                     }
+                }
+                Ok(other) => {
+                    let msg = format!(
+                        "expire_session returned non-expired status={:?}",
+                        other.status
+                    );
                     outcomes.push(ProbeOutcome {
                         claim: "E1",
                         processor: ProbeProcessor::Stripe,
-                        status: if passed {
-                            ProbeStatus::Passed
-                        } else {
-                            ProbeStatus::Failed
-                        },
-                        detail,
+                        status: ProbeStatus::Failed,
+                        detail: msg.clone(),
                     });
                     outcomes.push(ProbeOutcome {
                         claim: "E2",
                         processor: ProbeProcessor::Stripe,
-                        status: ProbeStatus::Passed,
-                        detail: format!(
-                            "observed statuses open={:?} -> expired={:?}",
-                            created.status, expired.status
-                        ),
-                    });
-                }
-                Ok(other) => {
-                    outcomes.push(ProbeOutcome {
-                        claim: "E1",
-                        processor: ProbeProcessor::Stripe,
                         status: ProbeStatus::Failed,
-                        detail: format!(
-                            "expire_session returned non-expired status={:?}",
-                            other.status
-                        ),
+                        detail: msg,
                     });
                 }
                 Err(err) => {
+                    let msg = format!(
+                        "expire_session on open session failed: {}",
+                        format_stripe_err_shape(&err)
+                    );
                     outcomes.push(ProbeOutcome {
                         claim: "E1",
                         processor: ProbeProcessor::Stripe,
                         status: ProbeStatus::Failed,
-                        detail: format!(
-                            "expire_session on open session failed: {}",
-                            format_stripe_err_shape(&err)
-                        ),
+                        detail: msg.clone(),
+                    });
+                    outcomes.push(ProbeOutcome {
+                        claim: "E2",
+                        processor: ProbeProcessor::Stripe,
+                        status: ProbeStatus::Failed,
+                        detail: msg,
                     });
                 }
             }
@@ -454,18 +627,14 @@ pub async fn run_stripe_probes(
                 "create_checkout_session failed: {}",
                 format_stripe_err_shape(&err)
             );
-            outcomes.push(ProbeOutcome {
-                claim: "E1",
-                processor: ProbeProcessor::Stripe,
-                status: ProbeStatus::Failed,
-                detail: msg.clone(),
-            });
-            outcomes.push(ProbeOutcome {
-                claim: "E4",
-                processor: ProbeProcessor::Stripe,
-                status: ProbeStatus::Failed,
-                detail: msg,
-            });
+            for claim in ["E1", "E2", "E4"] {
+                outcomes.push(ProbeOutcome {
+                    claim,
+                    processor: ProbeProcessor::Stripe,
+                    status: ProbeStatus::Failed,
+                    detail: msg.clone(),
+                });
+            }
         }
     }
 
@@ -477,7 +646,7 @@ pub async fn run_stripe_probes(
         detail: "Official Stripe docs confirm GET /v1/checkout/sessions has no client_reference_id filter".to_owned(),
     });
 
-    // E9: idempotent create replay returns identical session id.
+    // E9: sequential idempotent replay, parameter-mismatch refusal, and concurrent replay.
     let e9_key = format!("probe-e9-{run_tag}");
     let first = stripe
         .create_checkout_session(
@@ -503,12 +672,94 @@ pub async fn run_stripe_probes(
         .await;
     match (first, second) {
         (Ok(a), Ok(b)) if a.id == b.id => {
+            let mismatch = stripe
+                .create_checkout_session(
+                    &format!("probe_{run_tag}_e9"),
+                    &e9_key,
+                    1600,
+                    "usd",
+                    "FV-3 claim probe E9 mismatch",
+                    success_url,
+                    cancel_url,
+                )
+                .await;
+            let mismatch_ok = matches!(&mismatch, Err(e) if e.is_client_error());
+
+            let conc_key = format!("probe-e9-conc-{run_tag}");
+            let conc_ref = format!("probe_{run_tag}_e9_conc");
+            let (c1, c2) = tokio::join!(
+                stripe.create_checkout_session(
+                    &conc_ref,
+                    &conc_key,
+                    1500,
+                    "usd",
+                    "FV-3 claim probe E9 concurrent",
+                    success_url,
+                    cancel_url,
+                ),
+                stripe.create_checkout_session(
+                    &conc_ref,
+                    &conc_key,
+                    1500,
+                    "usd",
+                    "FV-3 claim probe E9 concurrent",
+                    success_url,
+                    cancel_url,
+                ),
+            );
+            let (conc_ok, conc_detail, conc_id) = match (c1, c2) {
+                (Ok(x), Ok(y)) if x.id == y.id => (
+                    true,
+                    format!("concurrent replay returned identical session id {}", x.id),
+                    Some(x.id),
+                ),
+                (Ok(x), Err(e)) | (Err(e), Ok(x)) if e.is_client_error() => (
+                    true,
+                    format!(
+                        "concurrent replay produced session {} and 4xx conflict {}",
+                        x.id,
+                        format_stripe_err_shape(&e)
+                    ),
+                    Some(x.id),
+                ),
+                (Ok(x), Ok(y)) => (
+                    false,
+                    format!(
+                        "concurrent replay minted two sessions: {} vs {}",
+                        x.id, y.id
+                    ),
+                    Some(x.id),
+                ),
+                (x, y) => (
+                    false,
+                    format!(
+                        "concurrent replay errored: first={:?} second={:?}",
+                        x.err(),
+                        y.err()
+                    ),
+                    None,
+                ),
+            };
             let _ = stripe.expire_session(&a.id).await;
+            if let Some(cid) = conc_id {
+                let _ = stripe.expire_session(&cid).await;
+            }
             outcomes.push(ProbeOutcome {
                 claim: "E9",
                 processor: ProbeProcessor::Stripe,
-                status: ProbeStatus::Passed,
-                detail: format!("idempotent replay returned identical session id {}", a.id),
+                status: if mismatch_ok && conc_ok {
+                    ProbeStatus::Passed
+                } else {
+                    ProbeStatus::Failed
+                },
+                detail: format!(
+                    "sequential replay returned identical session id {}; mismatch={}; {conc_detail}",
+                    a.id,
+                    match &mismatch {
+                        Err(e) => format_stripe_err_shape(e),
+                        Ok(s) => format!("unexpected 2xx {}", s.id),
+                    }
+                ),
             });
         }
         (Ok(a), Ok(b)) => {
@@ -626,7 +877,13 @@ pub async fn run_paypal_probes(
         detail: "Official Orders v2 reference confirms no cancel or void endpoint".to_owned(),
     });
 
+    let now = opts.now.unwrap_or_else(OffsetDateTime::now_utc);
+
     // E8 (FV-3 gate step 1): create WITH and WITHOUT processing_instruction.
+    // Creating an instructed order alone does not observe post-approval behavior:
+    // require either an explicit 4xx API refusal on create OR observing a buyer-
+    // approved instructed order (`approved_instructed_order_id`). Transport/5xx
+    // errors on either create call always fail.
     let with_instr = paypal
         .create_order_with_instruction(
             &format!("probe_{run_tag}_e8_with"),
@@ -653,26 +910,92 @@ pub async fn run_paypal_probes(
         .await;
     match (&with_instr, &without_instr) {
         (Ok(w), Ok(wo)) => {
-            outcomes.push(ProbeOutcome {
-                claim: "E8",
-                processor: ProbeProcessor::Paypal,
-                status: ProbeStatus::Passed,
-                detail: format!(
-                    "create with instruction accepted (order {} status={:?}); without accepted (order {} status={:?}); approve in sandbox and read without capturing to confirm paypal_auto_capture",
-                    w.id, w.status, wo.id, wo.status
-                ),
-            });
+            if let Some(inst_id) = opts.approved_instructed_order_id.as_deref() {
+                match paypal.retrieve_order(inst_id).await {
+                    Ok(order) => {
+                        let status = order.status.as_deref();
+                        let has_cap = order.has_any_capture();
+                        if status == Some("APPROVED") && !has_cap {
+                            outcomes.push(ProbeOutcome {
+                                claim: "E8",
+                                processor: ProbeProcessor::Paypal,
+                                status: ProbeStatus::Passed,
+                                detail: format!(
+                                    "instructed order {} stayed APPROVED with 0 captures after approval (paypal_auto_capture=false); create with/without accepted ({}, {})",
+                                    order.id, w.id, wo.id
+                                ),
+                            });
+                        } else if status == Some("COMPLETED") && has_cap {
+                            outcomes.push(ProbeOutcome {
+                                claim: "E8",
+                                processor: ProbeProcessor::Paypal,
+                                status: ProbeStatus::Passed,
+                                detail: format!(
+                                    "instructed order {} auto-captured on approval (status=COMPLETED, captures={}; paypal_auto_capture=true); create with/without accepted ({}, {})",
+                                    order.id,
+                                    order.all_captures().count(),
+                                    w.id,
+                                    wo.id
+                                ),
+                            });
+                        } else {
+                            outcomes.push(ProbeOutcome {
+                                claim: "E8",
+                                processor: ProbeProcessor::Paypal,
+                                status: ProbeStatus::Skipped,
+                                detail: format!(
+                                    "instructed order {} has status={status:?} captures={} (post-approval outcome not yet observed)",
+                                    order.id,
+                                    order.all_captures().count()
+                                ),
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        outcomes.push(ProbeOutcome {
+                            claim: "E8",
+                            processor: ProbeProcessor::Paypal,
+                            status: ProbeStatus::Failed,
+                            detail: format!(
+                                "failed to read approved instructed order {inst_id}: {}",
+                                format_paypal_err_shape(&err)
+                            ),
+                        });
+                    }
+                }
+            } else {
+                outcomes.push(ProbeOutcome {
+                    claim: "E8",
+                    processor: ProbeProcessor::Paypal,
+                    status: ProbeStatus::Skipped,
+                    detail: format!(
+                        "create with instruction accepted (order {} status={:?}); without accepted (order {} status={:?}); approve an instructed order and pass --paypal-approved-instructed-order <ORDER_ID> to observe post-approval behavior",
+                        w.id, w.status, wo.id, wo.status
+                    ),
+                });
+            }
         }
-        (Err(err), Ok(wo)) => {
+        (Err(err @ PaypalError::Api { status, .. }), Ok(wo)) if (400..500).contains(status) => {
             outcomes.push(ProbeOutcome {
                 claim: "E8",
                 processor: ProbeProcessor::Paypal,
                 status: ProbeStatus::Passed,
                 detail: format!(
-                    "create with ORDER_COMPLETE_ON_PAYMENT_APPROVAL refused ({}); create without accepted (order {} status={:?})",
+                    "create with ORDER_COMPLETE_ON_PAYMENT_APPROVAL explicitly refused with 4xx ({}); control create without accepted (order {} status={:?})",
                     format_paypal_err_shape(err),
                     wo.id,
                     wo.status
+                ),
+            });
+        }
+        (Err(err), Ok(_)) => {
+            outcomes.push(ProbeOutcome {
+                claim: "E8",
+                processor: ProbeProcessor::Paypal,
+                status: ProbeStatus::Failed,
+                detail: format!(
+                    "create_order with instruction failed with non-4xx error: {}",
+                    format_paypal_err_shape(err)
                 ),
             });
         }
@@ -689,7 +1012,7 @@ pub async fn run_paypal_probes(
         }
     }
 
-    // E9 (PayPal create idempotency replay).
+    // E9 (PayPal create idempotency: sequential + concurrent replay).
     let req_id = format!("probe-e9-pp-{run_tag}");
     let r1 = paypal
         .create_order_with_instruction(
@@ -716,15 +1039,78 @@ pub async fn run_paypal_probes(
         )
         .await;
     match (r1, r2) {
-        (Ok(a), Ok(b)) if a.id == b.id => outcomes.push(ProbeOutcome {
-            claim: "E9",
-            processor: ProbeProcessor::Paypal,
-            status: ProbeStatus::Passed,
-            detail: format!(
-                "PayPal-Request-Id replay returned identical order id {}",
-                a.id
-            ),
-        }),
+        (Ok(a), Ok(b)) if a.id == b.id => {
+            let conc_req_id = format!("probe-e9-pp-conc-{run_tag}");
+            let conc_ref = format!("probe_{run_tag}_e9_conc");
+            let (c1, c2) = tokio::join!(
+                paypal.create_order_with_instruction(
+                    &conc_ref,
+                    &conc_req_id,
+                    1200,
+                    "USD",
+                    "FV-3 claim probe E9 PayPal concurrent",
+                    return_url,
+                    cancel_url,
+                    false,
+                ),
+                paypal.create_order_with_instruction(
+                    &conc_ref,
+                    &conc_req_id,
+                    1200,
+                    "USD",
+                    "FV-3 claim probe E9 PayPal concurrent",
+                    return_url,
+                    cancel_url,
+                    false,
+                ),
+            );
+            match (c1, c2) {
+                (Ok(x), Ok(y)) if x.id == y.id => outcomes.push(ProbeOutcome {
+                    claim: "E9",
+                    processor: ProbeProcessor::Paypal,
+                    status: ProbeStatus::Passed,
+                    detail: format!(
+                        "PayPal-Request-Id sequential replay returned {} and concurrent replay returned identical order {}",
+                        a.id, x.id
+                    ),
+                }),
+                (Ok(x), Err(e @ PaypalError::Api { status, .. }))
+                | (Err(e @ PaypalError::Api { status, .. }), Ok(x))
+                    if (400..500).contains(&status) =>
+                {
+                    outcomes.push(ProbeOutcome {
+                        claim: "E9",
+                        processor: ProbeProcessor::Paypal,
+                        status: ProbeStatus::Passed,
+                        detail: format!(
+                            "PayPal-Request-Id sequential replay returned {} and concurrent replay yielded {} + 4xx conflict ({})",
+                            a.id,
+                            x.id,
+                            format_paypal_err_shape(&e)
+                        ),
+                    });
+                }
+                (Ok(x), Ok(y)) => outcomes.push(ProbeOutcome {
+                    claim: "E9",
+                    processor: ProbeProcessor::Paypal,
+                    status: ProbeStatus::Failed,
+                    detail: format!(
+                        "concurrent PayPal-Request-Id replay minted two orders: {} vs {}",
+                        x.id, y.id
+                    ),
+                }),
+                (x, y) => outcomes.push(ProbeOutcome {
+                    claim: "E9",
+                    processor: ProbeProcessor::Paypal,
+                    status: ProbeStatus::Failed,
+                    detail: format!(
+                        "concurrent PayPal E9 failed: first={:?} second={:?}",
+                        x.err(),
+                        y.err()
+                    ),
+                }),
+            }
+        }
         (Ok(a), Ok(b)) => outcomes.push(ProbeOutcome {
             claim: "E9",
             processor: ProbeProcessor::Paypal,
@@ -786,83 +1172,224 @@ pub async fn run_paypal_probes(
         });
     }
 
-    // E16 + E17: when an approved order id is supplied, capture it, replay request id,
-    // attempt second capture with new id (expect ORDER_ALREADY_CAPTURED), and measure read lag.
+    // E16 + E17: pre-read any prior captures so E17 matches ONLY the newly
+    // requested capture; verify exact capture-id replay + ORDER_ALREADY_CAPTURED
+    // + 6 h PayPal-Request-Id retention for E16.
     if let Some(approved_id) = opts.approved_order_id.as_deref() {
-        let req0 = format!("cap-{approved_id}-0");
-        let started = Instant::now();
-        match paypal.capture_order(approved_id, &req0).await {
-            Ok(captured) => {
-                let mut worst_lag_ms = 0u128;
-                let mut saw_capture = false;
-                let reads = opts.settle_probe_reads.max(1);
-                for _ in 0..reads {
-                    if let Ok(read) = paypal.retrieve_order(approved_id).await {
-                        if read.has_any_capture() {
-                            saw_capture = true;
-                            worst_lag_ms = worst_lag_ms.max(started.elapsed().as_millis());
-                            break;
+        let prior_capture_ids: Option<HashSet<String>> =
+            match paypal.retrieve_order(approved_id).await {
+                Ok(before) => Some(before.all_captures().map(|c| c.id.clone()).collect()),
+                Err(err) => {
+                    let msg = format!(
+                        "pre-capture read of {approved_id} failed: {}",
+                        format_paypal_err_shape(&err)
+                    );
+                    for claim in ["E16", "E17"] {
+                        outcomes.push(ProbeOutcome {
+                            claim,
+                            processor: ProbeProcessor::Paypal,
+                            status: ProbeStatus::Failed,
+                            detail: msg.clone(),
+                        });
+                    }
+                    None
+                }
+            };
+        if let Some(prior_capture_ids) = prior_capture_ids {
+            let req0 = format!("cap-{approved_id}-0");
+            let started = Instant::now();
+            match paypal.capture_order(approved_id, &req0).await {
+                Ok(captured) => {
+                    let expected_cap_id = captured
+                        .all_captures()
+                        .find(|c| !prior_capture_ids.contains(&c.id))
+                        .map(|c| c.id.clone());
+                    if let Some(expected_cap_id) = expected_cap_id {
+                        let mut worst_lag_ms = 0u128;
+                        let mut saw_capture = false;
+                        let mut last_read_err: Option<String> = None;
+                        let reads = opts.settle_probe_reads.max(1);
+                        for _ in 0..reads {
+                            match paypal.retrieve_order(approved_id).await {
+                                Ok(read) => {
+                                    if read.capture_by_id(&expected_cap_id).is_some() {
+                                        saw_capture = true;
+                                        worst_lag_ms =
+                                            worst_lag_ms.max(started.elapsed().as_millis());
+                                        break;
+                                    }
+                                }
+                                Err(err) => {
+                                    last_read_err = Some(format_paypal_err_shape(&err));
+                                }
+                            }
+                        }
+                        let lag_ok = saw_capture && worst_lag_ms <= 5 * 60 * 1000;
+                        outcomes.push(ProbeOutcome {
+                            claim: "E17",
+                            processor: ProbeProcessor::Paypal,
+                            status: if lag_ok {
+                                ProbeStatus::Passed
+                            } else {
+                                ProbeStatus::Failed
+                            },
+                            detail: format!(
+                                "order {} requested_capture={expected_cap_id} saw_requested_capture={saw_capture} observed_lag_ms={worst_lag_ms} (5-min gate threshold=300000ms){}",
+                                captured.id,
+                                last_read_err
+                                    .map(|e| format!("; last_read_err={e}"))
+                                    .unwrap_or_default()
+                            ),
+                        });
+
+                        let captured_count = captured.all_captures().count();
+                        let replay = paypal.capture_order(approved_id, &req0).await;
+                        let (replay_ok, replay_detail) = match &replay {
+                            Ok(replayed) => {
+                                let matches_id = replayed.capture_by_id(&expected_cap_id).is_some();
+                                let same_count = replayed.all_captures().count() == captured_count;
+                                let ok = matches_id && same_count;
+                                (
+                                    ok,
+                                    format!(
+                                        "matched_capture_id={matches_id} capture_count={}/{}",
+                                        replayed.all_captures().count(),
+                                        captured_count
+                                    ),
+                                )
+                            }
+                            Err(err) => (false, format_paypal_err_shape(err)),
+                        };
+                        let second = paypal
+                            .capture_order(approved_id, &format!("cap-{approved_id}-1"))
+                            .await;
+                        let already_captured = matches!(&second, Err(err) if {
+                            let (n, issues) = err.error_names();
+                            n.as_deref() == Some("ORDER_ALREADY_CAPTURED")
+                                || issues.iter().any(|i| i == "ORDER_ALREADY_CAPTURED")
+                        });
+                        let immediate_detail = format!(
+                            "same-id replay ({replay_detail}); new-id reply={}",
+                            match &second {
+                                Ok(_) => "unexpected 2xx".to_owned(),
+                                Err(e) => format_paypal_err_shape(e),
+                            }
+                        );
+                        if !(replay_ok && already_captured) {
+                            outcomes.push(ProbeOutcome {
+                                claim: "E16",
+                                processor: ProbeProcessor::Paypal,
+                                status: ProbeStatus::Failed,
+                                detail: immediate_detail,
+                            });
+                        } else if let (
+                            Some(ret_order),
+                            Some(ret_req),
+                            Some(ret_cap),
+                            Some(ret_at),
+                        ) = (
+                            opts.retention_order_id.as_deref(),
+                            opts.retention_request_id.as_deref(),
+                            opts.retention_expected_capture_id.as_deref(),
+                            opts.retention_captured_at,
+                        ) {
+                            let elapsed_secs =
+                                now.unix_timestamp().saturating_sub(ret_at.unix_timestamp());
+                            let required_secs = PAYPAL_REQUEST_ID_RETENTION.as_secs() as i64;
+                            if elapsed_secs < required_secs {
+                                outcomes.push(ProbeOutcome {
+                                    claim: "E16",
+                                    processor: ProbeProcessor::Paypal,
+                                    status: ProbeStatus::Skipped,
+                                    detail: format!(
+                                        "{immediate_detail}; 6 h retention sample {ret_order} is only {elapsed_secs}s old (< {required_secs}s)"
+                                    ),
+                                });
+                            } else {
+                                match paypal.capture_order(ret_order, ret_req).await {
+                                    Ok(ret_replayed)
+                                        if ret_replayed.capture_by_id(ret_cap).is_some() =>
+                                    {
+                                        outcomes.push(ProbeOutcome {
+                                            claim: "E16",
+                                            processor: ProbeProcessor::Paypal,
+                                            status: ProbeStatus::Passed,
+                                            detail: format!(
+                                                "{immediate_detail}; 6 h retention replay on {ret_order} (age={elapsed_secs}s) returned expected capture {ret_cap}"
+                                            ),
+                                        });
+                                    }
+                                    Ok(ret_replayed) => {
+                                        outcomes.push(ProbeOutcome {
+                                            claim: "E16",
+                                            processor: ProbeProcessor::Paypal,
+                                            status: ProbeStatus::Failed,
+                                            detail: format!(
+                                                "{immediate_detail}; 6 h retention replay on {ret_order} did not contain expected capture {ret_cap} (got {:?})",
+                                                ret_replayed
+                                                    .all_captures()
+                                                    .map(|c| c.id.as_str())
+                                                    .collect::<Vec<_>>()
+                                            ),
+                                        });
+                                    }
+                                    Err(err) => {
+                                        outcomes.push(ProbeOutcome {
+                                            claim: "E16",
+                                            processor: ProbeProcessor::Paypal,
+                                            status: ProbeStatus::Failed,
+                                            detail: format!(
+                                                "{immediate_detail}; 6 h retention replay on {ret_order} failed: {}",
+                                                format_paypal_err_shape(&err)
+                                            ),
+                                        });
+                                    }
+                                }
+                            }
+                        } else {
+                            outcomes.push(ProbeOutcome {
+                                claim: "E16",
+                                processor: ProbeProcessor::Paypal,
+                                status: ProbeStatus::Skipped,
+                                detail: format!(
+                                    "{immediate_detail}; 6 h PayPal-Request-Id retention not yet verified (pass --paypal-retention-* after >= 6 h)"
+                                ),
+                            });
+                        }
+                    } else {
+                        let msg = format!(
+                            "capture of order {} returned no newly created capture id (prior_captures={})",
+                            captured.id,
+                            prior_capture_ids.len()
+                        );
+                        for claim in ["E16", "E17"] {
+                            outcomes.push(ProbeOutcome {
+                                claim,
+                                processor: ProbeProcessor::Paypal,
+                                status: ProbeStatus::Failed,
+                                detail: msg.clone(),
+                            });
                         }
                     }
                 }
-                let lag_ok = saw_capture && worst_lag_ms <= 5 * 60 * 1000;
-                outcomes.push(ProbeOutcome {
-                    claim: "E17",
-                    processor: ProbeProcessor::Paypal,
-                    status: if lag_ok {
-                        ProbeStatus::Passed
-                    } else {
-                        ProbeStatus::Failed
-                    },
-                    detail: format!(
-                        "order {} saw_capture={saw_capture} observed_lag_ms={worst_lag_ms} (5-min gate threshold=300000ms)",
-                        captured.id
-                    ),
-                });
-
-                let replay_ok = paypal.capture_order(approved_id, &req0).await.is_ok();
-                let second = paypal
-                    .capture_order(approved_id, &format!("cap-{approved_id}-1"))
-                    .await;
-                let already_captured = matches!(&second, Err(err) if {
-                    let (n, issues) = err.error_names();
-                    n.as_deref() == Some("ORDER_ALREADY_CAPTURED")
-                        || issues.iter().any(|i| i == "ORDER_ALREADY_CAPTURED")
-                });
-                outcomes.push(ProbeOutcome {
-                    claim: "E16",
-                    processor: ProbeProcessor::Paypal,
-                    status: if replay_ok && already_captured {
-                        ProbeStatus::Passed
-                    } else {
-                        ProbeStatus::Failed
-                    },
-                    detail: format!(
-                        "same-id replay_ok={replay_ok}; new-id reply={}",
-                        match &second {
-                            Ok(_) => "unexpected 2xx".to_owned(),
-                            Err(e) => format_paypal_err_shape(e),
-                        }
-                    ),
-                });
-            }
-            Err(err) => {
-                let msg = format!(
-                    "capture of approved order failed: {}",
-                    format_paypal_err_shape(&err)
-                );
-                outcomes.push(ProbeOutcome {
-                    claim: "E16",
-                    processor: ProbeProcessor::Paypal,
-                    status: ProbeStatus::Failed,
-                    detail: msg.clone(),
-                });
-                outcomes.push(ProbeOutcome {
-                    claim: "E17",
-                    processor: ProbeProcessor::Paypal,
-                    status: ProbeStatus::Failed,
-                    detail: msg,
-                });
+                Err(err) => {
+                    let msg = format!(
+                        "capture of approved order failed: {}",
+                        format_paypal_err_shape(&err)
+                    );
+                    outcomes.push(ProbeOutcome {
+                        claim: "E16",
+                        processor: ProbeProcessor::Paypal,
+                        status: ProbeStatus::Failed,
+                        detail: msg.clone(),
+                    });
+                    outcomes.push(ProbeOutcome {
+                        claim: "E17",
+                        processor: ProbeProcessor::Paypal,
+                        status: ProbeStatus::Failed,
+                        detail: msg,
+                    });
+                }
             }
         }
     } else {
@@ -907,20 +1434,67 @@ pub async fn run_paypal_probes(
         });
     }
 
-    // E14: completed order stays readable past its window.
+    // E14: completed or PENDING-capture order stays readable past its window.
     if let Some(completed_id) = opts.completed_order_id.as_deref() {
         match paypal.retrieve_order(completed_id).await {
-            Ok(order) => outcomes.push(ProbeOutcome {
-                claim: "E14",
-                processor: ProbeProcessor::Paypal,
-                status: ProbeStatus::Passed,
-                detail: format!(
-                    "completed order {} stayed readable past window (status={:?}, captures={})",
-                    order.id,
-                    order.status,
-                    order.all_captures().count()
-                ),
-            }),
+            Ok(order) => {
+                let has_completed_or_pending =
+                    order.completed_capture().is_some() || order.pending_capture().is_some();
+                let ttl = opts
+                    .order_ttl_seconds
+                    .unwrap_or(DEFAULT_PAYPAL_ORDER_TTL_SECONDS);
+                let window_secs = ttl.saturating_add(PAYPAL_APPROVAL_WINDOW.as_secs()) as i64;
+                if !has_completed_or_pending {
+                    outcomes.push(ProbeOutcome {
+                        claim: "E14",
+                        processor: ProbeProcessor::Paypal,
+                        status: ProbeStatus::Skipped,
+                        detail: format!(
+                            "order {} has no COMPLETED or PENDING capture (status={:?}, captures={}); cannot confirm E14",
+                            order.id,
+                            order.status,
+                            order.all_captures().count()
+                        ),
+                    });
+                } else if let Some(created_at) = order.created_at_unix() {
+                    let age = now.unix_timestamp().saturating_sub(created_at);
+                    if age >= window_secs {
+                        outcomes.push(ProbeOutcome {
+                            claim: "E14",
+                            processor: ProbeProcessor::Paypal,
+                            status: ProbeStatus::Passed,
+                            detail: format!(
+                                "order {} with COMPLETED/PENDING capture stayed readable past window (age={}s >= {}s, status={:?}, captures={})",
+                                order.id,
+                                age,
+                                window_secs,
+                                order.status,
+                                order.all_captures().count()
+                            ),
+                        });
+                    } else {
+                        outcomes.push(ProbeOutcome {
+                            claim: "E14",
+                            processor: ProbeProcessor::Paypal,
+                            status: ProbeStatus::Skipped,
+                            detail: format!(
+                                "order {} approval window has not elapsed yet (age={}s < required={}s); cannot confirm E14",
+                                order.id, age, window_secs
+                            ),
+                        });
+                    }
+                } else {
+                    outcomes.push(ProbeOutcome {
+                        claim: "E14",
+                        processor: ProbeProcessor::Paypal,
+                        status: ProbeStatus::Skipped,
+                        detail: format!(
+                            "order {} missing valid RFC3339 create_time; cannot verify elapsed window for E14",
+                            order.id
+                        ),
+                    });
+                }
+            }
             Err(err) => outcomes.push(ProbeOutcome {
                 claim: "E14",
                 processor: ProbeProcessor::Paypal,

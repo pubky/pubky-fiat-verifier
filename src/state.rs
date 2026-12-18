@@ -100,6 +100,7 @@ mod tests {
             mint_nonce: 0,
             session_status: None,
             retiring_at: None,
+            session_capture_attempt: None,
         }
     }
 

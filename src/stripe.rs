@@ -240,6 +240,21 @@ impl StripeProcessor {
         Self::parse(response).await
     }
 
+    /// Attempts to cancel a PaymentIntent (used by FV-3 claim probe E2 to
+    /// verify Checkout-created PaymentIntents refuse merchant cancellation).
+    pub async fn cancel_payment_intent(
+        &self,
+        payment_intent_id: &str,
+    ) -> Result<PaymentIntent, StripeError> {
+        let response = self
+            .http
+            .post(self.endpoint(&format!("/v1/payment_intents/{payment_intent_id}/cancel")))
+            .bearer_auth(&self.secret_key)
+            .send()
+            .await?;
+        Self::parse(response).await
+    }
+
     pub async fn retrieve_charge(&self, charge_id: &str) -> Result<Charge, StripeError> {
         let response = self
             .http

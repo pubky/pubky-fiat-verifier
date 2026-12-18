@@ -912,7 +912,14 @@ async fn pull_paypal_session(
 
     // PayPal non-404 closing triggers (§4.1):
     let voided = order.status.as_deref() == Some("VOIDED");
+    // While PayPal auto-capture may be active (E8 unconfirmed or true), keep
+    // orders under observation until a successful read past the full approval
+    // window PLUS CAPTURE_READ_SETTLE so a late auto-capture on a superseded
+    // order cannot miss the refund queue.
+    let past_window_plus_settle_after = after_now.unix_timestamp()
+        >= window_end.saturating_add(ctx.capture_read_settle.as_secs() as i64);
     let settled_after_window = past_window
+        && (!ctx.gate.paypal_auto_capture || past_window_plus_settle_after)
         && fresh_sess
             .capture_attempted_at
             .is_none_or(|at| after_now >= at + ctx.capture_read_settle);
@@ -962,8 +969,10 @@ async fn run_paypal_capture_attempt(
         };
 
     // Step 1: persist classified outcome before any Step 2 re-read using fresh
-    // wall-clock time so expired leases are fenced off (§4.6).
-    let _ = store
+    // wall-clock time so expired leases are fenced off (§4.6). On store failure,
+    // keep the claim held (`ambiguous`) and propagate `StoreError` so we never
+    // release the claim and rotate `capture_attempt` without persisting the refusal.
+    let outcome_persisted = match store
         .record_capture_outcome(
             &correlation.creator,
             &correlation.bundle_id,
@@ -973,7 +982,14 @@ async fn run_paypal_capture_attempt(
             known_capture_id.as_deref(),
             clock.now(),
         )
-        .await;
+        .await
+    {
+        Ok(persisted) => persisted,
+        Err(error) => {
+            tracing::error!(%error, order_id, "record_capture_outcome store failure");
+            return Pulled::StoreError;
+        }
+    };
 
     // Step 2: re-read the order unless Step 1 already returned the body.
     let reread_order = match inline_order {
@@ -982,47 +998,68 @@ async fn run_paypal_capture_attempt(
     };
 
     let Some(re_order) = reread_order else {
-        let _ = store
+        if let Err(error) = store
             .end_capture_attempt(
                 &correlation.creator,
                 &correlation.bundle_id,
                 order_id,
                 lease_token,
                 false,
+                false,
                 clock.now(),
             )
-            .await;
+            .await
+        {
+            tracing::error!(
+                %error,
+                order_id,
+                "end_capture_attempt store failure after unreadable capture reread"
+            );
+            return Pulled::StoreError;
+        }
         return Pulled::Unavailable;
     };
 
-    let _ = store
-        .mark_session_seen(
-            "paypal",
+    let re_obs = observation_for_paypal_order(&re_order, false, clock.now());
+    let reset_on_release = re_obs.reset_definitive_outcome;
+    if let Err(error) = store.mark_session_seen("paypal", order_id, re_obs).await {
+        tracing::error!(
+            %error,
             order_id,
-            observation_for_paypal_order(&re_order, false, clock.now()),
-        )
-        .await;
+            "mark_session_seen store failure after capture reread"
+        );
+        return Pulled::StoreError;
+    }
 
     // Step 2 rules 1–4: reversed, completed+dispute, completed, pending.
     if let Some(pulled) =
         classify_paypal_order_payment(paypal, correlation, order_id, &re_order).await
     {
-        let _ = store
+        if let Err(error) = store
             .end_capture_attempt(
                 &correlation.creator,
                 &correlation.bundle_id,
                 order_id,
                 lease_token,
                 false,
+                false,
                 clock.now(),
             )
-            .await;
+            .await
+        {
+            tracing::error!(
+                %error,
+                order_id,
+                "end_capture_attempt store failure after classified capture"
+            );
+            return Pulled::StoreError;
+        }
         return pulled;
     }
 
     // Step 2 rule 5: no COMPLETED and no PENDING capture.
     let decline_blocked = !ctx.gate.decline_final && re_order.has_declined_or_failed_capture();
-    let release_claim = if decline_blocked {
+    let release_claim = if !outcome_persisted || decline_blocked {
         false
     } else {
         match outcome {
@@ -1035,16 +1072,21 @@ async fn run_paypal_capture_attempt(
         }
     };
 
-    let _ = store
+    if let Err(error) = store
         .end_capture_attempt(
             &correlation.creator,
             &correlation.bundle_id,
             order_id,
             lease_token,
             release_claim,
+            release_claim && reset_on_release,
             clock.now(),
         )
-        .await;
+        .await
+    {
+        tracing::error!(%error, order_id, "end_capture_attempt store failure");
+        return Pulled::StoreError;
+    }
 
     Pulled::Unpaid {
         closed: false,

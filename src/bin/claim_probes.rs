@@ -59,6 +59,13 @@ async fn main() {
                 stripe_opts.failed_async_session_id =
                     Some(next_arg(&args, &mut i, "--stripe-failed-async-session"));
             }
+            "--paypal-approved-instructed-order" => {
+                paypal_opts.approved_instructed_order_id = Some(next_arg(
+                    &args,
+                    &mut i,
+                    "--paypal-approved-instructed-order",
+                ));
+            }
             "--paypal-approved-order" => {
                 paypal_opts.approved_order_id =
                     Some(next_arg(&args, &mut i, "--paypal-approved-order"));
@@ -71,15 +78,53 @@ async fn main() {
                 paypal_opts.completed_order_id =
                     Some(next_arg(&args, &mut i, "--paypal-completed-order"));
             }
+            "--paypal-order-ttl-seconds" => {
+                let raw = next_arg(&args, &mut i, "--paypal-order-ttl-seconds");
+                match raw.parse::<u64>() {
+                    Ok(secs) => paypal_opts.order_ttl_seconds = Some(secs),
+                    Err(_) => {
+                        eprintln!("invalid --paypal-order-ttl-seconds value: {raw}");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            "--paypal-retention-order" => {
+                paypal_opts.retention_order_id =
+                    Some(next_arg(&args, &mut i, "--paypal-retention-order"));
+            }
+            "--paypal-retention-request-id" => {
+                paypal_opts.retention_request_id =
+                    Some(next_arg(&args, &mut i, "--paypal-retention-request-id"));
+            }
+            "--paypal-retention-capture-id" => {
+                paypal_opts.retention_expected_capture_id =
+                    Some(next_arg(&args, &mut i, "--paypal-retention-capture-id"));
+            }
+            "--paypal-retention-captured-at" => {
+                let raw = next_arg(&args, &mut i, "--paypal-retention-captured-at");
+                match OffsetDateTime::parse(&raw, &time::format_description::well_known::Rfc3339) {
+                    Ok(ts) => paypal_opts.retention_captured_at = Some(ts),
+                    Err(_) => {
+                        eprintln!("invalid RFC3339 --paypal-retention-captured-at value: {raw}");
+                        std::process::exit(2);
+                    }
+                }
+            }
             "--help" | "-h" => {
                 println!(
                     "Usage: fiat-verifier-claim-probes [--list] [--stripe] [--paypal] [--json]\n\
                      Optional target flags:\n\
                      \x20 --stripe-complete-session <cs_test_...>\n\
                      \x20 --stripe-failed-async-session <cs_test_...>\n\
+                     \x20 --paypal-approved-instructed-order <ORDER_ID>\n\
                      \x20 --paypal-approved-order <ORDER_ID>\n\
                      \x20 --paypal-expired-order <ORDER_ID>\n\
-                     \x20 --paypal-completed-order <ORDER_ID>"
+                     \x20 --paypal-completed-order <ORDER_ID>\n\
+                     \x20 --paypal-order-ttl-seconds <SECONDS>\n\
+                     \x20 --paypal-retention-order <ORDER_ID>\n\
+                     \x20 --paypal-retention-request-id <REQ_ID>\n\
+                     \x20 --paypal-retention-capture-id <CAPTURE_ID>\n\
+                     \x20 --paypal-retention-captured-at <RFC3339>"
                 );
                 return;
             }

@@ -226,6 +226,10 @@ pub(crate) struct MockStripe {
     pub(crate) expire_scripts: Arc<Mutex<VecDeque<StripeExpireScript>>>,
     /// When set, the next session created carries no `expires_at`.
     pub(crate) omit_next_expires_at: Arc<Mutex<bool>>,
+    /// When set, created sessions omit `payment_method_types` (for E4 Skip tests).
+    pub(crate) omit_payment_method_types: Arc<Mutex<bool>>,
+    /// When set, `POST /v1/payment_intents/:id/cancel` succeeds instead of refusing with 400 (for E2 Fail tests).
+    pub(crate) allow_pi_cancel: Arc<Mutex<bool>>,
 }
 
 impl MockStripe {
@@ -368,26 +372,24 @@ async fn mock_create_session(
         }
     }
     let form = String::from_utf8(body.to_vec()).unwrap();
-    {
-        let creates = mock.creates.lock().unwrap();
-        // Stripe idempotency: same key returns the same session, and a
-        // reused key with different parameters is refused.
-        for (index, (key, first_form)) in creates.iter().enumerate() {
-            if *key == idempotency {
-                if *first_form != form {
-                    return (
-                        axum::http::StatusCode::BAD_REQUEST,
-                        Json(json!({"error": {
-                            "type": "idempotency_error",
-                            "message": "Keys for idempotent requests can only be used with the same parameters they were first used with.",
-                        }})),
-                    )
-                        .into_response();
-                }
-                let id = format!("cs_test_{}", index + 1);
-                let session = mock.sessions.lock().unwrap().get(&id).cloned().unwrap();
-                return Json(session).into_response();
+    let mut creates = mock.creates.lock().unwrap();
+    // Stripe idempotency: hold `creates` across check-and-insert so concurrent
+    // same-key requests (e.g. E9 probe) never race to mint two sessions.
+    for (index, (key, first_form)) in creates.iter().enumerate() {
+        if *key == idempotency {
+            if *first_form != form {
+                return (
+                    axum::http::StatusCode::BAD_REQUEST,
+                    Json(json!({"error": {
+                        "type": "idempotency_error",
+                        "message": "Keys for idempotent requests can only be used with the same parameters they were first used with.",
+                    }})),
+                )
+                    .into_response();
             }
+            let id = format!("cs_test_{}", index + 1);
+            let session = mock.sessions.lock().unwrap().get(&id).cloned().unwrap();
+            return Json(session).into_response();
         }
     }
     let mut counter = mock.counter.lock().unwrap();
@@ -411,6 +413,9 @@ async fn mock_create_session(
         "client_reference_id": format!("{CREATOR}_{BUNDLE}"),
         "livemode": false
     });
+    if *mock.omit_payment_method_types.lock().unwrap() {
+        session["payment_method_types"] = json!([]);
+    }
     if std::mem::take(&mut *mock.omit_next_expires_at.lock().unwrap()) {
         session.as_object_mut().unwrap().remove("expires_at");
     }
@@ -418,7 +423,7 @@ async fn mock_create_session(
         .lock()
         .unwrap()
         .insert(id.clone(), session.clone());
-    mock.creates.lock().unwrap().push((idempotency, form));
+    creates.push((idempotency, form));
     Json(session).into_response()
 }
 
@@ -550,6 +555,35 @@ async fn mock_get_payment_intent(
     .into_response()
 }
 
+async fn mock_cancel_payment_intent(
+    State(mock): State<MockStripe>,
+    Path(id): Path<String>,
+) -> axum::response::Response {
+    if *mock.payment_intents_unavailable.lock().unwrap() {
+        return (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": {"type": "api_error"}})),
+        )
+            .into_response();
+    }
+    if *mock.allow_pi_cancel.lock().unwrap() {
+        return Json(json!({
+            "id": id,
+            "object": "payment_intent",
+            "status": "canceled",
+        }))
+        .into_response();
+    }
+    (
+        axum::http::StatusCode::BAD_REQUEST,
+        Json(json!({"error": {
+            "type": "invalid_request_error",
+            "message": "You cannot cancel a PaymentIntent created by Checkout."
+        }})),
+    )
+        .into_response()
+}
+
 async fn mock_get_charge(
     State(mock): State<MockStripe>,
     Path(id): Path<String>,
@@ -587,6 +621,13 @@ pub(crate) fn paypal_mock_signature(
 pub(crate) enum PaypalCaptureScript {
     /// Return an HTTP error without mutating the order.
     Error { status: u16, body: Value },
+    /// Mutate the order's `status` (e.g. to `PAYER_ACTION_REQUIRED`) and return
+    /// an HTTP error so the Step 2 immediate reread observes the new status.
+    ErrorAndSetStatus {
+        status: u16,
+        body: Value,
+        new_order_status: String,
+    },
     /// Create a capture on the order (status e.g. COMPLETED/PENDING/DECLINED),
     /// optionally lagging GET /orders, then return an error (lost response).
     CaptureThenError {
@@ -864,15 +905,14 @@ async fn mock_paypal_create_order(
             .into_response();
     }
     let body_text = String::from_utf8(body.to_vec()).unwrap();
-    {
-        let creates = mock.creates.lock().unwrap();
-        // PayPal-Request-Id idempotency: same id returns the same order.
-        for (index, (key, _)) in creates.iter().enumerate() {
-            if *key == request_id {
-                let id = format!("pporder_{}", index + 1);
-                let order = mock.orders.lock().unwrap().get(&id).cloned().unwrap();
-                return Json(order).into_response();
-            }
+    let mut creates = mock.creates.lock().unwrap();
+    // PayPal-Request-Id idempotency: hold `creates` across check-and-insert so
+    // concurrent same-id requests (e.g. E9 probe) never race to mint two orders.
+    for (index, (key, _)) in creates.iter().enumerate() {
+        if *key == request_id {
+            let id = format!("pporder_{}", index + 1);
+            let order = mock.orders.lock().unwrap().get(&id).cloned().unwrap();
+            return Json(order).into_response();
         }
     }
     let parsed: Value = serde_json::from_str(&body_text).unwrap();
@@ -908,7 +948,7 @@ async fn mock_paypal_create_order(
         .lock()
         .unwrap()
         .insert(id.clone(), order.clone());
-    mock.creates.lock().unwrap().push((request_id, body_text));
+    creates.push((request_id, body_text));
     Json(order).into_response()
 }
 
@@ -993,6 +1033,19 @@ async fn mock_paypal_capture_order(
         match script {
             PaypalCaptureScript::Error { status, body } => {
                 *mock.capture_calls.lock().unwrap() += 1;
+                return (
+                    axum::http::StatusCode::from_u16(status).unwrap(),
+                    Json(body),
+                )
+                    .into_response();
+            }
+            PaypalCaptureScript::ErrorAndSetStatus {
+                status,
+                body,
+                new_order_status,
+            } => {
+                *mock.capture_calls.lock().unwrap() += 1;
+                mock.set_order_status(&id, &new_order_status);
                 return (
                     axum::http::StatusCode::from_u16(status).unwrap(),
                     Json(body),
@@ -1365,6 +1418,10 @@ pub(crate) async fn build_harness_with_stores(
             )
             .route("/v1/charges/{id}", get(mock_get_charge))
             .route("/v1/payment_intents/{id}", get(mock_get_payment_intent))
+            .route(
+                "/v1/payment_intents/{id}/cancel",
+                post(mock_cancel_payment_intent),
+            )
             .with_state(stripe_mock.clone()),
     )
     .await;
@@ -4142,6 +4199,7 @@ macro_rules! impl_delegating_store {
             session_id: &str,
             lease_token: &str,
             release_claim: bool,
+            reset_definitive_outcome: bool,
             now: OffsetDateTime,
         ) -> Result<bool, StoreError> {
             ($on_call)(self, "end_capture_attempt");
@@ -4152,6 +4210,7 @@ macro_rules! impl_delegating_store {
                     session_id,
                     lease_token,
                     release_claim,
+                    reset_definitive_outcome,
                     now,
                 )
                 .await

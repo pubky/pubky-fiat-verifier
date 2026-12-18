@@ -116,6 +116,8 @@ pub struct Correlation {
     pub session_status: Option<SessionStatus>,
     /// Set while a Stripe retire is in progress on the current session (§4.4).
     pub retiring_at: Option<OffsetDateTime>,
+    /// Capture attempt count of the current `(processor, session_id)` joined on read.
+    pub session_capture_attempt: Option<i32>,
 }
 
 /// One row of the `checkout_sessions` ledger (§4.1).
@@ -247,15 +249,14 @@ pub(crate) fn blocked_after_definitive_refusal(
     ) {
         return match trigger {
             CaptureTrigger::Poll => true,
-            CaptureTrigger::Reapproval { event_time } => {
-                matches!(
-                    (event_time, capture_attempted_at),
-                    // Compare at microsecond precision to match Postgres TIMESTAMPTZ storage.
-                    (Some(ev_t), Some(att_t))
-                        if ev_t.unix_timestamp_nanos().div_euclid(1_000)
-                            <= att_t.unix_timestamp_nanos().div_euclid(1_000)
-                )
-            }
+            CaptureTrigger::Reapproval { event_time } => !matches!(
+                (event_time, capture_attempted_at),
+                // Require both valid timestamps and a strictly newer event
+                // (microsecond precision matches Postgres TIMESTAMPTZ storage).
+                (Some(ev_t), Some(att_t))
+                    if ev_t.unix_timestamp_nanos().div_euclid(1_000)
+                        > att_t.unix_timestamp_nanos().div_euclid(1_000)
+            ),
         };
     }
     false
@@ -507,6 +508,7 @@ pub trait CorrelationStore: Send + Sync {
         now: OffsetDateTime,
     ) -> Result<bool, StoreError>;
 
+    #[allow(clippy::too_many_arguments)]
     async fn end_capture_attempt(
         &self,
         creator: &str,
@@ -514,6 +516,7 @@ pub trait CorrelationStore: Send + Sync {
         session_id: &str,
         lease_token: &str,
         release_claim: bool,
+        reset_definitive_outcome: bool,
         now: OffsetDateTime,
     ) -> Result<bool, StoreError>;
 

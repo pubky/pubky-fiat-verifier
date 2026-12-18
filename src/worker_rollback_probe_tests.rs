@@ -776,7 +776,26 @@ async fn claim_probes_pass_against_mock_stripe_and_mock_paypal() {
         .iter()
         .any(|o| o.claim == "E12" && o.status == ProbeStatus::Passed));
 
-    // Seed optional PayPal artifacts: approved order (E16/E17), completed order (E14), expired (E7 = 404).
+    // Seed optional PayPal artifacts:
+    // - approved_instructed_order_id (E8: post-approval observation with no auto-capture)
+    // - approved_order_id (E16 immediate replay & E17 specific capture visibility)
+    // - completed_order_id backdated past order_ttl + PAYPAL_APPROVAL_WINDOW (E14)
+    // - retention_* pre-seeded 6 h old capture replay (E16 6 h retention check)
+    // - expired_order_id (E7 = 404)
+    let now = harness.clock.now();
+    harness.paypal_mock.orders.lock().unwrap().insert(
+        "pp_probe_instructed_approved".into(),
+        json!({
+            "id": "pp_probe_instructed_approved",
+            "status": "APPROVED",
+            "intent": "CAPTURE",
+            "processing_instruction": "NO_INSTRUCTION",
+            "purchase_units": [{
+                "custom_id": "probe_instructed_approved",
+                "amount": {"currency_code": "USD", "value": "19.99"}
+            }]
+        }),
+    );
     harness.paypal_mock.orders.lock().unwrap().insert(
         "pp_probe_approved".into(),
         json!({
@@ -789,12 +808,19 @@ async fn claim_probes_pass_against_mock_stripe_and_mock_paypal() {
             }]
         }),
     );
+    let completed_create_time = (now
+        - time::Duration::seconds(
+            DEFAULT_PAYPAL_ORDER_TTL_SECONDS as i64 + PAYPAL_APPROVAL_WINDOW.as_secs() as i64 + 60,
+        ))
+    .format(&time::format_description::well_known::Rfc3339)
+    .unwrap();
     harness.paypal_mock.orders.lock().unwrap().insert(
         "pp_probe_completed".into(),
         json!({
             "id": "pp_probe_completed",
             "status": "COMPLETED",
             "intent": "CAPTURE",
+            "create_time": completed_create_time,
             "purchase_units": [{
                 "custom_id": "probe_completed",
                 "amount": {"currency_code": "USD", "value": "19.99"},
@@ -806,15 +832,49 @@ async fn claim_probes_pass_against_mock_stripe_and_mock_paypal() {
             }]
         }),
     );
+    harness
+        .paypal_mock
+        .capture_idempotency
+        .lock()
+        .unwrap()
+        .insert(
+            "probe-e16-retention-req".into(),
+            (
+                200,
+                json!({
+                    "id": "pp_probe_retention",
+                    "status": "COMPLETED",
+                    "intent": "CAPTURE",
+                    "purchase_units": [{
+                        "custom_id": "probe_retention",
+                        "amount": {"currency_code": "USD", "value": "19.99"},
+                        "payments": {"captures": [{
+                            "id": "ppcap_probe_retention",
+                            "status": "COMPLETED",
+                            "amount": {"currency_code": "USD", "value": "19.99"}
+                        }]}
+                    }]
+                }),
+            ),
+        );
 
     let paypal_outcomes = run_paypal_probes(
         harness.processors.paypal.as_deref().unwrap(),
         "mockrun",
         &PaypalProbeOptions {
             approved_order_id: Some("pp_probe_approved".into()),
+            approved_instructed_order_id: Some("pp_probe_instructed_approved".into()),
             expired_order_id: Some("pp_probe_expired_404".into()),
             completed_order_id: Some("pp_probe_completed".into()),
+            order_ttl_seconds: Some(DEFAULT_PAYPAL_ORDER_TTL_SECONDS),
+            retention_order_id: Some("pp_probe_retention".into()),
+            retention_request_id: Some("probe-e16-retention-req".into()),
+            retention_expected_capture_id: Some("ppcap_probe_retention".into()),
+            retention_captured_at: Some(
+                now - time::Duration::hours(6) - time::Duration::seconds(1),
+            ),
             settle_probe_reads: 2,
+            now: Some(now),
         },
     )
     .await;
@@ -825,6 +885,14 @@ async fn claim_probes_pass_against_mock_stripe_and_mock_paypal() {
             "PayPal probe {} failed: {}",
             o.claim,
             o.detail
+        );
+    }
+    for claim in ["E1", "E2", "E4", "E9", "E12"] {
+        assert!(
+            stripe_outcomes
+                .iter()
+                .any(|o| o.claim == claim && o.status == ProbeStatus::Passed),
+            "expected Stripe claim {claim} to Pass: {stripe_outcomes:?}"
         );
     }
     for claim in ["E7", "E8", "E9", "E13", "E14", "E16", "E17"] {
@@ -843,6 +911,443 @@ async fn claim_probes_pass_against_mock_stripe_and_mock_paypal() {
         outcomes: all,
     };
     assert!(!report.has_failures());
+}
+
+#[tokio::test]
+async fn claim_probes_strictly_skip_unmet_preconditions_and_fail_processor_errors() {
+    use crate::probes::{
+        run_paypal_probes, run_stripe_probes, PaypalProbeOptions, ProbeOutcome, ProbeStatus,
+        StripeProbeOptions,
+    };
+
+    let find = |outcomes: &[ProbeOutcome], claim: &str| -> ProbeOutcome {
+        outcomes
+            .iter()
+            .find(|o| o.claim == claim)
+            .unwrap_or_else(|| panic!("missing outcome for {claim}: {outcomes:?}"))
+            .clone()
+    };
+
+    // 1. E1, E2, E4: missing complete session skips E1 and E2; empty
+    //    payment_method_types skips E4 (never Passed without observing it).
+    {
+        let harness = dual_harness(NO_AUTO_CAPTURE).await;
+        *harness
+            .stripe_mock
+            .omit_payment_method_types
+            .lock()
+            .unwrap() = true;
+        let out = run_stripe_probes(
+            harness.processors.stripe.as_deref().unwrap(),
+            "skip-e124",
+            &StripeProbeOptions::default(),
+        )
+        .await;
+        assert_eq!(find(&out, "E1").status, ProbeStatus::Skipped);
+        assert_eq!(find(&out, "E2").status, ProbeStatus::Skipped);
+        assert_eq!(find(&out, "E4").status, ProbeStatus::Skipped);
+        assert_eq!(find(&out, "E9").status, ProbeStatus::Passed);
+    }
+
+    // 2. E1 / E2: non-complete session is Skipped; cancellable paid PI fails E2.
+    {
+        let harness = dual_harness(NO_AUTO_CAPTURE).await;
+        let exp = harness.clock.now().unix_timestamp() + 3600;
+        harness.stripe_mock.sessions.lock().unwrap().insert(
+            "cs_still_open".into(),
+            json!({
+                "id": "cs_still_open",
+                "status": "open",
+                "payment_status": "unpaid",
+                "payment_intent": "pi_still_open",
+                "amount_total": 1999,
+                "currency": "usd",
+                "expires_at": exp,
+            }),
+        );
+        let out_open = run_stripe_probes(
+            harness.processors.stripe.as_deref().unwrap(),
+            "noncomplete",
+            &StripeProbeOptions {
+                complete_session_id: Some("cs_still_open".into()),
+                failed_async_session_id: None,
+            },
+        )
+        .await;
+        assert_eq!(find(&out_open, "E1").status, ProbeStatus::Skipped);
+        assert_eq!(find(&out_open, "E2").status, ProbeStatus::Skipped);
+
+        // Now supply a complete session whose PI unexpectedly allows cancellation -> E2 MUST Fail.
+        harness.stripe_mock.sessions.lock().unwrap().insert(
+            "cs_paid_cancelable".into(),
+            json!({
+                "id": "cs_paid_cancelable",
+                "status": "complete",
+                "payment_status": "paid",
+                "payment_intent": "pi_cancelable",
+                "amount_total": 1999,
+                "currency": "usd",
+                "expires_at": exp,
+            }),
+        );
+        *harness.stripe_mock.allow_pi_cancel.lock().unwrap() = true;
+        let out_cancel = run_stripe_probes(
+            harness.processors.stripe.as_deref().unwrap(),
+            "cancelable-pi",
+            &StripeProbeOptions {
+                complete_session_id: Some("cs_paid_cancelable".into()),
+                failed_async_session_id: None,
+            },
+        )
+        .await;
+        assert_eq!(find(&out_cancel, "E1").status, ProbeStatus::Passed);
+        assert_eq!(find(&out_cancel, "E2").status, ProbeStatus::Failed);
+    }
+
+    // 3. E14: fresh order with zero captures MUST NOT pass (Skipped); completed
+    //    order whose approval window has not elapsed yet MUST NOT pass (Skipped);
+    //    404/transport error MUST Fail.
+    {
+        let harness = dual_harness(NO_AUTO_CAPTURE).await;
+        let now = harness.clock.now();
+        let fresh_ct = now
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        harness.paypal_mock.orders.lock().unwrap().insert(
+            "pp_fresh_zero_captures".into(),
+            json!({
+                "id": "pp_fresh_zero_captures",
+                "status": "CREATED",
+                "intent": "CAPTURE",
+                "create_time": fresh_ct,
+                "purchase_units": [{
+                    "custom_id": "fresh_zero",
+                    "amount": {"currency_code": "USD", "value": "19.99"}
+                }]
+            }),
+        );
+        let out_fresh = run_paypal_probes(
+            harness.processors.paypal.as_deref().unwrap(),
+            "e14-fresh",
+            &PaypalProbeOptions {
+                completed_order_id: Some("pp_fresh_zero_captures".into()),
+                now: Some(now),
+                ..PaypalProbeOptions::default()
+            },
+        )
+        .await;
+        assert_eq!(
+            find(&out_fresh, "E14").status,
+            ProbeStatus::Skipped,
+            "E14 must not pass on a freshly created order with zero captures"
+        );
+        assert!(
+            find(&out_fresh, "E9").detail.contains("concurrent replay"),
+            "PayPal E9 must actually run concurrent replay"
+        );
+        assert_eq!(
+            find(&out_fresh, "E8").status,
+            ProbeStatus::Skipped,
+            "E8 must be Skipped until post-approval state of the instructed order is observed"
+        );
+
+        let too_recent_ct = (now - time::Duration::seconds(60))
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        harness.paypal_mock.orders.lock().unwrap().insert(
+            "pp_recent_completed".into(),
+            json!({
+                "id": "pp_recent_completed",
+                "status": "COMPLETED",
+                "intent": "CAPTURE",
+                "create_time": too_recent_ct,
+                "purchase_units": [{
+                    "custom_id": "recent",
+                    "amount": {"currency_code": "USD", "value": "19.99"},
+                    "payments": {"captures": [{
+                        "id": "ppcap_recent",
+                        "status": "COMPLETED",
+                        "amount": {"currency_code": "USD", "value": "19.99"}
+                    }]}
+                }]
+            }),
+        );
+        let out_recent = run_paypal_probes(
+            harness.processors.paypal.as_deref().unwrap(),
+            "e14-recent",
+            &PaypalProbeOptions {
+                completed_order_id: Some("pp_recent_completed".into()),
+                now: Some(now),
+                ..PaypalProbeOptions::default()
+            },
+        )
+        .await;
+        assert_eq!(
+            find(&out_recent, "E14").status,
+            ProbeStatus::Skipped,
+            "E14 must be Skipped when approval window has not elapsed yet"
+        );
+
+        let out_404 = run_paypal_probes(
+            harness.processors.paypal.as_deref().unwrap(),
+            "e14-404",
+            &PaypalProbeOptions {
+                completed_order_id: Some("pp_missing_completed".into()),
+                now: Some(now),
+                ..PaypalProbeOptions::default()
+            },
+        )
+        .await;
+        assert_eq!(find(&out_404, "E14").status, ProbeStatus::Failed);
+    }
+
+    // 4. E8: processor 5xx on the instructed order MUST Fail (not pass because
+    //    control succeeded); 4xx refusal of processing_instruction passes E8.
+    {
+        let harness = dual_harness(NO_AUTO_CAPTURE).await;
+        // Order of create_order calls in run_paypal_probes:
+        // #1 E13 create, #2 E8 instructed, #3 E8 control, #4.. E9.
+        // Put None? Actually E13 calls create_order once first, so let's seed
+        // E13 success? create_errors pops from front, so test E8 via two harnesses:
+        // We can verify by making E8 instructed fail on call #2? Let's just verify
+        // via direct order_get_errors on approved_instructed_order_id (500) -> Failed,
+        // and CREATED status on approved_instructed_order_id -> Skipped.
+        harness.paypal_mock.order_get_errors.lock().unwrap().insert(
+            "pp_e8_err".into(),
+            (500, json!({"name": "INTERNAL_SERVER_ERROR"})),
+        );
+        let out_err = run_paypal_probes(
+            harness.processors.paypal.as_deref().unwrap(),
+            "e8-500",
+            &PaypalProbeOptions {
+                approved_instructed_order_id: Some("pp_e8_err".into()),
+                ..PaypalProbeOptions::default()
+            },
+        )
+        .await;
+        assert_eq!(find(&out_err, "E8").status, ProbeStatus::Failed);
+
+        harness.paypal_mock.orders.lock().unwrap().insert(
+            "pp_e8_created".into(),
+            json!({
+                "id": "pp_e8_created",
+                "status": "CREATED",
+                "intent": "CAPTURE",
+                "purchase_units": [{
+                    "custom_id": "e8_created",
+                    "amount": {"currency_code": "USD", "value": "19.99"}
+                }]
+            }),
+        );
+        let out_unapproved = run_paypal_probes(
+            harness.processors.paypal.as_deref().unwrap(),
+            "e8-created",
+            &PaypalProbeOptions {
+                approved_instructed_order_id: Some("pp_e8_created".into()),
+                ..PaypalProbeOptions::default()
+            },
+        )
+        .await;
+        assert_eq!(find(&out_unapproved, "E8").status, ProbeStatus::Skipped);
+
+        // E8's instructed create_order is the first create_order call in run_paypal_probes:
+        // a 500 on the instructed order must Fail even when the control (#2) succeeds.
+        let harness2 = dual_harness(NO_AUTO_CAPTURE).await;
+        harness2
+            .paypal_mock
+            .create_errors
+            .lock()
+            .unwrap()
+            .push_back((500, json!({"name": "INTERNAL_SERVER_ERROR"})));
+        let out_create_500 = run_paypal_probes(
+            harness2.processors.paypal.as_deref().unwrap(),
+            "e8-create-500",
+            &PaypalProbeOptions::default(),
+        )
+        .await;
+        assert_eq!(
+            find(&out_create_500, "E8").status,
+            ProbeStatus::Failed,
+            "E8 must Fail on 500 error for instructed order even when control succeeds"
+        );
+
+        let harness3 = dual_harness(NO_AUTO_CAPTURE).await;
+        harness3
+            .paypal_mock
+            .create_errors
+            .lock()
+            .unwrap()
+            .push_back((422, json!({"name": "UNPROCESSABLE_ENTITY"})));
+        let out_create_422 = run_paypal_probes(
+            harness3.processors.paypal.as_deref().unwrap(),
+            "e8-create-422",
+            &PaypalProbeOptions::default(),
+        )
+        .await;
+        assert_eq!(find(&out_create_422, "E8").status, ProbeStatus::Passed);
+    }
+
+    // 5. E17: prior DECLINED capture on the order MUST NOT satisfy E17 when the
+    //    newly requested capture is not yet visible on GET.
+    //    E16: without >= 6 h retention artifact, E16 MUST be Skipped (never Passed
+    //    from immediate replay alone); with < 6 h retention timestamp, still Skipped.
+    {
+        let harness = dual_harness(NO_AUTO_CAPTURE).await;
+        let now = harness.clock.now();
+        harness.paypal_mock.orders.lock().unwrap().insert(
+            "pp_prior_declined".into(),
+            json!({
+                "id": "pp_prior_declined",
+                "status": "APPROVED",
+                "intent": "CAPTURE",
+                "purchase_units": [{
+                    "custom_id": "prior_declined",
+                    "amount": {"currency_code": "USD", "value": "19.99"},
+                    "payments": {"captures": [{
+                        "id": "ppcap_old_declined",
+                        "status": "DECLINED",
+                        "amount": {"currency_code": "USD", "value": "19.99"}
+                    }]}
+                }]
+            }),
+        );
+        // E13 captures the unapproved control order first; script its
+        // ORDER_NOT_APPROVED refusal, then script pp_prior_declined's capture to
+        // add `ppcap_new_completed` while keeping GET delayed (showing only
+        // `ppcap_old_declined`). E17 must Fail because the new capture ID is
+        // never observed on GET!
+        {
+            let mut scripts = harness.paypal_mock.capture_scripts.lock().unwrap();
+            scripts.push_back(PaypalCaptureScript::Error {
+                status: 422,
+                body: json!({
+                    "name": "UNPROCESSABLE_ENTITY",
+                    "details": [{"issue": "ORDER_NOT_APPROVED"}]
+                }),
+            });
+            scripts.push_back(PaypalCaptureScript::CaptureWithStatus {
+                order_status: "COMPLETED".into(),
+                capture_status: "COMPLETED".into(),
+                capture_id: Some("ppcap_new_completed".into()),
+                delayed_read: true,
+                with_dispute: false,
+            });
+        }
+        let out_e17 = run_paypal_probes(
+            harness.processors.paypal.as_deref().unwrap(),
+            "e17-prior-declined",
+            &PaypalProbeOptions {
+                approved_order_id: Some("pp_prior_declined".into()),
+                settle_probe_reads: 2,
+                now: Some(now),
+                ..PaypalProbeOptions::default()
+            },
+        )
+        .await;
+        let e17 = find(&out_e17, "E17");
+        assert_eq!(
+            e17.status,
+            ProbeStatus::Failed,
+            "E17 must match the newly requested capture ID, not a pre-existing declined capture: {}",
+            e17.detail
+        );
+        assert!(e17.detail.contains("ppcap_new_completed"), "{}", e17.detail);
+        assert!(
+            e17.detail.contains("saw_requested_capture=false"),
+            "{}",
+            e17.detail
+        );
+        assert_eq!(
+            find(&out_e17, "E16").status,
+            ProbeStatus::Skipped,
+            "E16 must not report 6 h retention Passed from an immediate replay alone"
+        );
+
+        // E16 with retention artifact < 6 h old must still be Skipped.
+        let harness_short = dual_harness(NO_AUTO_CAPTURE).await;
+        harness_short.paypal_mock.orders.lock().unwrap().insert(
+            "pp_short_approved".into(),
+            json!({
+                "id": "pp_short_approved",
+                "status": "APPROVED",
+                "intent": "CAPTURE",
+                "purchase_units": [{
+                    "custom_id": "short_approved",
+                    "amount": {"currency_code": "USD", "value": "19.99"}
+                }]
+            }),
+        );
+        let out_short = run_paypal_probes(
+            harness_short.processors.paypal.as_deref().unwrap(),
+            "e16-short",
+            &PaypalProbeOptions {
+                approved_order_id: Some("pp_short_approved".into()),
+                retention_order_id: Some("pp_short_ret".into()),
+                retention_request_id: Some("short-req".into()),
+                retention_expected_capture_id: Some("ppcap_short".into()),
+                retention_captured_at: Some(now - time::Duration::hours(2)),
+                now: Some(now),
+                ..PaypalProbeOptions::default()
+            },
+        )
+        .await;
+        assert_eq!(find(&out_short, "E16").status, ProbeStatus::Skipped);
+
+        // E16 with >= 6 h retention artifact returning a DIFFERENT capture ID must Fail.
+        let harness_mismatch = dual_harness(NO_AUTO_CAPTURE).await;
+        harness_mismatch.paypal_mock.orders.lock().unwrap().insert(
+            "pp_mm_approved".into(),
+            json!({
+                "id": "pp_mm_approved",
+                "status": "APPROVED",
+                "intent": "CAPTURE",
+                "purchase_units": [{
+                    "custom_id": "mm_approved",
+                    "amount": {"currency_code": "USD", "value": "19.99"}
+                }]
+            }),
+        );
+        harness_mismatch
+            .paypal_mock
+            .capture_idempotency
+            .lock()
+            .unwrap()
+            .insert(
+                "mm-req".into(),
+                (
+                    200,
+                    json!({
+                        "id": "pp_mm_ret",
+                        "status": "COMPLETED",
+                        "intent": "CAPTURE",
+                        "purchase_units": [{
+                            "custom_id": "mm_ret",
+                            "amount": {"currency_code": "USD", "value": "19.99"},
+                            "payments": {"captures": [{
+                                "id": "ppcap_WRONG",
+                                "status": "COMPLETED",
+                                "amount": {"currency_code": "USD", "value": "19.99"}
+                            }]}
+                        }]
+                    }),
+                ),
+            );
+        let out_mm = run_paypal_probes(
+            harness_mismatch.processors.paypal.as_deref().unwrap(),
+            "e16-mismatch",
+            &PaypalProbeOptions {
+                approved_order_id: Some("pp_mm_approved".into()),
+                retention_order_id: Some("pp_mm_ret".into()),
+                retention_request_id: Some("mm-req".into()),
+                retention_expected_capture_id: Some("ppcap_EXPECTED".into()),
+                retention_captured_at: Some(now - time::Duration::hours(7)),
+                now: Some(now),
+                ..PaypalProbeOptions::default()
+            },
+        )
+        .await;
+        assert_eq!(find(&out_mm, "E16").status, ProbeStatus::Failed);
+    }
 }
 
 #[tokio::test]

@@ -575,9 +575,14 @@ struct MintedSession {
 /// minted once. A second expired session answers 503 busy.
 /// Whether a correlation's current session is safe to serve directly (C3).
 fn is_reusable_session(correlation: &Correlation, now_unix: i64) -> bool {
+    let paypal_exhausted = bound_processor(correlation) == Some(ProcessorKind::Paypal)
+        && correlation
+            .session_capture_attempt
+            .is_some_and(|attempts| attempts >= crate::gate::MAX_DEFINITIVE_CAPTURE_ATTEMPTS);
     correlation.state == CorrelationState::Created
         && correlation.session_status == Some(SessionStatus::Open)
         && correlation.retiring_at.is_none()
+        && !paypal_exhausted
         && correlation.checkout_url.is_some()
         && correlation
             .checkout_expires_at

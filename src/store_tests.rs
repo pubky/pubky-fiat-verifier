@@ -509,7 +509,7 @@ mod tests {
 
         // end_capture_attempt ignores stale token and expired lease.
         assert!(!store
-            .end_capture_attempt(CREATOR, "B_CAP", "pp_c1", "wrong_token", true, now)
+            .end_capture_attempt(CREATOR, "B_CAP", "pp_c1", "wrong_token", true, false, now)
             .await
             .unwrap());
         assert!(!store
@@ -519,6 +519,7 @@ mod tests {
                 "pp_c1",
                 &claim.lease_token,
                 true,
+                false,
                 now + lease + Duration::from_secs(1),
             )
             .await
@@ -545,13 +546,15 @@ mod tests {
                 "pp_c1",
                 &claim.lease_token,
                 true,
+                false,
                 now + Duration::from_secs(2),
             )
             .await
             .unwrap());
 
-        // After a Definitive refusal, automatic Poll triggers and stale/original
-        // Reapproval webhooks (event_time <= capture_attempted_at) must NOT re-claim.
+        // After a Definitive refusal, automatic Poll triggers, undated Reapproval
+        // webhooks (event_time == None), and stale/original Reapproval webhooks
+        // (event_time <= capture_attempted_at) must NOT re-claim.
         assert!(store
             .claim_capture(
                 CREATOR,
@@ -561,6 +564,19 @@ mod tests {
                 lease,
                 PAYPAL_APPROVAL_WINDOW,
                 CaptureTrigger::Poll,
+            )
+            .await
+            .unwrap()
+            .is_none());
+        assert!(store
+            .claim_capture(
+                CREATOR,
+                "B_CAP",
+                "pp_c1",
+                now + Duration::from_secs(3),
+                lease,
+                PAYPAL_APPROVAL_WINDOW,
+                CaptureTrigger::Reapproval { event_time: None },
             )
             .await
             .unwrap()
@@ -611,6 +627,9 @@ mod tests {
             )
             .await
             .unwrap());
+        // Atomic lease-checked release with reset_definitive_outcome = true
+        // (e.g. Step 2 reread observed PAYER_ACTION_REQUIRED) clears the refusal
+        // in the same release transaction so the next Poll claims attempt = 2.
         assert!(store
             .end_capture_attempt(
                 CREATOR,
@@ -618,24 +637,11 @@ mod tests {
                 "pp_c1",
                 &claim2.lease_token,
                 true,
+                true,
                 now + Duration::from_secs(5),
             )
             .await
             .unwrap());
-
-        // Poll-only recovery: observing a non-approved state (reset_definitive_outcome)
-        // clears the Definitive gate so a subsequent Poll can claim attempt = 2.
-        store
-            .mark_session_seen(
-                "paypal",
-                "pp_c1",
-                SessionObservation {
-                    reset_definitive_outcome: true,
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
         let claim3 = store
             .claim_capture(
                 CREATOR,
@@ -648,7 +654,7 @@ mod tests {
             )
             .await
             .unwrap()
-            .expect("third claim succeeds after reset_definitive_outcome");
+            .expect("third claim succeeds after atomic reset_definitive_outcome on release");
         assert_eq!(claim3.capture_attempt, 2);
         let refused_at_3 = now + Duration::from_secs(7);
         assert!(store
@@ -670,14 +676,25 @@ mod tests {
                 "pp_c1",
                 &claim3.lease_token,
                 true,
+                true,
                 now + Duration::from_secs(8),
             )
             .await
             .unwrap());
         assert_eq!(MAX_DEFINITIVE_CAPTURE_ATTEMPTS, 3);
+        let (_, sess_c1) = store
+            .find_session("paypal", "pp_c1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sess_c1.capture_attempt, 3);
+        // Also verify current-session `session_capture_attempt` is hydrated on get() for pp_c2/current.
+        let corr_cap = store.get(CREATOR, "B_CAP").await.unwrap().unwrap();
+        assert_eq!(corr_cap.session_id.as_deref(), Some("pp_c2"));
+        assert_eq!(corr_cap.session_capture_attempt, Some(0));
 
-        // Hard cap reached (capture_attempt == 3): neither Poll, reset_definitive_outcome,
-        // nor a fresh Reapproval may claim pp_c1 again.
+        // Hard cap reached (capture_attempt == 3): neither Poll, atomic/seen
+        // reset_definitive_outcome, nor a fresh Reapproval may claim pp_c1 again.
         store
             .mark_session_seen(
                 "paypal",
@@ -717,6 +734,47 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+
+        // Hydrated `session_capture_attempt` reflects attempts on the current session (pp_c2).
+        let c2_claim = store
+            .claim_capture(
+                CREATOR,
+                "B_CAP",
+                "pp_c2",
+                now + Duration::from_secs(9),
+                lease,
+                PAYPAL_APPROVAL_WINDOW,
+                CaptureTrigger::Poll,
+            )
+            .await
+            .unwrap()
+            .expect("pp_c2 claim succeeds");
+        assert!(store
+            .record_capture_outcome(
+                CREATOR,
+                "B_CAP",
+                "pp_c2",
+                &c2_claim.lease_token,
+                CaptureOutcome::Definitive,
+                None,
+                now + Duration::from_secs(9),
+            )
+            .await
+            .unwrap());
+        assert!(store
+            .end_capture_attempt(
+                CREATOR,
+                "B_CAP",
+                "pp_c2",
+                &c2_claim.lease_token,
+                true,
+                false,
+                now + Duration::from_secs(9),
+            )
+            .await
+            .unwrap());
+        let corr_after_c2 = store.get(CREATOR, "B_CAP").await.unwrap().unwrap();
+        assert_eq!(corr_after_c2.session_capture_attempt, Some(1));
 
         // Closed and unresolved orders cannot be claimed.
         assert!(store
@@ -1563,7 +1621,15 @@ RETURNING id;
             .unwrap();
         // End attempt keeping claim (lease cleared -> stale/unleased claim).
         assert!(pg
-            .end_capture_attempt(CREATOR, "OP1", "pp_op1", &claim.lease_token, false, now)
+            .end_capture_attempt(
+                CREATOR,
+                "OP1",
+                "pp_op1",
+                &claim.lease_token,
+                false,
+                false,
+                now,
+            )
             .await
             .unwrap());
 
