@@ -26579,3 +26579,1402 @@ async fn claim_probes_round21_finding2_and_3_attribution_and_single_source_settl
         );
     }
 }
+
+/// Round 22 (`#discussion_r4984078116`) regression test:
+/// - Cross-read sibling `create_time` contradiction (`[T-10s, T-40s]` vs
+///   `[T-40s, T-10s]`) across `replayed`/`second` AND across `replayed`/`E14`
+///   MUST produce identical `E14 = Failed` and `E17 = Failed` verdicts in BOTH
+///   arrival orders (matching intra-response `F6` symmetry by taking the max
+///   individually valid candidate `create_time`), attributing whichever phase
+///   supplied `T-10s`.
+/// - Mixed valid + invalid cross-read candidates (`T-10s` without `order.ut` vs
+///   `T-40s` with `order.ut = T-30s`) MUST prune `T-10s` and retain `T-40s` in
+///   BOTH arrival orders (`A = T-20s` passes `E17`; `A = T-50s` fails `E17`
+///   citing `T-40s`).
+/// - Cross-read `cap_b.create_time = T-10s` vs `cap_b.update_time = T-30s`
+///   MUST fail `E14` and pass `E17` identically in BOTH arrival orders.
+#[tokio::test]
+async fn claim_probes_round22_cross_read_create_time_contradiction_and_ut_symmetry() {
+    use crate::probes::{run_paypal_probes, PaypalProbeOptions, ProbeProcessor, ProbeStatus};
+    use time::format_description::well_known::Rfc3339;
+    use time::{Duration as TimeDuration, OffsetDateTime};
+
+    let now = OffsetDateTime::now_utc()
+        .replace_nanosecond(0)
+        .expect("zero nanos");
+    let fmt = |d: TimeDuration| (now - d).format(&Rfc3339).expect("rfc3339");
+    let t_8h = fmt(TimeDuration::hours(8));
+    let t_50s = fmt(TimeDuration::seconds(50));
+    let t_40s = fmt(TimeDuration::seconds(40));
+    let t_30s = fmt(TimeDuration::seconds(30));
+    let t_20s = fmt(TimeDuration::seconds(20));
+    let t_10s = fmt(TimeDuration::seconds(10));
+
+    let make_cap = |id: &str, status: &str, ct: Option<&str>, ut: Option<&str>| {
+        let mut c = serde_json::json!({
+            "id": id,
+            "status": status,
+            "amount": { "currency_code": "USD", "value": "19.99" },
+        });
+        if let Some(v) = ct {
+            c["create_time"] = serde_json::json!(v);
+        }
+        if let Some(v) = ut {
+            c["update_time"] = serde_json::json!(v);
+        }
+        c
+    };
+    let make_ord = |id: &str,
+                    status: &str,
+                    ct: Option<&str>,
+                    ut: Option<&str>,
+                    caps: Vec<serde_json::Value>| {
+        let mut o = serde_json::json!({
+            "id": id,
+            "intent": "CAPTURE",
+            "status": status,
+            "purchase_units": [{
+                "reference_id": "default",
+                "amount": { "currency_code": "USD", "value": "19.99" },
+                "payments": { "captures": caps }
+            }],
+        });
+        if let Some(v) = ct {
+            o["create_time"] = serde_json::json!(v);
+        }
+        if let Some(v) = ut {
+            o["update_time"] = serde_json::json!(v);
+        }
+        o
+    };
+    let ok_cap = |body: serde_json::Value| PaypalCaptureScript::Error { status: 201, body };
+    let already_captured = || PaypalCaptureScript::Error {
+        status: 422,
+        body: serde_json::json!({
+            "name": "UNPROCESSABLE_ENTITY",
+            "details": [{"issue": "ORDER_ALREADY_CAPTURED"}]
+        }),
+    };
+    let find = |out: &[crate::probes::ProbeOutcome], claim: &str| {
+        out.iter()
+            .find(|o| o.processor == ProbeProcessor::Paypal && o.claim == claim)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing PayPal {claim} in {out:?}"))
+    };
+
+    // Part A: Cross-read contradiction [T-10s, T-40s] vs [T-40s, T-10s] across
+    // (replayed vs second) AND (replayed vs shared E14).
+    for split_with_e14 in [false, true] {
+        for t10_first in [true, false] {
+            let h = dual_harness(NO_AUTO_CAPTURE).await;
+            let tag = format!(
+                "r22_ct_contra_{}_{}",
+                if split_with_e14 { "rep_e14" } else { "rep_sec" },
+                if t10_first { "t10_t40" } else { "t40_t10" }
+            );
+            let ord_id = format!("pp_{tag}");
+            let before = make_ord(&ord_id, "APPROVED", Some(&t_8h), None, vec![]);
+            let pending_a_only = make_ord(
+                &ord_id,
+                "COMPLETED",
+                Some(&t_8h),
+                None,
+                vec![make_cap("cap_a", "PENDING", None, None)],
+            );
+            let (first_ct, second_ct) = if t10_first {
+                (t_10s.as_str(), t_40s.as_str())
+            } else {
+                (t_40s.as_str(), t_10s.as_str())
+            };
+            let replayed = make_ord(
+                &ord_id,
+                "COMPLETED",
+                Some(&t_8h),
+                None,
+                vec![
+                    make_cap("cap_a", "PENDING", None, None),
+                    make_cap("cap_b", "PENDING", Some(first_ct), None),
+                ],
+            );
+            let second_body = make_ord(
+                &ord_id,
+                "COMPLETED",
+                Some(&t_8h),
+                None,
+                vec![
+                    make_cap("cap_a", "PENDING", None, None),
+                    make_cap("cap_b", "PENDING", Some(second_ct), None),
+                ],
+            );
+            let e14_body = make_ord(
+                &ord_id,
+                "COMPLETED",
+                Some(&t_8h),
+                None,
+                vec![
+                    make_cap("cap_a", "COMPLETED", None, Some(&t_20s)),
+                    make_cap(
+                        "cap_b",
+                        "PENDING",
+                        split_with_e14.then_some(second_ct),
+                        None,
+                    ),
+                ],
+            );
+            {
+                let mut scripts = h.paypal_mock.order_get_scripts.lock().unwrap();
+                let q = scripts.entry(ord_id.clone()).or_default();
+                q.push_back((200, before));
+                q.push_back((200, pending_a_only.clone()));
+                q.push_back((200, e14_body));
+            }
+            {
+                let mut by_req = h.paypal_mock.capture_scripts_by_request_id.lock().unwrap();
+                let req0 = by_req.entry(format!("cap-{ord_id}-0")).or_default();
+                req0.push_back(ok_cap(pending_a_only));
+                req0.push_back(ok_cap(replayed));
+                by_req
+                    .entry(format!("cap-{ord_id}-1"))
+                    .or_default()
+                    .push_back(if split_with_e14 {
+                        already_captured()
+                    } else {
+                        ok_cap(second_body)
+                    });
+            }
+            let out = run_paypal_probes(
+                h.processors.paypal.as_deref().unwrap(),
+                &tag,
+                &PaypalProbeOptions {
+                    approved_order_id: Some(ord_id.clone()),
+                    completed_order_id: Some(ord_id),
+                    order_ttl_seconds: Some(3 * 3600),
+                    now: Some(now),
+                    ..PaypalProbeOptions::default()
+                },
+            )
+            .await;
+            let e14 = find(&out, "E14");
+            let e17 = find(&out, "E17");
+            assert_eq!(e14.status, ProbeStatus::Failed, "{tag} E14: {}", e14.detail);
+            assert_eq!(e17.status, ProbeStatus::Failed, "{tag} E17: {}", e17.detail);
+            assert!(
+                e17.detail.contains(&t_10s) && !e17.detail.contains(&t_40s),
+                "{tag} E17 must cite T-10s (max valid candidate), got: {}",
+                e17.detail
+            );
+            let expected_source = if t10_first {
+                "from immediate replay response"
+            } else if split_with_e14 {
+                ""
+            } else {
+                "from new-id capture response"
+            };
+            if !expected_source.is_empty() {
+                assert!(
+                    e17.detail.contains(expected_source),
+                    "{tag} E17 expected source {expected_source:?}, got: {}",
+                    e17.detail
+                );
+            }
+        }
+    }
+
+    // Part B: Mixed valid + invalid cross-read candidates — [T-10s (no ord_ut),
+    // T-40s (ord_ut=T-30s)] in BOTH orders. T-10s is pruned against T-30s while
+    // T-40s stays valid, so A=T-20s passes E17 and A=T-50s fails E17 citing T-40s.
+    for t10_first in [true, false] {
+        for (a_label, a_ut, expect_e17_pass) in [
+            ("a_t20", t_20s.as_str(), true),
+            ("a_t50", t_50s.as_str(), false),
+        ] {
+            let h = dual_harness(NO_AUTO_CAPTURE).await;
+            let tag = format!(
+                "r22_mixed_{a_label}_{}",
+                if t10_first { "t10_first" } else { "t40_first" }
+            );
+            let ord_id = format!("pp_{tag}");
+            let before = make_ord(&ord_id, "APPROVED", Some(&t_8h), None, vec![]);
+            let pending_a_only = make_ord(
+                &ord_id,
+                "COMPLETED",
+                Some(&t_8h),
+                None,
+                vec![make_cap("cap_a", "PENDING", None, None)],
+            );
+            let read_t10 = make_ord(
+                &ord_id,
+                "COMPLETED",
+                Some(&t_8h),
+                None,
+                vec![
+                    make_cap("cap_a", "PENDING", None, None),
+                    make_cap("cap_b", "PENDING", Some(&t_10s), None),
+                ],
+            );
+            let read_t40_ord_t30 = make_ord(
+                &ord_id,
+                "COMPLETED",
+                Some(&t_8h),
+                Some(&t_30s),
+                vec![
+                    make_cap("cap_a", "COMPLETED", None, None),
+                    make_cap("cap_b", "PENDING", Some(&t_40s), None),
+                ],
+            );
+            let (replayed, second_body) = if t10_first {
+                (read_t10, read_t40_ord_t30)
+            } else {
+                (read_t40_ord_t30, read_t10)
+            };
+            let e14_body = make_ord(
+                &ord_id,
+                "COMPLETED",
+                Some(&t_8h),
+                None,
+                vec![
+                    make_cap("cap_a", "COMPLETED", None, Some(a_ut)),
+                    make_cap("cap_b", "PENDING", None, None),
+                ],
+            );
+            {
+                let mut scripts = h.paypal_mock.order_get_scripts.lock().unwrap();
+                let q = scripts.entry(ord_id.clone()).or_default();
+                q.push_back((200, before));
+                q.push_back((200, pending_a_only.clone()));
+                q.push_back((200, e14_body));
+            }
+            {
+                let mut by_req = h.paypal_mock.capture_scripts_by_request_id.lock().unwrap();
+                let req0 = by_req.entry(format!("cap-{ord_id}-0")).or_default();
+                req0.push_back(ok_cap(pending_a_only));
+                req0.push_back(ok_cap(replayed));
+                by_req
+                    .entry(format!("cap-{ord_id}-1"))
+                    .or_default()
+                    .push_back(ok_cap(second_body));
+            }
+            let out = run_paypal_probes(
+                h.processors.paypal.as_deref().unwrap(),
+                &tag,
+                &PaypalProbeOptions {
+                    approved_order_id: Some(ord_id.clone()),
+                    completed_order_id: Some(ord_id),
+                    order_ttl_seconds: Some(3 * 3600),
+                    now: Some(now),
+                    ..PaypalProbeOptions::default()
+                },
+            )
+            .await;
+            let e14 = find(&out, "E14");
+            let e17 = find(&out, "E17");
+            assert_eq!(e14.status, ProbeStatus::Failed, "{tag} E14: {}", e14.detail);
+            if expect_e17_pass {
+                assert_eq!(e17.status, ProbeStatus::Passed, "{tag} E17: {}", e17.detail);
+            } else {
+                assert_eq!(e17.status, ProbeStatus::Failed, "{tag} E17: {}", e17.detail);
+                assert!(
+                    e17.detail.contains(&t_40s) && !e17.detail.contains(&t_10s),
+                    "{tag} E17 must cite valid T-40s (not pruned T-10s), got: {}",
+                    e17.detail
+                );
+            }
+        }
+    }
+
+    // Part C: Cross-read B.create_time = T-10s vs B.update_time = T-30s
+    // symmetry in BOTH arrival orders -> E14 Failed, E17 Passed.
+    for ct_first in [true, false] {
+        let h = dual_harness(NO_AUTO_CAPTURE).await;
+        let tag = format!(
+            "r22_ct_vs_ut_{}",
+            if ct_first { "ct_first" } else { "ut_first" }
+        );
+        let ord_id = format!("pp_{tag}");
+        let before = make_ord(&ord_id, "APPROVED", Some(&t_8h), None, vec![]);
+        let pending_a_only = make_ord(
+            &ord_id,
+            "COMPLETED",
+            Some(&t_8h),
+            None,
+            vec![make_cap("cap_a", "PENDING", None, None)],
+        );
+        let read_ct = make_ord(
+            &ord_id,
+            "COMPLETED",
+            Some(&t_8h),
+            None,
+            vec![
+                make_cap("cap_a", "PENDING", None, None),
+                make_cap("cap_b", "PENDING", Some(&t_10s), None),
+            ],
+        );
+        let read_ut = make_ord(
+            &ord_id,
+            "COMPLETED",
+            Some(&t_8h),
+            None,
+            vec![
+                make_cap("cap_a", "PENDING", None, None),
+                make_cap("cap_b", "PENDING", None, Some(&t_30s)),
+            ],
+        );
+        let (replayed, second_body) = if ct_first {
+            (read_ct, read_ut)
+        } else {
+            (read_ut, read_ct)
+        };
+        let e14_body = make_ord(
+            &ord_id,
+            "COMPLETED",
+            Some(&t_8h),
+            None,
+            vec![
+                make_cap("cap_a", "COMPLETED", None, Some(&t_20s)),
+                make_cap("cap_b", "PENDING", None, None),
+            ],
+        );
+        {
+            let mut scripts = h.paypal_mock.order_get_scripts.lock().unwrap();
+            let q = scripts.entry(ord_id.clone()).or_default();
+            q.push_back((200, before));
+            q.push_back((200, pending_a_only.clone()));
+            q.push_back((200, e14_body));
+        }
+        {
+            let mut by_req = h.paypal_mock.capture_scripts_by_request_id.lock().unwrap();
+            let req0 = by_req.entry(format!("cap-{ord_id}-0")).or_default();
+            req0.push_back(ok_cap(pending_a_only));
+            req0.push_back(ok_cap(replayed));
+            by_req
+                .entry(format!("cap-{ord_id}-1"))
+                .or_default()
+                .push_back(ok_cap(second_body));
+        }
+        let out = run_paypal_probes(
+            h.processors.paypal.as_deref().unwrap(),
+            &tag,
+            &PaypalProbeOptions {
+                approved_order_id: Some(ord_id.clone()),
+                completed_order_id: Some(ord_id),
+                order_ttl_seconds: Some(3 * 3600),
+                now: Some(now),
+                ..PaypalProbeOptions::default()
+            },
+        )
+        .await;
+        let e14 = find(&out, "E14");
+        let e17 = find(&out, "E17");
+        assert_eq!(e14.status, ProbeStatus::Failed, "{tag} E14: {}", e14.detail);
+        assert_eq!(e17.status, ProbeStatus::Passed, "{tag} E17: {}", e17.detail);
+    }
+}
+
+/// Round 22 (`r19` M1) regression test:
+/// - Retroactive `order.update_time` pruning MUST apply to duplicated sibling
+///   captures (where `cap_times[id].create_time` stays `None`) across both
+///   arrival orders (`replayed` <-> `second`, and `replayed` -> `E14`).
+/// - Partial per-timestamp pruning (`[T-15s, T-10s]` with `order.ut = T-12s`,
+///   both duplicated in one read AND split across two reads, in BOTH arrival
+///   orders) MUST prune ONLY `T-10s` while retaining valid `T-15s`, so
+///   `cap_a(ut = T-20s)` fails `E17` citing `T-15s` (never `T-10s`) and
+///   `cap_a(ut = T-14s)` passes `E17`.
+/// - Backwards `order.update_time` (`T-30s` after `captured` `T-25s`) MUST
+///   still prune impossible sibling `cap_b.create_time = T-10s`.
+#[tokio::test]
+async fn claim_probes_round22_r19_m1_duplicated_and_partial_retroactive_pruning() {
+    use crate::probes::{run_paypal_probes, PaypalProbeOptions, ProbeProcessor, ProbeStatus};
+    use time::format_description::well_known::Rfc3339;
+    use time::{Duration as TimeDuration, OffsetDateTime};
+
+    let now = OffsetDateTime::now_utc()
+        .replace_nanosecond(0)
+        .expect("zero nanos");
+    let fmt = |d: TimeDuration| (now - d).format(&Rfc3339).expect("rfc3339");
+    let t_8h = fmt(TimeDuration::hours(8));
+    let t_30s = fmt(TimeDuration::seconds(30));
+    let t_25s = fmt(TimeDuration::seconds(25));
+    let t_20s = fmt(TimeDuration::seconds(20));
+    let t_15s = fmt(TimeDuration::seconds(15));
+    let t_14s = fmt(TimeDuration::seconds(14));
+    let t_12s = fmt(TimeDuration::seconds(12));
+    let t_10s = fmt(TimeDuration::seconds(10));
+
+    let make_cap = |id: &str, status: &str, ct: Option<&str>, ut: Option<&str>| {
+        let mut c = serde_json::json!({
+            "id": id,
+            "status": status,
+            "amount": { "currency_code": "USD", "value": "19.99" },
+        });
+        if let Some(v) = ct {
+            c["create_time"] = serde_json::json!(v);
+        }
+        if let Some(v) = ut {
+            c["update_time"] = serde_json::json!(v);
+        }
+        c
+    };
+    let make_ord = |id: &str,
+                    status: &str,
+                    ct: Option<&str>,
+                    ut: Option<&str>,
+                    caps: Vec<serde_json::Value>| {
+        let mut o = serde_json::json!({
+            "id": id,
+            "intent": "CAPTURE",
+            "status": status,
+            "purchase_units": [{
+                "reference_id": "default",
+                "amount": { "currency_code": "USD", "value": "19.99" },
+                "payments": { "captures": caps }
+            }],
+        });
+        if let Some(v) = ct {
+            o["create_time"] = serde_json::json!(v);
+        }
+        if let Some(v) = ut {
+            o["update_time"] = serde_json::json!(v);
+        }
+        o
+    };
+    let ok_cap = |body: serde_json::Value| PaypalCaptureScript::Error { status: 201, body };
+    let already_captured = || PaypalCaptureScript::Error {
+        status: 422,
+        body: serde_json::json!({
+            "name": "UNPROCESSABLE_ENTITY",
+            "details": [{"issue": "ORDER_ALREADY_CAPTURED"}]
+        }),
+    };
+    let find = |out: &[crate::probes::ProbeOutcome], claim: &str| {
+        out.iter()
+            .find(|o| o.processor == ProbeProcessor::Paypal && o.claim == claim)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing PayPal {claim} in {out:?}"))
+    };
+
+    // Part A (B1, B1d, reversed): Duplicated cap_b ([T-10s, None] and
+    // [T-30s, T-10s]) paired with order.ut = T-30s in BOTH arrival orders ->
+    // E14 Failed, E17 Passed.
+    for (variant, dup_cts) in [
+        ("dup_t10_none", (Some(t_10s.as_str()), None)),
+        ("dup_t30_t10", (Some(t_30s.as_str()), Some(t_10s.as_str()))),
+    ] {
+        for dup_first in [true, false] {
+            let h = dual_harness(NO_AUTO_CAPTURE).await;
+            let tag = format!("r22_m1_{variant}_{}", if dup_first { "fwd" } else { "rev" });
+            let ord_id = format!("pp_{tag}");
+            let before = make_ord(&ord_id, "APPROVED", Some(&t_8h), None, vec![]);
+            let pending_a_only = make_ord(
+                &ord_id,
+                "COMPLETED",
+                Some(&t_8h),
+                None,
+                vec![make_cap("cap_a", "PENDING", None, None)],
+            );
+            let dup_read = make_ord(
+                &ord_id,
+                "COMPLETED",
+                Some(&t_8h),
+                None,
+                vec![
+                    make_cap("cap_a", "PENDING", None, None),
+                    make_cap("cap_b", "PENDING", dup_cts.0, None),
+                    make_cap("cap_b", "PENDING", dup_cts.1, None),
+                ],
+            );
+            let ord_ut_read = make_ord(
+                &ord_id,
+                "COMPLETED",
+                Some(&t_8h),
+                Some(&t_30s),
+                vec![
+                    make_cap("cap_a", "PENDING", None, None),
+                    make_cap("cap_b", "PENDING", None, None),
+                ],
+            );
+            let (replayed, second_body) = if dup_first {
+                (dup_read, ord_ut_read)
+            } else {
+                (ord_ut_read, dup_read)
+            };
+            let e14_body = make_ord(
+                &ord_id,
+                "COMPLETED",
+                Some(&t_8h),
+                None,
+                vec![
+                    make_cap("cap_a", "COMPLETED", None, Some(&t_20s)),
+                    make_cap("cap_b", "PENDING", None, None),
+                ],
+            );
+            {
+                let mut scripts = h.paypal_mock.order_get_scripts.lock().unwrap();
+                let q = scripts.entry(ord_id.clone()).or_default();
+                q.push_back((200, before));
+                q.push_back((200, pending_a_only.clone()));
+                q.push_back((200, e14_body));
+            }
+            {
+                let mut by_req = h.paypal_mock.capture_scripts_by_request_id.lock().unwrap();
+                let req0 = by_req.entry(format!("cap-{ord_id}-0")).or_default();
+                req0.push_back(ok_cap(pending_a_only));
+                req0.push_back(ok_cap(replayed));
+                by_req
+                    .entry(format!("cap-{ord_id}-1"))
+                    .or_default()
+                    .push_back(ok_cap(second_body));
+            }
+            let out = run_paypal_probes(
+                h.processors.paypal.as_deref().unwrap(),
+                &tag,
+                &PaypalProbeOptions {
+                    approved_order_id: Some(ord_id.clone()),
+                    completed_order_id: Some(ord_id),
+                    order_ttl_seconds: Some(3 * 3600),
+                    now: Some(now),
+                    ..PaypalProbeOptions::default()
+                },
+            )
+            .await;
+            let e14 = find(&out, "E14");
+            let e17 = find(&out, "E17");
+            assert_eq!(e14.status, ProbeStatus::Failed, "{tag} E14: {}", e14.detail);
+            assert_eq!(e17.status, ProbeStatus::Passed, "{tag} E17: {}", e17.detail);
+        }
+    }
+
+    // Part B (B1b): Duplicated cap_b on replayed, second = 422, and E14 itself
+    // supplies order.ut = T-30s -> E14 Failed, E17 Passed.
+    {
+        let h = dual_harness(NO_AUTO_CAPTURE).await;
+        let tag = "r22_m1_b1b_dup_e14_ord_ut";
+        let ord_id = format!("pp_{tag}");
+        let before = make_ord(&ord_id, "APPROVED", Some(&t_8h), None, vec![]);
+        let pending_a_only = make_ord(
+            &ord_id,
+            "COMPLETED",
+            Some(&t_8h),
+            None,
+            vec![make_cap("cap_a", "PENDING", None, None)],
+        );
+        let replayed = make_ord(
+            &ord_id,
+            "COMPLETED",
+            Some(&t_8h),
+            None,
+            vec![
+                make_cap("cap_a", "PENDING", None, None),
+                make_cap("cap_b", "PENDING", Some(&t_10s), None),
+                make_cap("cap_b", "PENDING", None, None),
+            ],
+        );
+        let e14_body = make_ord(
+            &ord_id,
+            "COMPLETED",
+            Some(&t_8h),
+            Some(&t_30s),
+            vec![
+                make_cap("cap_a", "COMPLETED", None, Some(&t_20s)),
+                make_cap("cap_b", "PENDING", None, None),
+            ],
+        );
+        {
+            let mut scripts = h.paypal_mock.order_get_scripts.lock().unwrap();
+            let q = scripts.entry(ord_id.clone()).or_default();
+            q.push_back((200, before));
+            q.push_back((200, pending_a_only.clone()));
+            q.push_back((200, e14_body));
+        }
+        {
+            let mut by_req = h.paypal_mock.capture_scripts_by_request_id.lock().unwrap();
+            let req0 = by_req.entry(format!("cap-{ord_id}-0")).or_default();
+            req0.push_back(ok_cap(pending_a_only));
+            req0.push_back(ok_cap(replayed));
+            by_req
+                .entry(format!("cap-{ord_id}-1"))
+                .or_default()
+                .push_back(already_captured());
+        }
+        let out = run_paypal_probes(
+            h.processors.paypal.as_deref().unwrap(),
+            tag,
+            &PaypalProbeOptions {
+                approved_order_id: Some(ord_id.clone()),
+                completed_order_id: Some(ord_id),
+                order_ttl_seconds: Some(3 * 3600),
+                now: Some(now),
+                ..PaypalProbeOptions::default()
+            },
+        )
+        .await;
+        let e14 = find(&out, "E14");
+        let e17 = find(&out, "E17");
+        assert_eq!(e14.status, ProbeStatus::Failed, "{tag} E14: {}", e14.detail);
+        assert_eq!(e17.status, ProbeStatus::Passed, "{tag} E17: {}", e17.detail);
+    }
+
+    // Part C (B1c partial pruning): [ct = T-15s, ct = T-10s] paired with
+    // order.ut = T-12s MUST prune ONLY T-10s while keeping valid T-15s:
+    // - Both duplicated in one response (both orders of dup vs ord_ut=T-12s)
+    // - AND split across replayed/second with ord_ut=T-12s on E14 (both orders
+    //   of [T-15s, T-10s] vs [T-10s, T-15s]).
+    for (a_label, a_ut, expect_e17_pass) in [
+        ("a_t20", t_20s.as_str(), false),
+        ("a_t14", t_14s.as_str(), true),
+    ] {
+        // C1: Duplicated [T-15s, T-10s] on one read, order.ut = T-12s on the
+        // other read (both arrival orders).
+        for dup_first in [true, false] {
+            let h = dual_harness(NO_AUTO_CAPTURE).await;
+            let tag = format!(
+                "r22_m1_partial_dup_{a_label}_{}",
+                if dup_first { "fwd" } else { "rev" }
+            );
+            let ord_id = format!("pp_{tag}");
+            let before = make_ord(&ord_id, "APPROVED", Some(&t_8h), None, vec![]);
+            let pending_a_only = make_ord(
+                &ord_id,
+                "COMPLETED",
+                Some(&t_8h),
+                None,
+                vec![make_cap("cap_a", "PENDING", None, None)],
+            );
+            let dup_read = make_ord(
+                &ord_id,
+                "COMPLETED",
+                Some(&t_8h),
+                None,
+                vec![
+                    make_cap("cap_a", "PENDING", None, None),
+                    make_cap("cap_b", "PENDING", Some(&t_15s), None),
+                    make_cap("cap_b", "PENDING", Some(&t_10s), None),
+                ],
+            );
+            let bound_read = make_ord(
+                &ord_id,
+                "COMPLETED",
+                Some(&t_8h),
+                Some(&t_12s),
+                vec![
+                    make_cap("cap_a", "COMPLETED", None, None),
+                    make_cap("cap_b", "PENDING", None, None),
+                ],
+            );
+            let (replayed, second_body) = if dup_first {
+                (dup_read, bound_read)
+            } else {
+                (bound_read, dup_read)
+            };
+            let e14_body = make_ord(
+                &ord_id,
+                "COMPLETED",
+                Some(&t_8h),
+                None,
+                vec![
+                    make_cap("cap_a", "COMPLETED", None, Some(a_ut)),
+                    make_cap("cap_b", "PENDING", None, None),
+                ],
+            );
+            {
+                let mut scripts = h.paypal_mock.order_get_scripts.lock().unwrap();
+                let q = scripts.entry(ord_id.clone()).or_default();
+                q.push_back((200, before));
+                q.push_back((200, pending_a_only.clone()));
+                q.push_back((200, e14_body));
+            }
+            {
+                let mut by_req = h.paypal_mock.capture_scripts_by_request_id.lock().unwrap();
+                let req0 = by_req.entry(format!("cap-{ord_id}-0")).or_default();
+                req0.push_back(ok_cap(pending_a_only));
+                req0.push_back(ok_cap(replayed));
+                by_req
+                    .entry(format!("cap-{ord_id}-1"))
+                    .or_default()
+                    .push_back(ok_cap(second_body));
+            }
+            let out = run_paypal_probes(
+                h.processors.paypal.as_deref().unwrap(),
+                &tag,
+                &PaypalProbeOptions {
+                    approved_order_id: Some(ord_id.clone()),
+                    completed_order_id: Some(ord_id),
+                    order_ttl_seconds: Some(3 * 3600),
+                    now: Some(now),
+                    ..PaypalProbeOptions::default()
+                },
+            )
+            .await;
+            let e14 = find(&out, "E14");
+            let e17 = find(&out, "E17");
+            assert_eq!(e14.status, ProbeStatus::Failed, "{tag} E14: {}", e14.detail);
+            if expect_e17_pass {
+                assert_eq!(e17.status, ProbeStatus::Passed, "{tag} E17: {}", e17.detail);
+            } else {
+                assert_eq!(e17.status, ProbeStatus::Failed, "{tag} E17: {}", e17.detail);
+                assert!(
+                    e17.detail.contains(&t_15s) && !e17.detail.contains(&t_10s),
+                    "{tag} E17 must cite retained T-15s (and NOT pruned T-10s), got: {}",
+                    e17.detail
+                );
+            }
+        }
+
+        // C2: Split across replayed (T-15s or T-10s) and second (T-10s or
+        // T-15s), with order.ut = T-12s arriving retroactively on shared E14.
+        for t15_first in [true, false] {
+            let h = dual_harness(NO_AUTO_CAPTURE).await;
+            let tag = format!(
+                "r22_m1_partial_split_{a_label}_{}",
+                if t15_first { "t15_t10" } else { "t10_t15" }
+            );
+            let ord_id = format!("pp_{tag}");
+            let before = make_ord(&ord_id, "APPROVED", Some(&t_8h), None, vec![]);
+            let pending_a_only = make_ord(
+                &ord_id,
+                "COMPLETED",
+                Some(&t_8h),
+                None,
+                vec![make_cap("cap_a", "PENDING", None, None)],
+            );
+            let (first_ct, second_ct) = if t15_first {
+                (t_15s.as_str(), t_10s.as_str())
+            } else {
+                (t_10s.as_str(), t_15s.as_str())
+            };
+            let replayed = make_ord(
+                &ord_id,
+                "COMPLETED",
+                Some(&t_8h),
+                None,
+                vec![
+                    make_cap("cap_a", "PENDING", None, None),
+                    make_cap("cap_b", "PENDING", Some(first_ct), None),
+                ],
+            );
+            let second_body = make_ord(
+                &ord_id,
+                "COMPLETED",
+                Some(&t_8h),
+                None,
+                vec![
+                    make_cap("cap_a", "PENDING", None, None),
+                    make_cap("cap_b", "PENDING", Some(second_ct), None),
+                ],
+            );
+            let e14_body = make_ord(
+                &ord_id,
+                "COMPLETED",
+                Some(&t_8h),
+                Some(&t_12s),
+                vec![
+                    make_cap("cap_a", "COMPLETED", None, Some(a_ut)),
+                    make_cap("cap_b", "PENDING", None, None),
+                ],
+            );
+            {
+                let mut scripts = h.paypal_mock.order_get_scripts.lock().unwrap();
+                let q = scripts.entry(ord_id.clone()).or_default();
+                q.push_back((200, before));
+                q.push_back((200, pending_a_only.clone()));
+                q.push_back((200, e14_body));
+            }
+            {
+                let mut by_req = h.paypal_mock.capture_scripts_by_request_id.lock().unwrap();
+                let req0 = by_req.entry(format!("cap-{ord_id}-0")).or_default();
+                req0.push_back(ok_cap(pending_a_only));
+                req0.push_back(ok_cap(replayed));
+                by_req
+                    .entry(format!("cap-{ord_id}-1"))
+                    .or_default()
+                    .push_back(ok_cap(second_body));
+            }
+            let out = run_paypal_probes(
+                h.processors.paypal.as_deref().unwrap(),
+                &tag,
+                &PaypalProbeOptions {
+                    approved_order_id: Some(ord_id.clone()),
+                    completed_order_id: Some(ord_id),
+                    order_ttl_seconds: Some(3 * 3600),
+                    now: Some(now),
+                    ..PaypalProbeOptions::default()
+                },
+            )
+            .await;
+            let e14 = find(&out, "E14");
+            let e17 = find(&out, "E17");
+            assert_eq!(e14.status, ProbeStatus::Failed, "{tag} E14: {}", e14.detail);
+            if expect_e17_pass {
+                assert_eq!(e17.status, ProbeStatus::Passed, "{tag} E17: {}", e17.detail);
+            } else {
+                assert_eq!(e17.status, ProbeStatus::Failed, "{tag} E17: {}", e17.detail);
+                assert!(
+                    e17.detail.contains(&t_15s) && !e17.detail.contains(&t_10s),
+                    "{tag} E17 must cite retained T-15s (and NOT pruned T-10s), got: {}",
+                    e17.detail
+                );
+            }
+        }
+    }
+
+    // Part D: Backwards order.update_time (T-30s on second after T-25s on
+    // initial capture) still prunes impossible cap_b.create_time = T-10s so
+    // PendingSettlementClock agrees with record_all_order_capture_timestamps.
+    {
+        let h = dual_harness(NO_AUTO_CAPTURE).await;
+        let tag = "r22_m1_backwards_order_ut_prunes_b_ct";
+        let ord_id = format!("pp_{tag}");
+        let before = make_ord(&ord_id, "APPROVED", Some(&t_8h), None, vec![]);
+        let captured = make_ord(
+            &ord_id,
+            "COMPLETED",
+            Some(&t_8h),
+            Some(&t_25s),
+            vec![make_cap("cap_a", "PENDING", None, None)],
+        );
+        let replayed = make_ord(
+            &ord_id,
+            "COMPLETED",
+            Some(&t_8h),
+            None,
+            vec![
+                make_cap("cap_a", "PENDING", None, None),
+                make_cap("cap_b", "PENDING", Some(&t_10s), None),
+            ],
+        );
+        let second_backwards_ut = make_ord(
+            &ord_id,
+            "COMPLETED",
+            Some(&t_8h),
+            Some(&t_30s),
+            vec![
+                make_cap("cap_a", "PENDING", None, None),
+                make_cap("cap_b", "PENDING", None, None),
+            ],
+        );
+        let e14_body = make_ord(
+            &ord_id,
+            "COMPLETED",
+            Some(&t_8h),
+            Some(&t_20s),
+            vec![
+                make_cap("cap_a", "COMPLETED", None, Some(&t_20s)),
+                make_cap("cap_b", "PENDING", None, None),
+            ],
+        );
+        {
+            let mut scripts = h.paypal_mock.order_get_scripts.lock().unwrap();
+            let q = scripts.entry(ord_id.clone()).or_default();
+            q.push_back((200, before));
+            q.push_back((200, captured.clone()));
+            q.push_back((200, e14_body));
+        }
+        {
+            let mut by_req = h.paypal_mock.capture_scripts_by_request_id.lock().unwrap();
+            let req0 = by_req.entry(format!("cap-{ord_id}-0")).or_default();
+            req0.push_back(ok_cap(captured));
+            req0.push_back(ok_cap(replayed));
+            by_req
+                .entry(format!("cap-{ord_id}-1"))
+                .or_default()
+                .push_back(ok_cap(second_backwards_ut));
+        }
+        let out = run_paypal_probes(
+            h.processors.paypal.as_deref().unwrap(),
+            tag,
+            &PaypalProbeOptions {
+                approved_order_id: Some(ord_id.clone()),
+                completed_order_id: Some(ord_id),
+                order_ttl_seconds: Some(3 * 3600),
+                now: Some(now),
+                ..PaypalProbeOptions::default()
+            },
+        )
+        .await;
+        let e14 = find(&out, "E14");
+        let e17 = find(&out, "E17");
+        assert_eq!(e14.status, ProbeStatus::Failed, "{tag} E14: {}", e14.detail);
+        assert_eq!(e17.status, ProbeStatus::Failed, "{tag} E17: {}", e17.detail);
+        assert!(
+            e17.detail.contains("preceding earlier update_time")
+                && !e17
+                    .detail
+                    .contains("preceding PENDING snapshot capture update_time/create_time")
+                && !e17.detail.contains(&t_10s),
+            "{tag} E17 must report only the backwards order update_time (not pruned T-10s), got: {}",
+            e17.detail
+        );
+    }
+}
+
+/// Round 22 (`r19` M2) regression test:
+/// - Zero-duplicate `PENDING -> DECLINED` (and `REFUNDED -> DECLINED`)
+///   transitions under earlier `order.update_time = T-30s` MUST produce
+///   identical `E14 = Failed` and `E17 = Passed` in BOTH arrival orders
+///   (and whether `DECLINED + order.ut = T-30s` arrives on `second` or `E14`).
+/// - Positive control: a capture that STAYS `DECLINED` on every read is NOT
+///   flagged by `earliest_any_status_order_ut` (`E14 = Passed, E17 = Passed`
+///   for clean `cap_a` settling at `T-5s`).
+#[tokio::test]
+async fn claim_probes_round22_r19_m2_pending_to_declined_transition_symmetry() {
+    use crate::probes::{run_paypal_probes, PaypalProbeOptions, ProbeProcessor, ProbeStatus};
+    use time::format_description::well_known::Rfc3339;
+    use time::{Duration as TimeDuration, OffsetDateTime};
+
+    let now = OffsetDateTime::now_utc()
+        .replace_nanosecond(0)
+        .expect("zero nanos");
+    let fmt = |d: TimeDuration| (now - d).format(&Rfc3339).expect("rfc3339");
+    let t_8h = fmt(TimeDuration::hours(8));
+    let t_30s = fmt(TimeDuration::seconds(30));
+    let t_20s = fmt(TimeDuration::seconds(20));
+    let t_10s = fmt(TimeDuration::seconds(10));
+    let t_5s = fmt(TimeDuration::seconds(5));
+
+    let make_cap = |id: &str, status: &str, ct: Option<&str>, ut: Option<&str>| {
+        let mut c = serde_json::json!({
+            "id": id,
+            "status": status,
+            "amount": { "currency_code": "USD", "value": "19.99" },
+        });
+        if let Some(v) = ct {
+            c["create_time"] = serde_json::json!(v);
+        }
+        if let Some(v) = ut {
+            c["update_time"] = serde_json::json!(v);
+        }
+        c
+    };
+    let make_ord = |id: &str,
+                    status: &str,
+                    ct: Option<&str>,
+                    ut: Option<&str>,
+                    caps: Vec<serde_json::Value>| {
+        let mut o = serde_json::json!({
+            "id": id,
+            "intent": "CAPTURE",
+            "status": status,
+            "purchase_units": [{
+                "reference_id": "default",
+                "amount": { "currency_code": "USD", "value": "19.99" },
+                "payments": { "captures": caps }
+            }],
+        });
+        if let Some(v) = ct {
+            o["create_time"] = serde_json::json!(v);
+        }
+        if let Some(v) = ut {
+            o["update_time"] = serde_json::json!(v);
+        }
+        o
+    };
+    let ok_cap = |body: serde_json::Value| PaypalCaptureScript::Error { status: 201, body };
+    let already_captured = || PaypalCaptureScript::Error {
+        status: 422,
+        body: serde_json::json!({
+            "name": "UNPROCESSABLE_ENTITY",
+            "details": [{"issue": "ORDER_ALREADY_CAPTURED"}]
+        }),
+    };
+    let find = |out: &[crate::probes::ProbeOutcome], claim: &str| {
+        out.iter()
+            .find(|o| o.processor == ProbeProcessor::Paypal && o.claim == claim)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing PayPal {claim} in {out:?}"))
+    };
+
+    // Part A (B2c/B2d + B2/B2b + REFUNDED -> DECLINED): Both arrival orders
+    // must fail E14 and pass E17 identically.
+    for active_status in ["PENDING", "REFUNDED"] {
+        for (a_label, a_ut) in [("a_t20", t_20s.as_str()), ("a_t05", t_5s.as_str())] {
+            for active_first in [true, false] {
+                let h = dual_harness(NO_AUTO_CAPTURE).await;
+                let tag = format!(
+                    "r22_m2_{}_{a_label}_{}",
+                    active_status.to_lowercase(),
+                    if active_first { "fwd" } else { "rev" }
+                );
+                let ord_id = format!("pp_{tag}");
+                let before = make_ord(&ord_id, "APPROVED", Some(&t_8h), None, vec![]);
+                let pending_a_only = make_ord(
+                    &ord_id,
+                    "COMPLETED",
+                    Some(&t_8h),
+                    None,
+                    vec![make_cap("cap_a", "PENDING", None, None)],
+                );
+                let active_read = make_ord(
+                    &ord_id,
+                    "COMPLETED",
+                    Some(&t_8h),
+                    None,
+                    vec![
+                        make_cap("cap_a", "PENDING", None, None),
+                        make_cap("cap_b", active_status, Some(&t_10s), None),
+                    ],
+                );
+                let declined_ord_ut_read = make_ord(
+                    &ord_id,
+                    "COMPLETED",
+                    Some(&t_8h),
+                    Some(&t_30s),
+                    vec![
+                        make_cap("cap_a", "PENDING", None, None),
+                        make_cap("cap_b", "DECLINED", None, None),
+                    ],
+                );
+                let (replayed, second_body) = if active_first {
+                    (active_read, declined_ord_ut_read)
+                } else {
+                    (declined_ord_ut_read, active_read)
+                };
+                let e14_body = make_ord(
+                    &ord_id,
+                    "COMPLETED",
+                    Some(&t_8h),
+                    None,
+                    vec![
+                        make_cap("cap_a", "COMPLETED", None, Some(a_ut)),
+                        make_cap("cap_b", "DECLINED", None, None),
+                    ],
+                );
+                {
+                    let mut scripts = h.paypal_mock.order_get_scripts.lock().unwrap();
+                    let q = scripts.entry(ord_id.clone()).or_default();
+                    q.push_back((200, before));
+                    q.push_back((200, pending_a_only.clone()));
+                    q.push_back((200, e14_body));
+                }
+                {
+                    let mut by_req = h.paypal_mock.capture_scripts_by_request_id.lock().unwrap();
+                    let req0 = by_req.entry(format!("cap-{ord_id}-0")).or_default();
+                    req0.push_back(ok_cap(pending_a_only));
+                    req0.push_back(ok_cap(replayed));
+                    by_req
+                        .entry(format!("cap-{ord_id}-1"))
+                        .or_default()
+                        .push_back(ok_cap(second_body));
+                }
+                let out = run_paypal_probes(
+                    h.processors.paypal.as_deref().unwrap(),
+                    &tag,
+                    &PaypalProbeOptions {
+                        approved_order_id: Some(ord_id.clone()),
+                        completed_order_id: Some(ord_id),
+                        order_ttl_seconds: Some(3 * 3600),
+                        now: Some(now),
+                        ..PaypalProbeOptions::default()
+                    },
+                )
+                .await;
+                let e14 = find(&out, "E14");
+                let e17 = find(&out, "E17");
+                assert_eq!(e14.status, ProbeStatus::Failed, "{tag} E14: {}", e14.detail);
+                assert_eq!(e17.status, ProbeStatus::Passed, "{tag} E17: {}", e17.detail);
+            }
+        }
+    }
+
+    // Part B: replayed has PENDING(ct=T-10s), second = 422, E14 itself supplies
+    // order.ut = T-30s + cap_b(DECLINED) -> E14 Failed, E17 Passed.
+    {
+        let h = dual_harness(NO_AUTO_CAPTURE).await;
+        let tag = "r22_m2_e14_declined_ord_ut";
+        let ord_id = format!("pp_{tag}");
+        let before = make_ord(&ord_id, "APPROVED", Some(&t_8h), None, vec![]);
+        let pending_a_only = make_ord(
+            &ord_id,
+            "COMPLETED",
+            Some(&t_8h),
+            None,
+            vec![make_cap("cap_a", "PENDING", None, None)],
+        );
+        let replayed = make_ord(
+            &ord_id,
+            "COMPLETED",
+            Some(&t_8h),
+            None,
+            vec![
+                make_cap("cap_a", "PENDING", None, None),
+                make_cap("cap_b", "PENDING", Some(&t_10s), None),
+            ],
+        );
+        let e14_body = make_ord(
+            &ord_id,
+            "COMPLETED",
+            Some(&t_8h),
+            Some(&t_30s),
+            vec![
+                make_cap("cap_a", "COMPLETED", None, Some(&t_20s)),
+                make_cap("cap_b", "DECLINED", None, None),
+            ],
+        );
+        {
+            let mut scripts = h.paypal_mock.order_get_scripts.lock().unwrap();
+            let q = scripts.entry(ord_id.clone()).or_default();
+            q.push_back((200, before));
+            q.push_back((200, pending_a_only.clone()));
+            q.push_back((200, e14_body));
+        }
+        {
+            let mut by_req = h.paypal_mock.capture_scripts_by_request_id.lock().unwrap();
+            let req0 = by_req.entry(format!("cap-{ord_id}-0")).or_default();
+            req0.push_back(ok_cap(pending_a_only));
+            req0.push_back(ok_cap(replayed));
+            by_req
+                .entry(format!("cap-{ord_id}-1"))
+                .or_default()
+                .push_back(already_captured());
+        }
+        let out = run_paypal_probes(
+            h.processors.paypal.as_deref().unwrap(),
+            tag,
+            &PaypalProbeOptions {
+                approved_order_id: Some(ord_id.clone()),
+                completed_order_id: Some(ord_id),
+                order_ttl_seconds: Some(3 * 3600),
+                now: Some(now),
+                ..PaypalProbeOptions::default()
+            },
+        )
+        .await;
+        let e14 = find(&out, "E14");
+        let e17 = find(&out, "E17");
+        assert_eq!(e14.status, ProbeStatus::Failed, "{tag} E14: {}", e14.detail);
+        assert_eq!(e17.status, ProbeStatus::Passed, "{tag} E17: {}", e17.detail);
+    }
+
+    // Part C (Positive control): A capture that STAYS DECLINED on every read
+    // is NOT constrained by earliest_any_status_order_ut, so E14 stays Passed
+    // and E17 stays Passed (for clean A at T-5s) in BOTH arrival orders.
+    for ct_first in [true, false] {
+        let h = dual_harness(NO_AUTO_CAPTURE).await;
+        let tag = format!(
+            "r22_m2_stay_declined_ctrl_{}",
+            if ct_first { "fwd" } else { "rev" }
+        );
+        let ord_id = format!("pp_{tag}");
+        let before = make_ord(&ord_id, "APPROVED", Some(&t_8h), None, vec![]);
+        let pending_a_only = make_ord(
+            &ord_id,
+            "COMPLETED",
+            Some(&t_8h),
+            None,
+            vec![make_cap("cap_a", "PENDING", None, None)],
+        );
+        let declined_ct = make_ord(
+            &ord_id,
+            "COMPLETED",
+            Some(&t_8h),
+            None,
+            vec![
+                make_cap("cap_a", "PENDING", None, None),
+                make_cap("cap_b", "DECLINED", Some(&t_10s), None),
+            ],
+        );
+        let declined_ord_ut = make_ord(
+            &ord_id,
+            "COMPLETED",
+            Some(&t_8h),
+            Some(&t_30s),
+            vec![
+                make_cap("cap_a", "PENDING", None, None),
+                make_cap("cap_b", "DECLINED", None, None),
+            ],
+        );
+        let (replayed, second_body) = if ct_first {
+            (declined_ct, declined_ord_ut)
+        } else {
+            (declined_ord_ut, declined_ct)
+        };
+        let e14_body = make_ord(
+            &ord_id,
+            "COMPLETED",
+            Some(&t_8h),
+            None,
+            vec![
+                make_cap("cap_a", "COMPLETED", None, Some(&t_5s)),
+                make_cap("cap_b", "DECLINED", None, None),
+            ],
+        );
+        {
+            let mut scripts = h.paypal_mock.order_get_scripts.lock().unwrap();
+            let q = scripts.entry(ord_id.clone()).or_default();
+            q.push_back((200, before));
+            q.push_back((200, pending_a_only.clone()));
+            q.push_back((200, e14_body));
+        }
+        {
+            let mut by_req = h.paypal_mock.capture_scripts_by_request_id.lock().unwrap();
+            let req0 = by_req.entry(format!("cap-{ord_id}-0")).or_default();
+            req0.push_back(ok_cap(pending_a_only));
+            req0.push_back(ok_cap(replayed));
+            by_req
+                .entry(format!("cap-{ord_id}-1"))
+                .or_default()
+                .push_back(ok_cap(second_body));
+        }
+        let out = run_paypal_probes(
+            h.processors.paypal.as_deref().unwrap(),
+            &tag,
+            &PaypalProbeOptions {
+                approved_order_id: Some(ord_id.clone()),
+                completed_order_id: Some(ord_id),
+                order_ttl_seconds: Some(3 * 3600),
+                now: Some(now),
+                ..PaypalProbeOptions::default()
+            },
+        )
+        .await;
+        let e14 = find(&out, "E14");
+        let e17 = find(&out, "E17");
+        assert_eq!(e14.status, ProbeStatus::Passed, "{tag} E14: {}", e14.detail);
+        assert_eq!(e17.status, ProbeStatus::Passed, "{tag} E17: {}", e17.detail);
+    }
+}
+
+/// Round 22 (`r19` L1) regression test:
+/// - When two distinct sibling captures carry identical `create_time` across
+///   different responses (`replayed` then `second`), `PendingSettlementClock`
+///   MUST deterministically attribute the earliest-observed `source_phase`
+///   (`"immediate replay response"`) regardless of capture ID sort order
+///   (`cap_z` before `cap_b` AND `cap_b` before `cap_z`) and across repeated
+///   runs.
+#[tokio::test]
+async fn claim_probes_round22_r19_l1_deterministic_sibling_tie_attribution() {
+    use crate::probes::{run_paypal_probes, PaypalProbeOptions, ProbeProcessor, ProbeStatus};
+    use time::format_description::well_known::Rfc3339;
+    use time::{Duration as TimeDuration, OffsetDateTime};
+
+    let now = OffsetDateTime::now_utc()
+        .replace_nanosecond(0)
+        .expect("zero nanos");
+    let fmt = |d: TimeDuration| (now - d).format(&Rfc3339).expect("rfc3339");
+    let t_8h = fmt(TimeDuration::hours(8));
+    let t_20s = fmt(TimeDuration::seconds(20));
+    let t_10s = fmt(TimeDuration::seconds(10));
+
+    let make_cap = |id: &str, status: &str, ct: Option<&str>, ut: Option<&str>| {
+        let mut c = serde_json::json!({
+            "id": id,
+            "status": status,
+            "amount": { "currency_code": "USD", "value": "19.99" },
+        });
+        if let Some(v) = ct {
+            c["create_time"] = serde_json::json!(v);
+        }
+        if let Some(v) = ut {
+            c["update_time"] = serde_json::json!(v);
+        }
+        c
+    };
+    let make_ord = |id: &str,
+                    status: &str,
+                    ct: Option<&str>,
+                    ut: Option<&str>,
+                    caps: Vec<serde_json::Value>| {
+        let mut o = serde_json::json!({
+            "id": id,
+            "intent": "CAPTURE",
+            "status": status,
+            "purchase_units": [{
+                "reference_id": "default",
+                "amount": { "currency_code": "USD", "value": "19.99" },
+                "payments": { "captures": caps }
+            }],
+        });
+        if let Some(v) = ct {
+            o["create_time"] = serde_json::json!(v);
+        }
+        if let Some(v) = ut {
+            o["update_time"] = serde_json::json!(v);
+        }
+        o
+    };
+    let ok_cap = |body: serde_json::Value| PaypalCaptureScript::Error { status: 201, body };
+    let find = |out: &[crate::probes::ProbeOutcome], claim: &str| {
+        out.iter()
+            .find(|o| o.processor == ProbeProcessor::Paypal && o.claim == claim)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing PayPal {claim} in {out:?}"))
+    };
+
+    for (first_id, second_id) in [("cap_z", "cap_b"), ("cap_b", "cap_z")] {
+        for run in 0..4 {
+            let h = dual_harness(NO_AUTO_CAPTURE).await;
+            let tag = format!("r22_l1_{first_id}_then_{second_id}_{run}");
+            let ord_id = format!("pp_{tag}");
+            let before = make_ord(&ord_id, "APPROVED", Some(&t_8h), None, vec![]);
+            let pending_a_only = make_ord(
+                &ord_id,
+                "COMPLETED",
+                Some(&t_8h),
+                None,
+                vec![make_cap("cap_a", "PENDING", None, None)],
+            );
+            let replayed = make_ord(
+                &ord_id,
+                "COMPLETED",
+                Some(&t_8h),
+                None,
+                vec![
+                    make_cap("cap_a", "PENDING", None, None),
+                    make_cap(first_id, "PENDING", Some(&t_10s), None),
+                ],
+            );
+            let second_body = make_ord(
+                &ord_id,
+                "COMPLETED",
+                Some(&t_8h),
+                None,
+                vec![
+                    make_cap("cap_a", "PENDING", None, None),
+                    make_cap(second_id, "PENDING", Some(&t_10s), None),
+                ],
+            );
+            let e14_body = make_ord(
+                &ord_id,
+                "COMPLETED",
+                Some(&t_8h),
+                None,
+                vec![make_cap("cap_a", "COMPLETED", None, Some(&t_20s))],
+            );
+            {
+                let mut scripts = h.paypal_mock.order_get_scripts.lock().unwrap();
+                let q = scripts.entry(ord_id.clone()).or_default();
+                q.push_back((200, before));
+                q.push_back((200, pending_a_only.clone()));
+                q.push_back((200, e14_body));
+            }
+            {
+                let mut by_req = h.paypal_mock.capture_scripts_by_request_id.lock().unwrap();
+                let req0 = by_req.entry(format!("cap-{ord_id}-0")).or_default();
+                req0.push_back(ok_cap(pending_a_only));
+                req0.push_back(ok_cap(replayed));
+                by_req
+                    .entry(format!("cap-{ord_id}-1"))
+                    .or_default()
+                    .push_back(ok_cap(second_body));
+            }
+            let out = run_paypal_probes(
+                h.processors.paypal.as_deref().unwrap(),
+                &tag,
+                &PaypalProbeOptions {
+                    approved_order_id: Some(ord_id.clone()),
+                    completed_order_id: Some(ord_id),
+                    order_ttl_seconds: Some(3 * 3600),
+                    now: Some(now),
+                    ..PaypalProbeOptions::default()
+                },
+            )
+            .await;
+            let e17 = find(&out, "E17");
+            assert_eq!(e17.status, ProbeStatus::Failed, "{tag} E17: {}", e17.detail);
+            assert!(
+                e17.detail.contains("from immediate replay response")
+                    && !e17.detail.contains("from new-id capture response"),
+                "{tag} E17 must deterministically attribute earliest-observed phase (immediate replay response), got: {}",
+                e17.detail
+            );
+        }
+    }
+}
