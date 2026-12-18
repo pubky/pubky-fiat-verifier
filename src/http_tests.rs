@@ -668,6 +668,7 @@ pub(crate) enum PaypalCaptureScript {
 }
 
 type ScriptedHttpResponse = (u16, Value);
+type ScriptedRawHttpResponse = (u16, String);
 
 #[derive(Clone, Default)]
 pub(crate) struct MockPaypal {
@@ -682,6 +683,10 @@ pub(crate) struct MockPaypal {
     pub(crate) order_get_errors: Arc<Mutex<HashMap<String, ScriptedHttpResponse>>>,
     /// Per-order FIFO scripted responses for `GET /v2/checkout/orders/:id`.
     pub(crate) order_get_scripts: Arc<Mutex<HashMap<String, VecDeque<ScriptedHttpResponse>>>>,
+    /// Per-order FIFO scripted raw text responses for `GET /v2/checkout/orders/:id`
+    /// (consulted before `order_get_scripts` so tests can inject malformed 2xx JSON).
+    pub(crate) order_get_raw_scripts:
+        Arc<Mutex<HashMap<String, VecDeque<ScriptedRawHttpResponse>>>>,
     /// When set, all `GET /v2/checkout/orders/:id` answer 503.
     pub(crate) orders_unavailable: Arc<Mutex<bool>>,
     /// Count of `GET /v2/checkout/orders/:id` calls.
@@ -1014,6 +1019,15 @@ async fn mock_paypal_get_order(
             Json(body),
         )
             .into_response();
+    }
+    if let Some((status, raw_body)) = mock
+        .order_get_raw_scripts
+        .lock()
+        .unwrap()
+        .get_mut(&id)
+        .and_then(VecDeque::pop_front)
+    {
+        return (axum::http::StatusCode::from_u16(status).unwrap(), raw_body).into_response();
     }
     if let Some((status, body)) = mock
         .order_get_scripts

@@ -4456,10 +4456,10 @@ async fn claim_probes_e16_forbids_refunded_reversed_and_unknown_second_captures_
                 _ => vec![exp_cap.clone()],
             };
             let post_imm_caps = match pos {
-                Position::PostReplayImmediateRead => vec![bad_hist.clone(), exp_cap.clone()],
-                Position::Captured | Position::InterveningRead | Position::Replayed => {
-                    vec![prior_decl.clone(), exp_cap.clone()]
+                Position::PostReplayImmediateRead | Position::Captured | Position::Replayed => {
+                    vec![bad_hist.clone(), exp_cap.clone()]
                 }
+                Position::InterveningRead => vec![prior_decl.clone(), exp_cap.clone()],
                 _ => vec![exp_cap.clone()],
             };
 
@@ -4475,7 +4475,7 @@ async fn claim_probes_e16_forbids_refunded_reversed_and_unknown_second_captures_
                 _ => vec![ret_sole.clone()],
             };
             let after_ret_caps = match pos {
-                Position::BeforeRet | Position::AfterRet => {
+                Position::BeforeRet | Position::RetReplayed | Position::AfterRet => {
                     vec![bad_extra.clone(), ret_sole.clone()]
                 }
                 _ => vec![ret_sole.clone()],
@@ -4552,12 +4552,856 @@ async fn claim_probes_e16_forbids_refunded_reversed_and_unknown_second_captures_
                 ProbeStatus::Failed,
                 "E16 must Fail for disallowed status {st_label:?} ({bad_status:?}) at position {pos:?}: {e16:?}"
             );
-            if matches!(pos, Position::PostReplayImmediateRead) {
-                assert!(
+            match pos {
+                Position::Before => assert!(
+                    e16.detail.contains("prior_clean=false")
+                        && e16.detail.contains("captures_match=true")
+                        && e16.detail.contains("intervening_reads_clean=true"),
+                    "Before ({st_label:?}) must fail specifically on prior_clean: {e16:?}"
+                ),
+                Position::Captured => assert!(
+                    e16.detail.contains("captures_match=false")
+                        && e16.detail.contains("prior_clean=true")
+                        && e16.detail.contains("intervening_reads_clean=true"),
+                    "Captured ({st_label:?}) must fail specifically on immediate replay captures_match: {e16:?}"
+                ),
+                Position::InterveningRead => {
+                    assert!(
+                        e16.detail.contains("intervening_reads_clean=false")
+                            && e16.detail.contains("prior_clean=true")
+                            && e16.detail.contains("captures_match=true"),
+                        "InterveningRead ({st_label:?}) must fail specifically on intervening read: {e16:?}"
+                    );
+                    assert_eq!(
+                        find(&out, "E17").status,
+                        ProbeStatus::Failed,
+                        "E17 must also Fail on InterveningRead ({st_label:?})"
+                    );
+                }
+                Position::Replayed => assert!(
+                    e16.detail.contains("captures_match=false")
+                        && e16.detail.contains("prior_clean=true")
+                        && e16.detail.contains("intervening_reads_clean=true"),
+                    "Replayed ({st_label:?}) must fail specifically on immediate replay captures_match: {e16:?}"
+                ),
+                Position::PostReplayImmediateRead => assert!(
                     e16.detail.contains("post-replay immediate read"),
                     "PostReplayImmediateRead ({st_label:?}) must fail specifically on after_imm: {e16:?}"
-                );
+                ),
+                Position::BeforeRet => assert!(
+                    e16.detail.contains("pre-replay retention order"),
+                    "BeforeRet ({st_label:?}) must fail specifically on before_ret: {e16:?}"
+                ),
+                Position::RetReplayed => assert!(
+                    e16.detail.contains("6 h retention replay on"),
+                    "RetReplayed ({st_label:?}) must fail specifically on ret_replayed: {e16:?}"
+                ),
+                Position::AfterRet => assert!(
+                    e16.detail.contains("post-replay read of"),
+                    "AfterRet ({st_label:?}) must fail specifically on after_ret: {e16:?}"
+                ),
             }
+        }
+    }
+}
+
+#[tokio::test]
+async fn claim_probes_e14_shared_order_cross_checks_e16_and_e8() {
+    use crate::gate::GateResults;
+    use crate::probes::{
+        run_paypal_probes, GateSummary, PaypalProbeOptions, ProbeOutcome, ProbeReport, ProbeStatus,
+    };
+    use serde_json::Value;
+    use time::OffsetDateTime;
+
+    let find = |outcomes: &[ProbeOutcome], claim: &str| -> ProbeOutcome {
+        outcomes
+            .iter()
+            .find(|o| o.claim == claim)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing claim {claim}"))
+    };
+    let now = OffsetDateTime::parse(
+        "2026-01-01T10:00:00Z",
+        &time::format_description::well_known::Rfc3339,
+    )
+    .unwrap();
+    let order_ct = "2026-01-01T02:00:00Z";
+    let cap_ct = "2026-01-01T03:00:00Z";
+    let ret_at = now - time::Duration::hours(7);
+
+    let make_order = |order_id: &str, status: &str, captures: Vec<Value>| {
+        json!({
+            "id": order_id,
+            "status": status,
+            "intent": "CAPTURE",
+            "create_time": order_ct,
+            "purchase_units": [{
+                "custom_id": order_id,
+                "amount": {"currency_code": "USD", "value": "19.99"},
+                "payments": {"captures": captures}
+            }]
+        })
+    };
+    let cap = |id: &str, status: &str, with_ct: bool| {
+        let mut obj = json!({
+            "id": id,
+            "status": status,
+            "amount": {"currency_code": "USD", "value": "19.99"}
+        });
+        if with_ct {
+            obj.as_object_mut()
+                .unwrap()
+                .insert("create_time".into(), json!(cap_ct));
+        }
+        obj
+    };
+
+    // 1. E14 shares --paypal-retention-order with E16.
+    struct SharedRetentionCase {
+        name: &'static str,
+        tag: &'static str,
+        e14_body: Value,
+        expected_e16: ProbeStatus,
+        expected_e14: ProbeStatus,
+    }
+    let ret_sole = vec![
+        cap("cap_ret_decl", "DECLINED", false),
+        cap("cap_ret_r", "COMPLETED", true),
+    ];
+    let shared_ret_cases = [
+        SharedRetentionCase {
+            name: "E14 sees two completed captures [R, B] on shared retention order -> E16 Fails",
+            tag: "ret_two_completed",
+            e14_body: make_order(
+                "pp_shared_ret_ret_two_completed",
+                "COMPLETED",
+                vec![
+                    cap("cap_ret_decl", "DECLINED", false),
+                    cap("cap_ret_r", "COMPLETED", true),
+                    cap("cap_ret_b", "COMPLETED", true),
+                ],
+            ),
+            expected_e16: ProbeStatus::Failed,
+            expected_e14: ProbeStatus::Passed,
+        },
+        SharedRetentionCase {
+            name: "E14 sees extra PENDING capture on shared retention order -> E16 Fails",
+            tag: "ret_extra_pending",
+            e14_body: make_order(
+                "pp_shared_ret_ret_extra_pending",
+                "COMPLETED",
+                vec![
+                    cap("cap_ret_decl", "DECLINED", false),
+                    cap("cap_ret_r", "COMPLETED", true),
+                    cap("cap_ret_b", "PENDING", false),
+                ],
+            ),
+            expected_e16: ProbeStatus::Failed,
+            expected_e14: ProbeStatus::Passed,
+        },
+        SharedRetentionCase {
+            name: "E14 sees PARTIALLY_REFUNDED capture on shared retention order -> E16 Fails",
+            tag: "ret_part_refund",
+            e14_body: make_order(
+                "pp_shared_ret_ret_part_refund",
+                "COMPLETED",
+                vec![
+                    cap("cap_ret_decl", "DECLINED", false),
+                    cap("cap_ret_r", "COMPLETED", true),
+                    cap("cap_ret_b", "PARTIALLY_REFUNDED", false),
+                ],
+            ),
+            expected_e16: ProbeStatus::Failed,
+            expected_e14: ProbeStatus::Passed,
+        },
+        SharedRetentionCase {
+            name: "E14 sees empty captures [] (vanished R) on shared retention order -> E16 Fails",
+            tag: "ret_vanished",
+            e14_body: make_order("pp_shared_ret_ret_vanished", "COMPLETED", vec![]),
+            expected_e16: ProbeStatus::Failed,
+            expected_e14: ProbeStatus::Skipped,
+        },
+        SharedRetentionCase {
+            name: "E14 returns wrong order.id on shared retention order -> E16 and E14 Fail",
+            tag: "ret_wrong_id",
+            e14_body: make_order("pp_wrong_order", "COMPLETED", ret_sole.clone()),
+            expected_e16: ProbeStatus::Failed,
+            expected_e14: ProbeStatus::Failed,
+        },
+        SharedRetentionCase {
+            name: "E14 returns Shape decode error (missing amount.value) on shared retention order -> E16 and E14 Fail",
+            tag: "ret_shape_err",
+            e14_body: make_order(
+                "pp_shared_ret_ret_shape_err",
+                "COMPLETED",
+                vec![
+                    cap("cap_ret_decl", "DECLINED", false),
+                    cap("cap_ret_r", "COMPLETED", true),
+                    json!({
+                        "id": "cap_ret_b",
+                        "status": "COMPLETED",
+                        "amount": {"currency_code": "USD"}
+                    }),
+                ],
+            ),
+            expected_e16: ProbeStatus::Failed,
+            expected_e14: ProbeStatus::Failed,
+        },
+        SharedRetentionCase {
+            name: "clean shared retention order control -> E16 and E14 Pass",
+            tag: "ret_clean_ok",
+            e14_body: make_order("pp_shared_ret_ret_clean_ok", "COMPLETED", ret_sole.clone()),
+            expected_e16: ProbeStatus::Passed,
+            expected_e14: ProbeStatus::Passed,
+        },
+    ];
+
+    for case in shared_ret_cases {
+        let h = dual_harness(NO_AUTO_CAPTURE).await;
+        let app_id = format!("pp_app_{}", case.tag);
+        let ret_id = format!("pp_shared_ret_{}", case.tag);
+        let ret_req = format!("req_{ret_id}");
+        let ret_clean = make_order(&ret_id, "COMPLETED", ret_sole.clone());
+        let app_clean = make_order(
+            &app_id,
+            "COMPLETED",
+            vec![cap("cap_app_a", "COMPLETED", false)],
+        );
+
+        {
+            let mut get_scripts = h.paypal_mock.order_get_scripts.lock().unwrap();
+            let app_q = get_scripts.entry(app_id.clone()).or_default();
+            app_q.push_back((200, make_order(&app_id, "APPROVED", vec![])));
+            app_q.push_back((200, app_clean.clone()));
+            app_q.push_back((200, app_clean.clone()));
+
+            // #1 E16 before_ret, #2 E16 after_ret, #3 E14 completed_order read
+            let ret_q = get_scripts.entry(ret_id.clone()).or_default();
+            ret_q.push_back((200, ret_clean.clone()));
+            ret_q.push_back((200, ret_clean.clone()));
+            ret_q.push_back((200, case.e14_body));
+        }
+        {
+            let mut by_req = h.paypal_mock.capture_scripts_by_request_id.lock().unwrap();
+            let req0 = by_req.entry(format!("cap-{app_id}-0")).or_default();
+            req0.push_back(PaypalCaptureScript::Error {
+                status: 200,
+                body: app_clean.clone(),
+            });
+            req0.push_back(PaypalCaptureScript::Error {
+                status: 200,
+                body: app_clean,
+            });
+            by_req
+                .entry(format!("cap-{app_id}-1"))
+                .or_default()
+                .push_back(PaypalCaptureScript::Error {
+                    status: 422,
+                    body: json!({
+                        "name": "UNPROCESSABLE_ENTITY",
+                        "details": [{"issue": "ORDER_ALREADY_CAPTURED"}]
+                    }),
+                });
+            by_req
+                .entry(ret_req.clone())
+                .or_default()
+                .push_back(PaypalCaptureScript::Error {
+                    status: 200,
+                    body: ret_clean,
+                });
+        }
+
+        let out = run_paypal_probes(
+            h.processors.paypal.as_deref().unwrap(),
+            case.tag,
+            &PaypalProbeOptions {
+                approved_order_id: Some(app_id),
+                settle_probe_reads: 1,
+                retention_order_id: Some(ret_id.clone()),
+                retention_request_id: Some(ret_req),
+                retention_expected_capture_id: Some("cap_ret_r".into()),
+                retention_captured_at: Some(ret_at),
+                completed_order_id: Some(ret_id),
+                order_ttl_seconds: Some(3 * 3600),
+                now: Some(now),
+                ..PaypalProbeOptions::default()
+            },
+        )
+        .await;
+        let e16 = find(&out, "E16");
+        let e14 = find(&out, "E14");
+        assert_eq!(
+            e16.status, case.expected_e16,
+            "E16 case '{}': {e16:?}",
+            case.name
+        );
+        assert_eq!(
+            e14.status, case.expected_e14,
+            "E14 case '{}': {e14:?}",
+            case.name
+        );
+        let report = ProbeReport {
+            compiled_gate_defaults: GateSummary::from(GateResults::COMPILED),
+            outcomes: out,
+        };
+        assert_eq!(
+            report.has_failures(),
+            case.expected_e16 == ProbeStatus::Failed || case.expected_e14 == ProbeStatus::Failed,
+            "report.has_failures() mismatch for '{}'",
+            case.name
+        );
+        if case.expected_e16 == ProbeStatus::Failed {
+            assert!(
+                e16.detail.contains("later E14 read of shared"),
+                "E16 failure detail for '{}' must cite shared E14 read: {e16:?}",
+                case.name
+            );
+        }
+    }
+
+    // 2. E14 shares --paypal-approved-order with E16 (both with and without
+    //    retention flags).
+    struct SharedApprovedCase {
+        name: &'static str,
+        tag: &'static str,
+        with_retention: bool,
+        e14_body: Value,
+        expected_e16: ProbeStatus,
+        expected_e14: ProbeStatus,
+    }
+    let shared_app_cases = [
+        SharedApprovedCase {
+            name: "E14 sees two completed captures [A, B] on shared approved order -> E16 Fails",
+            tag: "app_two_completed",
+            with_retention: true,
+            e14_body: make_order(
+                "pp_shared_app_app_two_completed",
+                "COMPLETED",
+                vec![
+                    cap("cap_app_a", "COMPLETED", false),
+                    cap("cap_app_b", "COMPLETED", false),
+                ],
+            ),
+            expected_e16: ProbeStatus::Failed,
+            expected_e14: ProbeStatus::Passed,
+        },
+        SharedApprovedCase {
+            name: "E14 sees [A, B] on shared approved order even when E16 had no retention flags -> E16 Fails",
+            tag: "app_no_ret_two_completed",
+            with_retention: false,
+            e14_body: make_order(
+                "pp_shared_app_app_no_ret_two_completed",
+                "COMPLETED",
+                vec![
+                    cap("cap_app_a", "COMPLETED", false),
+                    cap("cap_app_b", "COMPLETED", false),
+                ],
+            ),
+            expected_e16: ProbeStatus::Failed,
+            expected_e14: ProbeStatus::Passed,
+        },
+        SharedApprovedCase {
+            name: "E14 sees vanished capture [] on shared approved order -> E16 Fails",
+            tag: "app_vanished",
+            with_retention: true,
+            e14_body: make_order("pp_shared_app_app_vanished", "COMPLETED", vec![]),
+            expected_e16: ProbeStatus::Failed,
+            expected_e14: ProbeStatus::Skipped,
+        },
+        SharedApprovedCase {
+            name: "E14 sees COMPLETED -> PENDING regression on shared approved order -> E16 Fails",
+            tag: "app_regress_pending",
+            with_retention: true,
+            e14_body: make_order(
+                "pp_shared_app_app_regress_pending",
+                "COMPLETED",
+                vec![cap("cap_app_a", "PENDING", false)],
+            ),
+            expected_e16: ProbeStatus::Failed,
+            expected_e14: ProbeStatus::Passed,
+        },
+        SharedApprovedCase {
+            name: "E14 returns wrong order.id on shared approved order -> E16 and E14 Fail",
+            tag: "app_wrong_id",
+            with_retention: true,
+            e14_body: make_order(
+                "pp_wrong_approved",
+                "COMPLETED",
+                vec![cap("cap_app_a", "COMPLETED", false)],
+            ),
+            expected_e16: ProbeStatus::Failed,
+            expected_e14: ProbeStatus::Failed,
+        },
+        SharedApprovedCase {
+            name: "E14 returns Shape decode error (missing capture id) on shared approved order -> E16 and E14 Fail",
+            tag: "app_shape_err",
+            with_retention: true,
+            e14_body: make_order(
+                "pp_shared_app_app_shape_err",
+                "COMPLETED",
+                vec![
+                    cap("cap_app_a", "COMPLETED", false),
+                    json!({
+                        "status": "COMPLETED",
+                        "amount": {"currency_code": "USD", "value": "19.99"}
+                    }),
+                ],
+            ),
+            expected_e16: ProbeStatus::Failed,
+            expected_e14: ProbeStatus::Failed,
+        },
+        SharedApprovedCase {
+            name: "clean shared approved order control -> E16 and E14 Pass",
+            tag: "app_clean_ok",
+            with_retention: true,
+            e14_body: make_order(
+                "pp_shared_app_app_clean_ok",
+                "COMPLETED",
+                vec![cap("cap_app_a", "COMPLETED", false)],
+            ),
+            expected_e16: ProbeStatus::Passed,
+            expected_e14: ProbeStatus::Passed,
+        },
+    ];
+
+    for case in shared_app_cases {
+        let h = dual_harness(NO_AUTO_CAPTURE).await;
+        let app_id = format!("pp_shared_app_{}", case.tag);
+        let ret_id = format!("pp_ret_sep_{}", case.tag);
+        let ret_req = format!("req_{ret_id}");
+        let app_clean = make_order(
+            &app_id,
+            "COMPLETED",
+            vec![cap("cap_app_a", "COMPLETED", false)],
+        );
+        let ret_clean = make_order(
+            &ret_id,
+            "COMPLETED",
+            vec![cap("cap_ret_r", "COMPLETED", true)],
+        );
+
+        {
+            let mut get_scripts = h.paypal_mock.order_get_scripts.lock().unwrap();
+            // #1 pre-capture, #2 E17 poll, #3 E16 after_imm, #4 E14 completed_order read
+            let app_q = get_scripts.entry(app_id.clone()).or_default();
+            app_q.push_back((200, make_order(&app_id, "APPROVED", vec![])));
+            app_q.push_back((200, app_clean.clone()));
+            app_q.push_back((200, app_clean.clone()));
+            app_q.push_back((200, case.e14_body));
+
+            if case.with_retention {
+                let ret_q = get_scripts.entry(ret_id.clone()).or_default();
+                ret_q.push_back((200, ret_clean.clone()));
+                ret_q.push_back((200, ret_clean.clone()));
+            }
+        }
+        {
+            let mut by_req = h.paypal_mock.capture_scripts_by_request_id.lock().unwrap();
+            let req0 = by_req.entry(format!("cap-{app_id}-0")).or_default();
+            req0.push_back(PaypalCaptureScript::Error {
+                status: 200,
+                body: app_clean.clone(),
+            });
+            req0.push_back(PaypalCaptureScript::Error {
+                status: 200,
+                body: app_clean,
+            });
+            by_req
+                .entry(format!("cap-{app_id}-1"))
+                .or_default()
+                .push_back(PaypalCaptureScript::Error {
+                    status: 422,
+                    body: json!({
+                        "name": "UNPROCESSABLE_ENTITY",
+                        "details": [{"issue": "ORDER_ALREADY_CAPTURED"}]
+                    }),
+                });
+            if case.with_retention {
+                by_req
+                    .entry(ret_req.clone())
+                    .or_default()
+                    .push_back(PaypalCaptureScript::Error {
+                        status: 200,
+                        body: ret_clean,
+                    });
+            }
+        }
+
+        let mut opts = PaypalProbeOptions {
+            approved_order_id: Some(app_id.clone()),
+            settle_probe_reads: 1,
+            completed_order_id: Some(app_id),
+            order_ttl_seconds: Some(3 * 3600),
+            now: Some(now),
+            ..PaypalProbeOptions::default()
+        };
+        if case.with_retention {
+            opts.retention_order_id = Some(ret_id);
+            opts.retention_request_id = Some(ret_req);
+            opts.retention_expected_capture_id = Some("cap_ret_r".into());
+            opts.retention_captured_at = Some(ret_at);
+        }
+
+        let out = run_paypal_probes(h.processors.paypal.as_deref().unwrap(), case.tag, &opts).await;
+        let e16 = find(&out, "E16");
+        let e14 = find(&out, "E14");
+        assert_eq!(
+            e16.status, case.expected_e16,
+            "E16 case '{}': {e16:?}",
+            case.name
+        );
+        assert_eq!(
+            e14.status, case.expected_e14,
+            "E14 case '{}': {e14:?}",
+            case.name
+        );
+        let report = ProbeReport {
+            compiled_gate_defaults: GateSummary::from(GateResults::COMPILED),
+            outcomes: out,
+        };
+        assert_eq!(
+            report.has_failures(),
+            case.expected_e16 == ProbeStatus::Failed || case.expected_e14 == ProbeStatus::Failed,
+            "report.has_failures() mismatch for '{}'",
+            case.name
+        );
+    }
+
+    // 3. E14 shares --paypal-approved-instructed-order with E8.
+    {
+        // Contradiction: E8 observes APPROVED with 0 captures, then E14 sees a capture.
+        let h = dual_harness(NO_AUTO_CAPTURE).await;
+        let inst_id = "pp_shared_inst_contradict";
+        {
+            let mut get_scripts = h.paypal_mock.order_get_scripts.lock().unwrap();
+            let q = get_scripts.entry(inst_id.into()).or_default();
+            q.push_back((
+                200,
+                json!({
+                    "id": inst_id,
+                    "status": "APPROVED",
+                    "intent": "CAPTURE",
+                    "processing_instruction": "ORDER_COMPLETE_ON_PAYMENT_APPROVAL",
+                    "payment_source": {"paypal": {}},
+                    "create_time": order_ct,
+                    "update_time": cap_ct,
+                    "purchase_units": [{
+                        "custom_id": inst_id,
+                        "amount": {"currency_code": "USD", "value": "19.99"}
+                    }]
+                }),
+            ));
+            q.push_back((
+                200,
+                make_order(
+                    inst_id,
+                    "COMPLETED",
+                    vec![cap("cap_inst_1", "COMPLETED", true)],
+                ),
+            ));
+        }
+        let out = run_paypal_probes(
+            h.processors.paypal.as_deref().unwrap(),
+            "inst_e14_contradict",
+            &PaypalProbeOptions {
+                approved_instructed_order_id: Some(inst_id.into()),
+                completed_order_id: Some(inst_id.into()),
+                order_ttl_seconds: Some(3 * 3600),
+                now: Some(now),
+                ..PaypalProbeOptions::default()
+            },
+        )
+        .await;
+        assert_eq!(find(&out, "E8").status, ProbeStatus::Failed);
+    }
+    {
+        // Clean control: E8 observes auto-captured order and E14 reads the same completed order.
+        let h = dual_harness(NO_AUTO_CAPTURE).await;
+        let inst_id = "pp_shared_inst_clean";
+        let auto_cap_order = json!({
+            "id": inst_id,
+            "status": "COMPLETED",
+            "intent": "CAPTURE",
+            "processing_instruction": "ORDER_COMPLETE_ON_PAYMENT_APPROVAL",
+            "payment_source": {"paypal": {}},
+            "create_time": order_ct,
+            "purchase_units": [{
+                "custom_id": inst_id,
+                "amount": {"currency_code": "USD", "value": "19.99"},
+                "payments": {"captures": [cap("cap_inst_1", "COMPLETED", true)]}
+            }]
+        });
+        {
+            let mut get_scripts = h.paypal_mock.order_get_scripts.lock().unwrap();
+            let q = get_scripts.entry(inst_id.into()).or_default();
+            q.push_back((200, auto_cap_order.clone()));
+            q.push_back((200, auto_cap_order));
+        }
+        let out = run_paypal_probes(
+            h.processors.paypal.as_deref().unwrap(),
+            "inst_e14_clean",
+            &PaypalProbeOptions {
+                approved_instructed_order_id: Some(inst_id.into()),
+                completed_order_id: Some(inst_id.into()),
+                order_ttl_seconds: Some(3 * 3600),
+                now: Some(now),
+                ..PaypalProbeOptions::default()
+            },
+        )
+        .await;
+        assert_eq!(find(&out, "E8").status, ProbeStatus::Passed);
+        assert_eq!(find(&out, "E14").status, ProbeStatus::Passed);
+    }
+}
+
+#[tokio::test]
+async fn claim_probes_e16_e17_reject_unreadable_shape_error_on_intervening_poll() {
+    use crate::probes::{run_paypal_probes, PaypalProbeOptions, ProbeOutcome, ProbeStatus};
+    use serde_json::Value;
+    use time::OffsetDateTime;
+
+    let find = |outcomes: &[ProbeOutcome], claim: &str| -> ProbeOutcome {
+        outcomes
+            .iter()
+            .find(|o| o.claim == claim)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing claim {claim}"))
+    };
+    let now = OffsetDateTime::parse(
+        "2026-01-01T10:00:00Z",
+        &time::format_description::well_known::Rfc3339,
+    )
+    .unwrap();
+    let order_ct = "2026-01-01T02:00:00Z";
+    let cap_ct = "2026-01-01T03:00:00Z";
+    let ret_at = now - time::Duration::hours(7);
+
+    let make_order = |order_id: &str, status: &str, captures: Vec<Value>| {
+        json!({
+            "id": order_id,
+            "status": status,
+            "intent": "CAPTURE",
+            "create_time": order_ct,
+            "purchase_units": [{
+                "custom_id": order_id,
+                "amount": {"currency_code": "USD", "value": "19.99"},
+                "payments": {"captures": captures}
+            }]
+        })
+    };
+    let cap_a = json!({
+        "id": "cap_a",
+        "status": "COMPLETED",
+        "amount": {"currency_code": "USD", "value": "19.99"}
+    });
+    let prior_decl = json!({
+        "id": "cap_prior_decl",
+        "status": "DECLINED",
+        "amount": {"currency_code": "USD", "value": "19.99"}
+    });
+
+    enum FirstPollPayload {
+        Json(Value),
+        Raw(String),
+    }
+    struct ShapeCase {
+        name: &'static str,
+        order_id: &'static str,
+        before_caps: Vec<Value>,
+        clean_caps: Vec<Value>,
+        first_poll: FirstPollPayload,
+        expected: ProbeStatus,
+    }
+
+    let cases = [
+        ShapeCase {
+            name: "first poll has two COMPLETED captures with B.amount.value omitted -> E16 and E17 Fail",
+            order_id: "pp_shape_missing_val",
+            before_caps: vec![],
+            clean_caps: vec![cap_a.clone()],
+            first_poll: FirstPollPayload::Json(make_order(
+                "pp_shape_missing_val",
+                "COMPLETED",
+                vec![
+                    cap_a.clone(),
+                    json!({
+                        "id": "cap_b",
+                        "status": "COMPLETED",
+                        "amount": {"currency_code": "USD"}
+                    }),
+                ],
+            )),
+            expected: ProbeStatus::Failed,
+        },
+        ShapeCase {
+            name: "first poll has two COMPLETED captures with B.id omitted -> E16 and E17 Fail",
+            order_id: "pp_shape_missing_id",
+            before_caps: vec![],
+            clean_caps: vec![cap_a.clone()],
+            first_poll: FirstPollPayload::Json(make_order(
+                "pp_shape_missing_id",
+                "COMPLETED",
+                vec![
+                    cap_a.clone(),
+                    json!({
+                        "status": "COMPLETED",
+                        "amount": {"currency_code": "USD", "value": "19.99"}
+                    }),
+                ],
+            )),
+            expected: ProbeStatus::Failed,
+        },
+        ShapeCase {
+            name: "first poll returns malformed 200 JSON -> E16 and E17 Fail",
+            order_id: "pp_shape_bad_json",
+            before_caps: vec![],
+            clean_caps: vec![cap_a.clone()],
+            first_poll: FirstPollPayload::Raw("{not valid json".to_owned()),
+            expected: ProbeStatus::Failed,
+        },
+        ShapeCase {
+            name: "clean empty first poll retries and passes both E16 and E17",
+            order_id: "pp_shape_empty_retry",
+            before_caps: vec![],
+            clean_caps: vec![cap_a.clone()],
+            first_poll: FirstPollPayload::Json(make_order(
+                "pp_shape_empty_retry",
+                "APPROVED",
+                vec![],
+            )),
+            expected: ProbeStatus::Passed,
+        },
+        ShapeCase {
+            name: "clean prior-DECLINED-only first poll retries and passes both E16 and E17",
+            order_id: "pp_shape_decl_retry",
+            before_caps: vec![prior_decl.clone()],
+            clean_caps: vec![prior_decl.clone(), cap_a.clone()],
+            first_poll: FirstPollPayload::Json(make_order(
+                "pp_shape_decl_retry",
+                "APPROVED",
+                vec![prior_decl],
+            )),
+            expected: ProbeStatus::Passed,
+        },
+    ];
+
+    for case in cases {
+        let h = dual_harness(NO_AUTO_CAPTURE).await;
+        let ret_id = format!("ret_{}", case.order_id);
+        let ret_req = format!("req_{ret_id}");
+        let ret_order = json!({
+            "id": ret_id,
+            "status": "COMPLETED",
+            "intent": "CAPTURE",
+            "create_time": order_ct,
+            "purchase_units": [{
+                "custom_id": ret_id,
+                "amount": {"currency_code": "USD", "value": "19.99"},
+                "payments": {"captures": [{
+                    "id": "ppcap_ret_ok",
+                    "status": "COMPLETED",
+                    "create_time": cap_ct,
+                    "amount": {"currency_code": "USD", "value": "19.99"}
+                }]}
+            }]
+        });
+        h.paypal_mock
+            .orders
+            .lock()
+            .unwrap()
+            .insert(ret_id.clone(), ret_order.clone());
+        h.paypal_mock
+            .capture_idempotency
+            .lock()
+            .unwrap()
+            .insert(ret_req.clone(), (200, ret_order));
+
+        let pre_order = make_order(case.order_id, "APPROVED", case.before_caps);
+        let clean_order = make_order(case.order_id, "COMPLETED", case.clean_caps);
+        match case.first_poll {
+            FirstPollPayload::Json(poll1) => {
+                let mut get_scripts = h.paypal_mock.order_get_scripts.lock().unwrap();
+                let q = get_scripts.entry(case.order_id.into()).or_default();
+                q.push_back((200, pre_order));
+                q.push_back((200, poll1));
+                q.push_back((200, clean_order.clone()));
+                q.push_back((200, clean_order.clone()));
+            }
+            FirstPollPayload::Raw(raw_poll1) => {
+                let mut raw_scripts = h.paypal_mock.order_get_raw_scripts.lock().unwrap();
+                let q = raw_scripts.entry(case.order_id.into()).or_default();
+                q.push_back((200, pre_order.to_string()));
+                q.push_back((200, raw_poll1));
+                q.push_back((200, clean_order.to_string()));
+                q.push_back((200, clean_order.to_string()));
+            }
+        }
+        {
+            let mut by_req = h.paypal_mock.capture_scripts_by_request_id.lock().unwrap();
+            let req0 = by_req
+                .entry(format!("cap-{}-0", case.order_id))
+                .or_default();
+            req0.push_back(PaypalCaptureScript::Error {
+                status: 200,
+                body: clean_order.clone(),
+            });
+            req0.push_back(PaypalCaptureScript::Error {
+                status: 200,
+                body: clean_order,
+            });
+            by_req
+                .entry(format!("cap-{}-1", case.order_id))
+                .or_default()
+                .push_back(PaypalCaptureScript::Error {
+                    status: 422,
+                    body: json!({
+                        "name": "UNPROCESSABLE_ENTITY",
+                        "details": [{"issue": "ORDER_ALREADY_CAPTURED"}]
+                    }),
+                });
+        }
+
+        let out = run_paypal_probes(
+            h.processors.paypal.as_deref().unwrap(),
+            case.order_id,
+            &PaypalProbeOptions {
+                approved_order_id: Some(case.order_id.into()),
+                settle_probe_reads: 3,
+                retention_order_id: Some(ret_id),
+                retention_request_id: Some(ret_req),
+                retention_expected_capture_id: Some("ppcap_ret_ok".into()),
+                retention_captured_at: Some(ret_at),
+                now: Some(now),
+                ..PaypalProbeOptions::default()
+            },
+        )
+        .await;
+        let e16 = find(&out, "E16");
+        let e17 = find(&out, "E17");
+        assert_eq!(
+            e16.status, case.expected,
+            "E16 case '{}': {e16:?}",
+            case.name
+        );
+        assert_eq!(
+            e17.status, case.expected,
+            "E17 case '{}': {e17:?}",
+            case.name
+        );
+        if case.expected == ProbeStatus::Failed {
+            assert!(
+                e16.detail.contains("intervening_reads_clean=false")
+                    && e16.detail.contains("failed to decode 2xx order payload"),
+                "E16 failure for '{}' must cite intervening decode anomaly: {e16:?}",
+                case.name
+            );
+            assert!(
+                e17.detail.contains("intervening_anomalies")
+                    && e17.detail.contains("failed to decode 2xx order payload"),
+                "E17 failure for '{}' must cite intervening decode anomaly: {e17:?}",
+                case.name
+            );
         }
     }
 }
