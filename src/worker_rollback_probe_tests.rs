@@ -7961,19 +7961,21 @@ async fn claim_probes_round11b_uniform_capture_timestamps_status_and_blank_ids()
 
     // Extra multiplicity on Read 2 of COMPLETED E8 order ([cap_1 REFUNDED] -> [cap_1 REFUNDED, cap_1 REFUNDED])
     // and terminal status mutation ([cap_1 DECLINED] -> [cap_1 FAILED]) MUST Fail E8.
-    for (tag, r1_caps, r2_caps) in [
+    for (tag, r1_caps, r2_caps, expected_detail) in [
         (
             "extra_multiplicity",
-            vec![make_cap("cap_1", "COMPLETED", Some(&t_7h), None)],
+            vec![make_cap("cap_1", "REFUNDED", Some(&t_7h), None)],
             vec![
-                make_cap("cap_1", "COMPLETED", Some(&t_7h), None),
+                make_cap("cap_1", "REFUNDED", Some(&t_7h), None),
                 make_cap("cap_1", "REFUNDED", Some(&t_7h), None),
             ],
+            "altered capture set/multiplicity",
         ),
         (
             "terminal_declined_to_failed",
             vec![make_cap("cap_1", "DECLINED", Some(&t_7h), None)],
             vec![make_cap("cap_1", "FAILED", Some(&t_7h), None)],
+            "changed terminal/reversed capture",
         ),
     ] {
         let h = dual_harness(NO_AUTO_CAPTURE).await;
@@ -7996,7 +7998,13 @@ async fn claim_probes_round11b_uniform_capture_timestamps_status_and_blank_ids()
             },
         )
         .await;
-        assert_eq!(find(&out, "E8").status, ProbeStatus::Failed);
+        let e8 = find(&out, "E8");
+        assert_eq!(e8.status, ProbeStatus::Failed);
+        assert!(
+            e8.detail.contains(expected_detail),
+            "case {tag} should fail via {expected_detail:?}, got: {}",
+            e8.detail
+        );
         assert!(has_failures(out));
     }
 
@@ -8127,8 +8135,134 @@ async fn claim_probes_round11b_uniform_capture_timestamps_status_and_blank_ids()
             },
         )
         .await;
-        assert_eq!(find(&out, "E16").status, ProbeStatus::Failed);
-        assert_eq!(find(&out, "E17").status, ProbeStatus::Failed);
+        let e16 = find(&out, "E16");
+        let e17 = find(&out, "E17");
+        assert_eq!(e16.status, ProbeStatus::Failed);
+        assert_eq!(e17.status, ProbeStatus::Failed);
+        assert!(
+            e16.detail.contains("contradictory order status"),
+            "EDGE3 immediate E16 should fail on status check: {}",
+            e16.detail
+        );
+        assert!(
+            e17.detail.contains("contradictory order status"),
+            "EDGE3 immediate E17 should fail on status check: {}",
+            e17.detail
+        );
+        assert!(has_failures(out));
+    }
+
+    // Separate retention VOIDED checks after a clean immediate replay:
+    // before_ret, ret_replayed, and after_ret each returning status = "VOIDED"
+    // must fail E16 specifically on that retention phase's status check.
+    for (phase_tag, expected_phase, before_st, replay_st, after_st) in [
+        (
+            "before_ret",
+            "pre-replay retention read",
+            "VOIDED",
+            "COMPLETED",
+            "COMPLETED",
+        ),
+        (
+            "ret_replayed",
+            "retention replay",
+            "COMPLETED",
+            "VOIDED",
+            "COMPLETED",
+        ),
+        (
+            "after_ret",
+            "post-replay retention read",
+            "COMPLETED",
+            "COMPLETED",
+            "VOIDED",
+        ),
+    ] {
+        let h = dual_harness(NO_AUTO_CAPTURE).await;
+        let imm_id = format!("pp_r11b_ret_voided_imm_{phase_tag}");
+        let ret_id = format!("pp_r11b_ret_voided_{phase_tag}");
+        let pre_imm = json!({
+            "id": imm_id,
+            "status": "APPROVED",
+            "intent": "CAPTURE",
+            "create_time": t_2m,
+            "purchase_units": [{
+                "custom_id": imm_id,
+                "amount": {"currency_code": "USD", "value": "19.99"}
+            }]
+        });
+        let cap_imm = json!({
+            "id": imm_id,
+            "status": "COMPLETED",
+            "intent": "CAPTURE",
+            "create_time": t_2m,
+            "purchase_units": [{
+                "custom_id": imm_id,
+                "amount": {"currency_code": "USD", "value": "19.99"},
+                "payments": {"captures": [make_cap("cap_imm_ok", "COMPLETED", Some(&t_1m), None)]}
+            }]
+        });
+        let make_ret_with_status = |st: &str| {
+            json!({
+                "id": ret_id,
+                "status": st,
+                "intent": "CAPTURE",
+                "create_time": t_8h,
+                "purchase_units": [{
+                    "custom_id": ret_id,
+                    "amount": {"currency_code": "USD", "value": "19.99"},
+                    "payments": {"captures": [make_cap("cap_ret_v", "COMPLETED", Some(&t_7h), None)]}
+                }]
+            })
+        };
+        {
+            let mut scripts = h.paypal_mock.order_get_scripts.lock().unwrap();
+            let qi = scripts.entry(imm_id.clone()).or_default();
+            qi.push_back((200, pre_imm));
+            qi.push_back((200, cap_imm.clone()));
+            qi.push_back((200, cap_imm.clone()));
+            let qr = scripts.entry(ret_id.clone()).or_default();
+            qr.push_back((200, make_ret_with_status(before_st)));
+            qr.push_back((200, make_ret_with_status(after_st)));
+        }
+        {
+            let mut by_req = h.paypal_mock.capture_scripts_by_request_id.lock().unwrap();
+            let req0 = by_req.entry(format!("cap-{imm_id}-0")).or_default();
+            req0.push_back(ok_cap_script(cap_imm.clone()));
+            req0.push_back(ok_cap_script(cap_imm));
+            by_req
+                .entry(format!("cap-{imm_id}-1"))
+                .or_default()
+                .push_back(already_captured_script());
+            by_req
+                .entry(format!("req-ret-voided-{phase_tag}"))
+                .or_default()
+                .push_back(ok_cap_script(make_ret_with_status(replay_st)));
+        }
+        let out = run_paypal_probes(
+            h.processors.paypal.as_deref().unwrap(),
+            &format!("r11b_ret_voided_{phase_tag}"),
+            &PaypalProbeOptions {
+                approved_order_id: Some(imm_id),
+                retention_order_id: Some(ret_id),
+                retention_request_id: Some(format!("req-ret-voided-{phase_tag}")),
+                retention_expected_capture_id: Some("cap_ret_v".into()),
+                retention_captured_at: Some(now - time::Duration::hours(7)),
+                order_ttl_seconds: Some(3 * 3600),
+                now: Some(now),
+                ..PaypalProbeOptions::default()
+            },
+        )
+        .await;
+        assert_eq!(find(&out, "E17").status, ProbeStatus::Passed);
+        let e16 = find(&out, "E16");
+        assert_eq!(e16.status, ProbeStatus::Failed);
+        assert!(
+            e16.detail.contains(expected_phase)
+                && e16.detail.contains("contradictory order status"),
+            "retention VOIDED ({phase_tag}) should fail at {expected_phase:?}, got: {}",
+            e16.detail
+        );
         assert!(has_failures(out));
     }
 
@@ -8219,6 +8353,1208 @@ async fn claim_probes_round11b_uniform_capture_timestamps_status_and_blank_ids()
         .await;
         assert_eq!(find(&out, "E16").status, ProbeStatus::Failed);
         assert_eq!(find(&out, "E17").status, ProbeStatus::Failed);
+        assert!(has_failures(out));
+    }
+}
+
+#[tokio::test]
+async fn claim_probes_round11c_historical_update_times_for_stale_polls_and_cached_replays() {
+    use crate::probes::{
+        run_paypal_probes, GateSummary, PaypalProbeOptions, ProbeOutcome, ProbeReport, ProbeStatus,
+    };
+    use serde_json::json;
+    use time::format_description::well_known::Rfc3339;
+
+    let find = |res: &[ProbeOutcome], id: &str| {
+        res.iter()
+            .find(|r| r.claim == id)
+            .unwrap_or_else(|| panic!("missing probe {id}"))
+            .clone()
+    };
+    let has_failures = |res: Vec<ProbeOutcome>| {
+        ProbeReport {
+            compiled_gate_defaults: GateSummary::from(GateResults::COMPILED),
+            outcomes: res,
+        }
+        .has_failures()
+    };
+    let ok_cap_script = |body: serde_json::Value| PaypalCaptureScript::Error { status: 200, body };
+    let already_captured_script = || PaypalCaptureScript::Error {
+        status: 422,
+        body: json!({
+            "name": "UNPROCESSABLE_ENTITY",
+            "details": [{"issue": "ORDER_ALREADY_CAPTURED"}]
+        }),
+    };
+    let make_cap = |id: &str, status: &str, ct: Option<&str>, ut: Option<&str>| {
+        let mut m = serde_json::Map::new();
+        m.insert("id".into(), json!(id));
+        m.insert("status".into(), json!(status));
+        m.insert(
+            "amount".into(),
+            json!({"currency_code": "USD", "value": "19.99"}),
+        );
+        if let Some(c) = ct {
+            m.insert("create_time".into(), json!(c));
+        }
+        if let Some(u) = ut {
+            m.insert("update_time".into(), json!(u));
+        }
+        serde_json::Value::Object(m)
+    };
+    let make_order = |id: &str, status: &str, ct: &str, ut: &str, caps: Vec<serde_json::Value>| {
+        json!({
+            "id": id,
+            "status": status,
+            "intent": "CAPTURE",
+            "create_time": ct,
+            "update_time": ut,
+            "purchase_units": [{
+                "custom_id": id,
+                "amount": {"currency_code": "USD", "value": "19.99"},
+                "payments": {"captures": caps}
+            }]
+        })
+    };
+
+    let now = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+    let fmt = |d: time::Duration| (now - d).format(&Rfc3339).unwrap();
+    let t_8h = fmt(time::Duration::hours(8));
+    let t_7h30 = fmt(time::Duration::minutes(7 * 60 + 30));
+    let t_7h = fmt(time::Duration::hours(7));
+    let t_5h = fmt(time::Duration::hours(5));
+    let t_4h = fmt(time::Duration::hours(4));
+    let t_3m = fmt(time::Duration::minutes(3));
+    let t_2m30 = fmt(time::Duration::seconds(150));
+    let t_2m = fmt(time::Duration::minutes(2));
+    let t_1m55 = fmt(time::Duration::seconds(115));
+    let t_1m50 = fmt(time::Duration::seconds(110));
+    let t_1m30 = fmt(time::Duration::seconds(90));
+    let t_1m = fmt(time::Duration::minutes(1));
+    let t_30s = fmt(time::Duration::seconds(30));
+
+    // -------------------------------------------------------------------------
+    // CTRL2 (positive): Valid lagging pre-visibility E17 poll #1 returns
+    // pre-capture `before` update_time (T-2m) after `captured` bumped it to
+    // T-1m, then poll #2 sees the settled capture at T-1m. Must PASS E17 and
+    // not fail E16.
+    // -------------------------------------------------------------------------
+    {
+        let h = dual_harness(NO_AUTO_CAPTURE).await;
+        let app_id = "pp_r11c_ctrl2_stale_poll_ok";
+        let pre = make_order(
+            app_id,
+            "APPROVED",
+            &t_2m,
+            &t_2m,
+            vec![make_cap("cap_hist", "DECLINED", Some(&t_2m), Some(&t_2m))],
+        );
+        let settled = make_order(
+            app_id,
+            "COMPLETED",
+            &t_2m,
+            &t_1m,
+            vec![
+                make_cap("cap_hist", "DECLINED", Some(&t_2m), Some(&t_2m)),
+                make_cap("cap_a", "COMPLETED", Some(&t_1m), Some(&t_1m)),
+            ],
+        );
+        {
+            let mut scripts = h.paypal_mock.order_get_scripts.lock().unwrap();
+            let q = scripts.entry(app_id.into()).or_default();
+            q.push_back((200, pre.clone())); // before
+            q.push_back((200, pre)); // stale intervening read #1 (T-2m < captured T-1m)
+            q.push_back((200, settled.clone())); // settled intervening read #2 (T-1m)
+            q.push_back((200, settled.clone())); // after_imm
+        }
+        {
+            let mut by_req = h.paypal_mock.capture_scripts_by_request_id.lock().unwrap();
+            let req0 = by_req.entry(format!("cap-{app_id}-0")).or_default();
+            req0.push_back(ok_cap_script(settled.clone()));
+            req0.push_back(ok_cap_script(settled));
+            by_req
+                .entry(format!("cap-{app_id}-1"))
+                .or_default()
+                .push_back(already_captured_script());
+        }
+        let out = run_paypal_probes(
+            h.processors.paypal.as_deref().unwrap(),
+            "r11c_ctrl2_ok",
+            &PaypalProbeOptions {
+                approved_order_id: Some(app_id.into()),
+                settle_probe_reads: 3,
+                order_ttl_seconds: Some(3 * 3600),
+                now: Some(now),
+                ..PaypalProbeOptions::default()
+            },
+        )
+        .await;
+        assert_eq!(find(&out, "E17").status, ProbeStatus::Passed, "out={out:?}");
+        assert_eq!(
+            find(&out, "E16").status,
+            ProbeStatus::Skipped,
+            "out={out:?}"
+        );
+        assert!(!has_failures(out));
+    }
+
+    // -------------------------------------------------------------------------
+    // CTRL4 (positive): Valid 6 h cached `PayPal-Request-Id` replay returns
+    // original capture update_time (T-7h) between live `before_ret` (T-4h),
+    // `after_ret` (T-4h), and shared `E14` (T-4h). Must PASS E16, E17, E14.
+    // -------------------------------------------------------------------------
+    {
+        let h = dual_harness(NO_AUTO_CAPTURE).await;
+        let app_id = "pp_r11c_ctrl4_imm";
+        let ret_id = "pp_r11c_ctrl4_ret";
+        let pre_imm = make_order(app_id, "APPROVED", &t_2m, &t_2m, vec![]);
+        let cap_imm = make_order(
+            app_id,
+            "COMPLETED",
+            &t_2m,
+            &t_1m,
+            vec![make_cap("cap_imm", "COMPLETED", Some(&t_1m), Some(&t_1m))],
+        );
+        let ret_live = make_order(
+            ret_id,
+            "COMPLETED",
+            &t_8h,
+            &t_4h,
+            vec![
+                make_cap("cap_hist", "DECLINED", Some(&t_7h30), Some(&t_7h30)),
+                make_cap("cap_r", "COMPLETED", Some(&t_7h), Some(&t_4h)),
+            ],
+        );
+        let ret_cached = make_order(
+            ret_id,
+            "COMPLETED",
+            &t_8h,
+            &t_7h,
+            vec![
+                make_cap("cap_hist", "DECLINED", Some(&t_7h30), Some(&t_7h30)),
+                make_cap("cap_r", "COMPLETED", Some(&t_7h), Some(&t_7h)),
+            ],
+        );
+        {
+            let mut scripts = h.paypal_mock.order_get_scripts.lock().unwrap();
+            let qi = scripts.entry(app_id.into()).or_default();
+            qi.push_back((200, pre_imm));
+            qi.push_back((200, cap_imm.clone()));
+            qi.push_back((200, cap_imm.clone()));
+            let qr = scripts.entry(ret_id.into()).or_default();
+            qr.push_back((200, ret_live.clone())); // before_ret (T-4h)
+            qr.push_back((200, ret_live.clone())); // after_ret (T-4h)
+            qr.push_back((200, ret_live)); // shared E14 (T-4h)
+        }
+        {
+            let mut by_req = h.paypal_mock.capture_scripts_by_request_id.lock().unwrap();
+            let req0 = by_req.entry(format!("cap-{app_id}-0")).or_default();
+            req0.push_back(ok_cap_script(cap_imm.clone()));
+            req0.push_back(ok_cap_script(cap_imm));
+            by_req
+                .entry(format!("cap-{app_id}-1"))
+                .or_default()
+                .push_back(already_captured_script());
+            by_req
+                .entry("req-ctrl4-ret".into())
+                .or_default()
+                .push_back(ok_cap_script(ret_cached)); // cached replay (T-7h)
+        }
+        let out = run_paypal_probes(
+            h.processors.paypal.as_deref().unwrap(),
+            "r11c_ctrl4_ok",
+            &PaypalProbeOptions {
+                approved_order_id: Some(app_id.into()),
+                retention_order_id: Some(ret_id.into()),
+                retention_request_id: Some("req-ctrl4-ret".into()),
+                retention_expected_capture_id: Some("cap_r".into()),
+                retention_captured_at: Some(now - time::Duration::hours(7)),
+                completed_order_id: Some(ret_id.into()),
+                order_ttl_seconds: Some(3 * 3600),
+                now: Some(now),
+                ..PaypalProbeOptions::default()
+            },
+        )
+        .await;
+        assert_eq!(find(&out, "E17").status, ProbeStatus::Passed, "out={out:?}");
+        assert_eq!(find(&out, "E16").status, ProbeStatus::Passed, "out={out:?}");
+        assert_eq!(find(&out, "E14").status, ProbeStatus::Passed, "out={out:?}");
+        assert!(!has_failures(out));
+    }
+
+    // -------------------------------------------------------------------------
+    // Positive: Immediate cached `replayed` returns original `captured`
+    // update_time (T-1m) after settled `intervening` saw a newer live
+    // update_time (T-30s), and `after_imm` returns T-30s. Must not fail.
+    // -------------------------------------------------------------------------
+    {
+        let h = dual_harness(NO_AUTO_CAPTURE).await;
+        let app_id = "pp_r11c_imm_cached_replay_ok";
+        let pre = make_order(app_id, "APPROVED", &t_2m, &t_2m, vec![]);
+        let cap_t1m = make_order(
+            app_id,
+            "COMPLETED",
+            &t_2m,
+            &t_1m,
+            vec![make_cap("cap_a", "COMPLETED", Some(&t_1m), Some(&t_1m))],
+        );
+        let live_t30s = make_order(
+            app_id,
+            "COMPLETED",
+            &t_2m,
+            &t_30s,
+            vec![make_cap("cap_a", "COMPLETED", Some(&t_1m), Some(&t_30s))],
+        );
+        {
+            let mut scripts = h.paypal_mock.order_get_scripts.lock().unwrap();
+            let q = scripts.entry(app_id.into()).or_default();
+            q.push_back((200, pre)); // before (T-2m)
+            q.push_back((200, live_t30s.clone())); // intervening (settled, T-30s)
+            q.push_back((200, live_t30s)); // after_imm (T-30s)
+        }
+        {
+            let mut by_req = h.paypal_mock.capture_scripts_by_request_id.lock().unwrap();
+            let req0 = by_req.entry(format!("cap-{app_id}-0")).or_default();
+            req0.push_back(ok_cap_script(cap_t1m.clone())); // captured (T-1m)
+            req0.push_back(ok_cap_script(cap_t1m)); // cached replay (T-1m < intervening T-30s)
+            by_req
+                .entry(format!("cap-{app_id}-1"))
+                .or_default()
+                .push_back(already_captured_script());
+        }
+        let out = run_paypal_probes(
+            h.processors.paypal.as_deref().unwrap(),
+            "r11c_imm_replay_ok",
+            &PaypalProbeOptions {
+                approved_order_id: Some(app_id.into()),
+                order_ttl_seconds: Some(3 * 3600),
+                now: Some(now),
+                ..PaypalProbeOptions::default()
+            },
+        )
+        .await;
+        assert_eq!(find(&out, "E17").status, ProbeStatus::Passed, "out={out:?}");
+        assert_eq!(
+            find(&out, "E16").status,
+            ProbeStatus::Skipped,
+            "out={out:?}"
+        );
+        assert!(!has_failures(out));
+    }
+
+    // -------------------------------------------------------------------------
+    // Negative 1: Stale pre-visibility E17 poll #1 returns order update_time
+    // earlier than `before`'s update_time (T-2m30 < T-2m, still >= create_time
+    // T-3m) -> must FAIL both E17 and E16.
+    // -------------------------------------------------------------------------
+    {
+        let h = dual_harness(NO_AUTO_CAPTURE).await;
+        let app_id = "pp_r11c_neg_stale_before_floor";
+        let before = make_order(app_id, "APPROVED", &t_3m, &t_2m, vec![]);
+        let stale_backwards = make_order(app_id, "APPROVED", &t_3m, &t_2m30, vec![]);
+        let settled = make_order(
+            app_id,
+            "COMPLETED",
+            &t_3m,
+            &t_1m,
+            vec![make_cap("cap_a", "COMPLETED", Some(&t_1m), Some(&t_1m))],
+        );
+        {
+            let mut scripts = h.paypal_mock.order_get_scripts.lock().unwrap();
+            let q = scripts.entry(app_id.into()).or_default();
+            q.push_back((200, before));
+            q.push_back((200, stale_backwards));
+            q.push_back((200, settled.clone()));
+            q.push_back((200, settled.clone()));
+        }
+        {
+            let mut by_req = h.paypal_mock.capture_scripts_by_request_id.lock().unwrap();
+            let req0 = by_req.entry(format!("cap-{app_id}-0")).or_default();
+            req0.push_back(ok_cap_script(settled.clone()));
+            req0.push_back(ok_cap_script(settled));
+            by_req
+                .entry(format!("cap-{app_id}-1"))
+                .or_default()
+                .push_back(already_captured_script());
+        }
+        let out = run_paypal_probes(
+            h.processors.paypal.as_deref().unwrap(),
+            "r11c_neg_stale_floor",
+            &PaypalProbeOptions {
+                approved_order_id: Some(app_id.into()),
+                settle_probe_reads: 3,
+                order_ttl_seconds: Some(3 * 3600),
+                now: Some(now),
+                ..PaypalProbeOptions::default()
+            },
+        )
+        .await;
+        assert_eq!(find(&out, "E17").status, ProbeStatus::Failed);
+        assert_eq!(find(&out, "E16").status, ProbeStatus::Failed);
+        assert!(has_failures(out));
+    }
+
+    // -------------------------------------------------------------------------
+    // Negative 2: Two consecutive stale pre-visibility E17 polls regress
+    // against each other (poll #1 T-1m50 -> poll #2 T-1m55) -> must FAIL E17+E16.
+    // -------------------------------------------------------------------------
+    {
+        let h = dual_harness(NO_AUTO_CAPTURE).await;
+        let app_id = "pp_r11c_neg_stale_regresses_stale";
+        let before = make_order(app_id, "APPROVED", &t_3m, &t_2m, vec![]);
+        let stale_1 = make_order(app_id, "APPROVED", &t_3m, &t_1m50, vec![]);
+        let stale_2 = make_order(app_id, "APPROVED", &t_3m, &t_1m55, vec![]);
+        let settled = make_order(
+            app_id,
+            "COMPLETED",
+            &t_3m,
+            &t_1m,
+            vec![make_cap("cap_a", "COMPLETED", Some(&t_1m), Some(&t_1m))],
+        );
+        {
+            let mut scripts = h.paypal_mock.order_get_scripts.lock().unwrap();
+            let q = scripts.entry(app_id.into()).or_default();
+            q.push_back((200, before));
+            q.push_back((200, stale_1));
+            q.push_back((200, stale_2));
+            q.push_back((200, settled.clone()));
+            q.push_back((200, settled.clone()));
+        }
+        {
+            let mut by_req = h.paypal_mock.capture_scripts_by_request_id.lock().unwrap();
+            let req0 = by_req.entry(format!("cap-{app_id}-0")).or_default();
+            req0.push_back(ok_cap_script(settled.clone()));
+            req0.push_back(ok_cap_script(settled));
+            by_req
+                .entry(format!("cap-{app_id}-1"))
+                .or_default()
+                .push_back(already_captured_script());
+        }
+        let out = run_paypal_probes(
+            h.processors.paypal.as_deref().unwrap(),
+            "r11c_neg_stale_vs_stale",
+            &PaypalProbeOptions {
+                approved_order_id: Some(app_id.into()),
+                settle_probe_reads: 4,
+                order_ttl_seconds: Some(3 * 3600),
+                now: Some(now),
+                ..PaypalProbeOptions::default()
+            },
+        )
+        .await;
+        assert_eq!(find(&out, "E17").status, ProbeStatus::Failed);
+        assert_eq!(find(&out, "E16").status, ProbeStatus::Failed);
+        assert!(has_failures(out));
+    }
+
+    // -------------------------------------------------------------------------
+    // Negative 3: Stale pre-visibility E17 poll regresses prior `cap_hist`
+    // update_time below `before`'s `cap_hist.update_time` -> must FAIL E17+E16.
+    // -------------------------------------------------------------------------
+    {
+        let h = dual_harness(NO_AUTO_CAPTURE).await;
+        let app_id = "pp_r11c_neg_stale_cap_floor";
+        let before = make_order(
+            app_id,
+            "APPROVED",
+            &t_3m,
+            &t_2m,
+            vec![make_cap("cap_hist", "DECLINED", Some(&t_3m), Some(&t_2m))],
+        );
+        let stale_bad_cap = make_order(
+            app_id,
+            "APPROVED",
+            &t_3m,
+            &t_2m,
+            vec![make_cap("cap_hist", "DECLINED", Some(&t_3m), Some(&t_2m30))],
+        );
+        let settled = make_order(
+            app_id,
+            "COMPLETED",
+            &t_3m,
+            &t_1m,
+            vec![
+                make_cap("cap_hist", "DECLINED", Some(&t_3m), Some(&t_2m)),
+                make_cap("cap_a", "COMPLETED", Some(&t_1m), Some(&t_1m)),
+            ],
+        );
+        {
+            let mut scripts = h.paypal_mock.order_get_scripts.lock().unwrap();
+            let q = scripts.entry(app_id.into()).or_default();
+            q.push_back((200, before));
+            q.push_back((200, stale_bad_cap));
+            q.push_back((200, settled.clone()));
+            q.push_back((200, settled.clone()));
+        }
+        {
+            let mut by_req = h.paypal_mock.capture_scripts_by_request_id.lock().unwrap();
+            let req0 = by_req.entry(format!("cap-{app_id}-0")).or_default();
+            req0.push_back(ok_cap_script(settled.clone()));
+            req0.push_back(ok_cap_script(settled));
+            by_req
+                .entry(format!("cap-{app_id}-1"))
+                .or_default()
+                .push_back(already_captured_script());
+        }
+        let out = run_paypal_probes(
+            h.processors.paypal.as_deref().unwrap(),
+            "r11c_neg_stale_cap",
+            &PaypalProbeOptions {
+                approved_order_id: Some(app_id.into()),
+                settle_probe_reads: 3,
+                order_ttl_seconds: Some(3 * 3600),
+                now: Some(now),
+                ..PaypalProbeOptions::default()
+            },
+        )
+        .await;
+        assert_eq!(find(&out, "E17").status, ProbeStatus::Failed);
+        assert_eq!(find(&out, "E16").status, ProbeStatus::Failed);
+        assert!(has_failures(out));
+    }
+
+    // -------------------------------------------------------------------------
+    // Negative 4: Settled intervening read (`expected_cap_id` visible)
+    // regresses order update_time below `captured`'s T-1m -> must FAIL E17+E16.
+    // -------------------------------------------------------------------------
+    {
+        let h = dual_harness(NO_AUTO_CAPTURE).await;
+        let app_id = "pp_r11c_neg_settled_intervening_backwards";
+        let before = make_order(app_id, "APPROVED", &t_3m, &t_2m, vec![]);
+        let captured = make_order(
+            app_id,
+            "COMPLETED",
+            &t_3m,
+            &t_1m,
+            vec![make_cap("cap_a", "COMPLETED", Some(&t_1m), Some(&t_1m))],
+        );
+        let settled_backwards = make_order(
+            app_id,
+            "COMPLETED",
+            &t_3m,
+            &t_1m30,
+            vec![make_cap("cap_a", "COMPLETED", Some(&t_1m), Some(&t_1m))],
+        );
+        {
+            let mut scripts = h.paypal_mock.order_get_scripts.lock().unwrap();
+            let q = scripts.entry(app_id.into()).or_default();
+            q.push_back((200, before));
+            q.push_back((200, settled_backwards));
+            q.push_back((200, captured.clone()));
+        }
+        {
+            let mut by_req = h.paypal_mock.capture_scripts_by_request_id.lock().unwrap();
+            let req0 = by_req.entry(format!("cap-{app_id}-0")).or_default();
+            req0.push_back(ok_cap_script(captured.clone()));
+            req0.push_back(ok_cap_script(captured));
+            by_req
+                .entry(format!("cap-{app_id}-1"))
+                .or_default()
+                .push_back(already_captured_script());
+        }
+        let out = run_paypal_probes(
+            h.processors.paypal.as_deref().unwrap(),
+            "r11c_neg_settled_back",
+            &PaypalProbeOptions {
+                approved_order_id: Some(app_id.into()),
+                order_ttl_seconds: Some(3 * 3600),
+                now: Some(now),
+                ..PaypalProbeOptions::default()
+            },
+        )
+        .await;
+        assert_eq!(find(&out, "E17").status, ProbeStatus::Failed);
+        assert_eq!(find(&out, "E16").status, ProbeStatus::Failed);
+        assert!(has_failures(out));
+    }
+
+    // -------------------------------------------------------------------------
+    // Negative 5: Immediate `replayed` regresses order update_time below
+    // `captured`'s T-1m (to T-1m30) -> must FAIL E16.
+    // -------------------------------------------------------------------------
+    {
+        let h = dual_harness(NO_AUTO_CAPTURE).await;
+        let app_id = "pp_r11c_neg_imm_replay_below_captured";
+        let before = make_order(app_id, "APPROVED", &t_3m, &t_2m, vec![]);
+        let captured = make_order(
+            app_id,
+            "COMPLETED",
+            &t_3m,
+            &t_1m,
+            vec![make_cap("cap_a", "COMPLETED", Some(&t_1m), Some(&t_1m))],
+        );
+        let replayed_backwards = make_order(
+            app_id,
+            "COMPLETED",
+            &t_3m,
+            &t_1m30,
+            vec![make_cap("cap_a", "COMPLETED", Some(&t_1m), Some(&t_1m))],
+        );
+        {
+            let mut scripts = h.paypal_mock.order_get_scripts.lock().unwrap();
+            let q = scripts.entry(app_id.into()).or_default();
+            q.push_back((200, before));
+            q.push_back((200, captured.clone()));
+            q.push_back((200, captured.clone()));
+        }
+        {
+            let mut by_req = h.paypal_mock.capture_scripts_by_request_id.lock().unwrap();
+            let req0 = by_req.entry(format!("cap-{app_id}-0")).or_default();
+            req0.push_back(ok_cap_script(captured));
+            req0.push_back(ok_cap_script(replayed_backwards));
+            by_req
+                .entry(format!("cap-{app_id}-1"))
+                .or_default()
+                .push_back(already_captured_script());
+        }
+        let out = run_paypal_probes(
+            h.processors.paypal.as_deref().unwrap(),
+            "r11c_neg_imm_rep",
+            &PaypalProbeOptions {
+                approved_order_id: Some(app_id.into()),
+                order_ttl_seconds: Some(3 * 3600),
+                now: Some(now),
+                ..PaypalProbeOptions::default()
+            },
+        )
+        .await;
+        assert_eq!(find(&out, "E16").status, ProbeStatus::Failed);
+        assert!(has_failures(out));
+    }
+
+    // -------------------------------------------------------------------------
+    // Negative 6: Live `after_imm` regresses below settled `intervening`
+    // (T-30s -> T-1m) -> must FAIL E16.
+    // -------------------------------------------------------------------------
+    {
+        let h = dual_harness(NO_AUTO_CAPTURE).await;
+        let app_id = "pp_r11c_neg_after_imm_backwards";
+        let before = make_order(app_id, "APPROVED", &t_2m, &t_2m, vec![]);
+        let cap_t1m = make_order(
+            app_id,
+            "COMPLETED",
+            &t_2m,
+            &t_1m,
+            vec![make_cap("cap_a", "COMPLETED", Some(&t_1m), Some(&t_1m))],
+        );
+        let live_t30s = make_order(
+            app_id,
+            "COMPLETED",
+            &t_2m,
+            &t_30s,
+            vec![make_cap("cap_a", "COMPLETED", Some(&t_1m), Some(&t_30s))],
+        );
+        {
+            let mut scripts = h.paypal_mock.order_get_scripts.lock().unwrap();
+            let q = scripts.entry(app_id.into()).or_default();
+            q.push_back((200, before));
+            q.push_back((200, live_t30s)); // settled intervening T-30s
+            q.push_back((200, cap_t1m.clone())); // after_imm regresses to T-1m!
+        }
+        {
+            let mut by_req = h.paypal_mock.capture_scripts_by_request_id.lock().unwrap();
+            let req0 = by_req.entry(format!("cap-{app_id}-0")).or_default();
+            req0.push_back(ok_cap_script(cap_t1m.clone()));
+            req0.push_back(ok_cap_script(cap_t1m));
+            by_req
+                .entry(format!("cap-{app_id}-1"))
+                .or_default()
+                .push_back(already_captured_script());
+        }
+        let out = run_paypal_probes(
+            h.processors.paypal.as_deref().unwrap(),
+            "r11c_neg_after_imm",
+            &PaypalProbeOptions {
+                approved_order_id: Some(app_id.into()),
+                order_ttl_seconds: Some(3 * 3600),
+                now: Some(now),
+                ..PaypalProbeOptions::default()
+            },
+        )
+        .await;
+        assert_eq!(find(&out, "E16").status, ProbeStatus::Failed);
+        assert!(has_failures(out));
+    }
+
+    // -------------------------------------------------------------------------
+    // Negative 7: Live `after_ret` regresses below `before_ret`'s T-4h (to
+    // T-5h) even though cached `ret_replayed` returned T-7h -> must FAIL E16.
+    // -------------------------------------------------------------------------
+    {
+        let h = dual_harness(NO_AUTO_CAPTURE).await;
+        let app_id = "pp_r11c_neg_after_ret_imm";
+        let ret_id = "pp_r11c_neg_after_ret";
+        let pre_imm = make_order(app_id, "APPROVED", &t_2m, &t_2m, vec![]);
+        let cap_imm = make_order(
+            app_id,
+            "COMPLETED",
+            &t_2m,
+            &t_1m,
+            vec![make_cap("cap_imm", "COMPLETED", Some(&t_1m), Some(&t_1m))],
+        );
+        let ret_before = make_order(
+            ret_id,
+            "COMPLETED",
+            &t_8h,
+            &t_4h,
+            vec![make_cap("cap_r", "COMPLETED", Some(&t_7h), Some(&t_4h))],
+        );
+        let ret_cached = make_order(
+            ret_id,
+            "COMPLETED",
+            &t_8h,
+            &t_7h,
+            vec![make_cap("cap_r", "COMPLETED", Some(&t_7h), Some(&t_7h))],
+        );
+        let ret_after_backwards = make_order(
+            ret_id,
+            "COMPLETED",
+            &t_8h,
+            &t_5h,
+            vec![make_cap("cap_r", "COMPLETED", Some(&t_7h), Some(&t_5h))],
+        );
+        {
+            let mut scripts = h.paypal_mock.order_get_scripts.lock().unwrap();
+            let qi = scripts.entry(app_id.into()).or_default();
+            qi.push_back((200, pre_imm));
+            qi.push_back((200, cap_imm.clone()));
+            qi.push_back((200, cap_imm.clone()));
+            let qr = scripts.entry(ret_id.into()).or_default();
+            qr.push_back((200, ret_before));
+            qr.push_back((200, ret_after_backwards));
+        }
+        {
+            let mut by_req = h.paypal_mock.capture_scripts_by_request_id.lock().unwrap();
+            let req0 = by_req.entry(format!("cap-{app_id}-0")).or_default();
+            req0.push_back(ok_cap_script(cap_imm.clone()));
+            req0.push_back(ok_cap_script(cap_imm));
+            by_req
+                .entry(format!("cap-{app_id}-1"))
+                .or_default()
+                .push_back(already_captured_script());
+            by_req
+                .entry("req-neg-after-ret".into())
+                .or_default()
+                .push_back(ok_cap_script(ret_cached));
+        }
+        let out = run_paypal_probes(
+            h.processors.paypal.as_deref().unwrap(),
+            "r11c_neg_after_ret",
+            &PaypalProbeOptions {
+                approved_order_id: Some(app_id.into()),
+                retention_order_id: Some(ret_id.into()),
+                retention_request_id: Some("req-neg-after-ret".into()),
+                retention_expected_capture_id: Some("cap_r".into()),
+                retention_captured_at: Some(now - time::Duration::hours(7)),
+                order_ttl_seconds: Some(3 * 3600),
+                now: Some(now),
+                ..PaypalProbeOptions::default()
+            },
+        )
+        .await;
+        assert_eq!(find(&out, "E16").status, ProbeStatus::Failed);
+        assert!(has_failures(out));
+    }
+
+    // -------------------------------------------------------------------------
+    // Negative 8: Shared `E14` on retention order regresses below `after_ret`'s
+    // T-4h (to T-5h) -> must FAIL both E14 and E16.
+    // -------------------------------------------------------------------------
+    {
+        let h = dual_harness(NO_AUTO_CAPTURE).await;
+        let app_id = "pp_r11c_neg_e14_ret_imm";
+        let ret_id = "pp_r11c_neg_e14_ret";
+        let pre_imm = make_order(app_id, "APPROVED", &t_2m, &t_2m, vec![]);
+        let cap_imm = make_order(
+            app_id,
+            "COMPLETED",
+            &t_2m,
+            &t_1m,
+            vec![make_cap("cap_imm", "COMPLETED", Some(&t_1m), Some(&t_1m))],
+        );
+        let ret_live = make_order(
+            ret_id,
+            "COMPLETED",
+            &t_8h,
+            &t_4h,
+            vec![make_cap("cap_r", "COMPLETED", Some(&t_7h), Some(&t_4h))],
+        );
+        let ret_cached = make_order(
+            ret_id,
+            "COMPLETED",
+            &t_8h,
+            &t_7h,
+            vec![make_cap("cap_r", "COMPLETED", Some(&t_7h), Some(&t_7h))],
+        );
+        let ret_e14_backwards = make_order(
+            ret_id,
+            "COMPLETED",
+            &t_8h,
+            &t_5h,
+            vec![make_cap("cap_r", "COMPLETED", Some(&t_7h), Some(&t_5h))],
+        );
+        {
+            let mut scripts = h.paypal_mock.order_get_scripts.lock().unwrap();
+            let qi = scripts.entry(app_id.into()).or_default();
+            qi.push_back((200, pre_imm));
+            qi.push_back((200, cap_imm.clone()));
+            qi.push_back((200, cap_imm.clone()));
+            let qr = scripts.entry(ret_id.into()).or_default();
+            qr.push_back((200, ret_live.clone())); // before_ret (T-4h)
+            qr.push_back((200, ret_live)); // after_ret (T-4h)
+            qr.push_back((200, ret_e14_backwards)); // E14 regresses to T-5h
+        }
+        {
+            let mut by_req = h.paypal_mock.capture_scripts_by_request_id.lock().unwrap();
+            let req0 = by_req.entry(format!("cap-{app_id}-0")).or_default();
+            req0.push_back(ok_cap_script(cap_imm.clone()));
+            req0.push_back(ok_cap_script(cap_imm));
+            by_req
+                .entry(format!("cap-{app_id}-1"))
+                .or_default()
+                .push_back(already_captured_script());
+            by_req
+                .entry("req-neg-e14-ret".into())
+                .or_default()
+                .push_back(ok_cap_script(ret_cached));
+        }
+        let out = run_paypal_probes(
+            h.processors.paypal.as_deref().unwrap(),
+            "r11c_neg_e14_ret",
+            &PaypalProbeOptions {
+                approved_order_id: Some(app_id.into()),
+                retention_order_id: Some(ret_id.into()),
+                retention_request_id: Some("req-neg-e14-ret".into()),
+                retention_expected_capture_id: Some("cap_r".into()),
+                retention_captured_at: Some(now - time::Duration::hours(7)),
+                completed_order_id: Some(ret_id.into()),
+                order_ttl_seconds: Some(3 * 3600),
+                now: Some(now),
+                ..PaypalProbeOptions::default()
+            },
+        )
+        .await;
+        assert_eq!(find(&out, "E14").status, ProbeStatus::Failed);
+        assert_eq!(find(&out, "E16").status, ProbeStatus::Failed);
+        assert!(has_failures(out));
+    }
+
+    // -------------------------------------------------------------------------
+    // Negative 9: Cached `ret_replayed` returns `cap_r.update_time` earlier
+    // than `cap_r.create_time` (T-7h30 < T-7h) -> must FAIL E16 even under
+    // AllowHistorical.
+    // -------------------------------------------------------------------------
+    {
+        let h = dual_harness(NO_AUTO_CAPTURE).await;
+        let app_id = "pp_r11c_neg_ret_replay_ut_lt_ct_imm";
+        let ret_id = "pp_r11c_neg_ret_replay_ut_lt_ct";
+        let pre_imm = make_order(app_id, "APPROVED", &t_2m, &t_2m, vec![]);
+        let cap_imm = make_order(
+            app_id,
+            "COMPLETED",
+            &t_2m,
+            &t_1m,
+            vec![make_cap("cap_imm", "COMPLETED", Some(&t_1m), Some(&t_1m))],
+        );
+        let ret_live = make_order(
+            ret_id,
+            "COMPLETED",
+            &t_8h,
+            &t_4h,
+            vec![make_cap("cap_r", "COMPLETED", Some(&t_7h), Some(&t_4h))],
+        );
+        let ret_cached_bad = make_order(
+            ret_id,
+            "COMPLETED",
+            &t_8h,
+            &t_7h,
+            vec![make_cap("cap_r", "COMPLETED", Some(&t_7h), Some(&t_7h30))],
+        );
+        {
+            let mut scripts = h.paypal_mock.order_get_scripts.lock().unwrap();
+            let qi = scripts.entry(app_id.into()).or_default();
+            qi.push_back((200, pre_imm));
+            qi.push_back((200, cap_imm.clone()));
+            qi.push_back((200, cap_imm.clone()));
+            let qr = scripts.entry(ret_id.into()).or_default();
+            qr.push_back((200, ret_live.clone()));
+            qr.push_back((200, ret_live));
+        }
+        {
+            let mut by_req = h.paypal_mock.capture_scripts_by_request_id.lock().unwrap();
+            let req0 = by_req.entry(format!("cap-{app_id}-0")).or_default();
+            req0.push_back(ok_cap_script(cap_imm.clone()));
+            req0.push_back(ok_cap_script(cap_imm));
+            by_req
+                .entry(format!("cap-{app_id}-1"))
+                .or_default()
+                .push_back(already_captured_script());
+            by_req
+                .entry("req-neg-ret-ut-lt-ct".into())
+                .or_default()
+                .push_back(ok_cap_script(ret_cached_bad));
+        }
+        let out = run_paypal_probes(
+            h.processors.paypal.as_deref().unwrap(),
+            "r11c_neg_ret_ut_lt_ct",
+            &PaypalProbeOptions {
+                approved_order_id: Some(app_id.into()),
+                retention_order_id: Some(ret_id.into()),
+                retention_request_id: Some("req-neg-ret-ut-lt-ct".into()),
+                retention_expected_capture_id: Some("cap_r".into()),
+                retention_captured_at: Some(now - time::Duration::hours(7)),
+                order_ttl_seconds: Some(3 * 3600),
+                now: Some(now),
+                ..PaypalProbeOptions::default()
+            },
+        )
+        .await;
+        assert_eq!(find(&out, "E16").status, ProbeStatus::Failed);
+        assert!(has_failures(out));
+    }
+}
+
+#[tokio::test]
+async fn claim_probes_round11c_e8_approval_time_conflicting_statuses_and_pending_decline() {
+    use crate::probes::{
+        run_paypal_probes, GateSummary, PaypalProbeOptions, ProbeOutcome, ProbeReport, ProbeStatus,
+    };
+    use serde_json::json;
+    use time::format_description::well_known::Rfc3339;
+
+    let find = |res: &[ProbeOutcome], id: &str| {
+        res.iter()
+            .find(|r| r.claim == id)
+            .unwrap_or_else(|| panic!("missing probe {id}"))
+            .clone()
+    };
+    let has_failures = |res: Vec<ProbeOutcome>| {
+        ProbeReport {
+            compiled_gate_defaults: GateSummary::from(GateResults::COMPILED),
+            outcomes: res,
+        }
+        .has_failures()
+    };
+    let make_cap = |id: &str, status: &str, ct: Option<&str>, ut: Option<&str>| {
+        let mut m = serde_json::Map::new();
+        m.insert("id".into(), json!(id));
+        m.insert("status".into(), json!(status));
+        m.insert(
+            "amount".into(),
+            json!({"currency_code": "USD", "value": "19.99"}),
+        );
+        if let Some(c) = ct {
+            m.insert("create_time".into(), json!(c));
+        }
+        if let Some(u) = ut {
+            m.insert("update_time".into(), json!(u));
+        }
+        serde_json::Value::Object(m)
+    };
+    let make_e8_order = |id: &str, ct: &str, caps: Vec<serde_json::Value>| {
+        json!({
+            "id": id,
+            "status": "COMPLETED",
+            "intent": "CAPTURE",
+            "processing_instruction": "ORDER_COMPLETE_ON_PAYMENT_APPROVAL",
+            "payment_source": {"paypal": {}},
+            "create_time": ct,
+            "purchase_units": [{
+                "custom_id": id,
+                "amount": {"currency_code": "USD", "value": "19.99"},
+                "payments": {"captures": caps}
+            }]
+        })
+    };
+
+    let now = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+    let fmt = |d: time::Duration| (now - d).format(&Rfc3339).unwrap();
+    let t_8h = fmt(time::Duration::hours(8));
+    let t_7h = fmt(time::Duration::hours(7));
+    let t_6h30 = fmt(time::Duration::minutes(6 * 60 + 30));
+    let t_6h = fmt(time::Duration::hours(6));
+    let t_2h30 = fmt(time::Duration::minutes(150));
+    let t_1h = fmt(time::Duration::hours(1));
+    let t_1m = fmt(time::Duration::minutes(1));
+    let approved_2m_ago = now - time::Duration::minutes(2);
+
+    // -------------------------------------------------------------------------
+    // Finding 2: E8 must NOT pass as AutoCaptured when the evidence capture
+    // was created or updated BEFORE supplied --paypal-approved-instructed-at
+    // (Read 1 COMPLETED ct, Read 1 PENDING ct, Read 1 update_time-only, and
+    // Read 2 E14 first supplying create_time or update_time).
+    // -------------------------------------------------------------------------
+    for (tag, status, ct, ut) in [
+        ("r1_completed_ct", "COMPLETED", Some(t_1h.as_str()), None),
+        ("r1_pending_ct", "PENDING", Some(t_1h.as_str()), None),
+        (
+            "r1_completed_ut_only",
+            "COMPLETED",
+            None,
+            Some(t_1h.as_str()),
+        ),
+        ("r1_pending_ut_only", "PENDING", None, Some(t_1h.as_str())),
+    ] {
+        let h = dual_harness(NO_AUTO_CAPTURE).await;
+        let inst_id = format!("pp_r11c_f2_{tag}");
+        h.paypal_mock.orders.lock().unwrap().insert(
+            inst_id.clone(),
+            make_e8_order(&inst_id, &t_2h30, vec![make_cap("cap_old", status, ct, ut)]),
+        );
+        let out = run_paypal_probes(
+            h.processors.paypal.as_deref().unwrap(),
+            tag,
+            &PaypalProbeOptions {
+                approved_instructed_order_id: Some(inst_id),
+                approved_instructed_at: Some(approved_2m_ago),
+                order_ttl_seconds: Some(3 * 3600),
+                now: Some(now),
+                ..PaypalProbeOptions::default()
+            },
+        )
+        .await;
+        let e8 = find(&out, "E8");
+        assert_eq!(e8.status, ProbeStatus::Failed, "case {tag}: {}", e8.detail);
+        assert!(has_failures(out));
+    }
+
+    // Read 1 omits capture timestamps -> Read 2 (E14) first supplies ct or ut before approval.
+    for (tag, r2_ct, r2_ut) in [
+        ("r2_supplies_ct", Some(t_1h.as_str()), None),
+        ("r2_supplies_ut", None, Some(t_1h.as_str())),
+    ] {
+        let h = dual_harness(NO_AUTO_CAPTURE).await;
+        let inst_id = format!("pp_r11c_f2_{tag}");
+        {
+            let mut scripts = h.paypal_mock.order_get_scripts.lock().unwrap();
+            let q = scripts.entry(inst_id.clone()).or_default();
+            q.push_back((
+                200,
+                make_e8_order(
+                    &inst_id,
+                    &t_8h,
+                    vec![make_cap("cap_old", "COMPLETED", None, None)],
+                ),
+            ));
+            q.push_back((
+                200,
+                make_e8_order(
+                    &inst_id,
+                    &t_8h,
+                    vec![make_cap("cap_old", "COMPLETED", r2_ct, r2_ut)],
+                ),
+            ));
+        }
+        let out = run_paypal_probes(
+            h.processors.paypal.as_deref().unwrap(),
+            tag,
+            &PaypalProbeOptions {
+                approved_instructed_order_id: Some(inst_id.clone()),
+                approved_instructed_at: Some(approved_2m_ago),
+                completed_order_id: Some(inst_id),
+                order_ttl_seconds: Some(3 * 3600),
+                now: Some(now),
+                ..PaypalProbeOptions::default()
+            },
+        )
+        .await;
+        let e8 = find(&out, "E8");
+        assert_eq!(e8.status, ProbeStatus::Failed, "case {tag}: {}", e8.detail);
+        assert!(has_failures(out));
+    }
+
+    // Valid control for Finding 2: prior DECLINED capture at T-1h + new COMPLETED capture at T-1m
+    // after approval at T-2m -> E8 PASSES cleanly.
+    {
+        let h = dual_harness(NO_AUTO_CAPTURE).await;
+        let inst_id = "pp_r11c_f2_prior_decline_ok";
+        h.paypal_mock.orders.lock().unwrap().insert(
+            inst_id.into(),
+            make_e8_order(
+                inst_id,
+                &t_2h30,
+                vec![
+                    make_cap("cap_old_dec", "DECLINED", Some(&t_1h), Some(&t_1h)),
+                    make_cap("cap_new_ok", "COMPLETED", Some(&t_1m), Some(&t_1m)),
+                ],
+            ),
+        );
+        let out = run_paypal_probes(
+            h.processors.paypal.as_deref().unwrap(),
+            "f2_prior_decline_ok",
+            &PaypalProbeOptions {
+                approved_instructed_order_id: Some(inst_id.into()),
+                approved_instructed_at: Some(approved_2m_ago),
+                order_ttl_seconds: Some(3 * 3600),
+                now: Some(now),
+                ..PaypalProbeOptions::default()
+            },
+        )
+        .await;
+        assert_eq!(find(&out, "E8").status, ProbeStatus::Passed, "out={out:?}");
+        assert!(!has_failures(out));
+    }
+
+    // -------------------------------------------------------------------------
+    // Finding 3: Conflicting statuses for a single capture ID within ONE
+    // response (same purchase unit or across purchase units) MUST fail E8 and
+    // E14 even on separate orders.
+    // -------------------------------------------------------------------------
+    {
+        let h = dual_harness(NO_AUTO_CAPTURE).await;
+        let e8_id = "pp_r11c_f3_e8_conflict";
+        let e14_id = "pp_r11c_f3_e14_conflict_multi_pu";
+        h.paypal_mock.orders.lock().unwrap().insert(
+            e8_id.into(),
+            make_e8_order(
+                e8_id,
+                &t_8h,
+                vec![
+                    make_cap("cap_dup", "COMPLETED", Some(&t_7h), None),
+                    make_cap("cap_dup", "DECLINED", Some(&t_7h), None),
+                ],
+            ),
+        );
+        h.paypal_mock.orders.lock().unwrap().insert(
+            e14_id.into(),
+            json!({
+                "id": e14_id,
+                "status": "COMPLETED",
+                "intent": "CAPTURE",
+                "create_time": t_8h,
+                "purchase_units": [
+                    {
+                        "custom_id": e14_id,
+                        "amount": {"currency_code": "USD", "value": "19.99"},
+                        "payments": {"captures": [make_cap("cap_dup2", "COMPLETED", Some(&t_7h), None)]}
+                    },
+                    {
+                        "custom_id": e14_id,
+                        "amount": {"currency_code": "USD", "value": "19.99"},
+                        "payments": {"captures": [make_cap("cap_dup2", "DECLINED", Some(&t_7h), None)]}
+                    }
+                ]
+            }),
+        );
+        let out = run_paypal_probes(
+            h.processors.paypal.as_deref().unwrap(),
+            "f3_conflict",
+            &PaypalProbeOptions {
+                approved_instructed_order_id: Some(e8_id.into()),
+                completed_order_id: Some(e14_id.into()),
+                order_ttl_seconds: Some(3 * 3600),
+                now: Some(now),
+                ..PaypalProbeOptions::default()
+            },
+        )
+        .await;
+        let e8 = find(&out, "E8");
+        let e14 = find(&out, "E14");
+        assert_eq!(e8.status, ProbeStatus::Failed);
+        assert!(e8.detail.contains("conflicting statuses"), "{}", e8.detail);
+        assert_eq!(e14.status, ProbeStatus::Failed);
+        assert!(
+            e14.detail.contains("conflicting statuses"),
+            "{}",
+            e14.detail
+        );
+        assert!(has_failures(out));
+    }
+
+    // -------------------------------------------------------------------------
+    // Finding 4: Shared E8 + E14 where PENDING capture settles to DECLINED or
+    // FAILED with same ID, same create_time, and later update_time must leave
+    // E8 inconclusive (Skipped, exit 0), while switched/dropped ID, REFUNDED,
+    // or backwards update_time still FAIL E8.
+    // -------------------------------------------------------------------------
+    for terminal_status in ["DECLINED", "FAILED"] {
+        let h = dual_harness(NO_AUTO_CAPTURE).await;
+        let inst_id = format!("pp_r11c_f4_pending_to_{}", terminal_status.to_lowercase());
+        {
+            let mut scripts = h.paypal_mock.order_get_scripts.lock().unwrap();
+            let q = scripts.entry(inst_id.clone()).or_default();
+            q.push_back((
+                200,
+                make_e8_order(
+                    &inst_id,
+                    &t_8h,
+                    vec![make_cap("cap_p", "PENDING", Some(&t_7h), Some(&t_7h))],
+                ),
+            ));
+            q.push_back((
+                200,
+                make_e8_order(
+                    &inst_id,
+                    &t_8h,
+                    vec![make_cap("cap_p", terminal_status, Some(&t_7h), Some(&t_6h))],
+                ),
+            ));
+        }
+        let out = run_paypal_probes(
+            h.processors.paypal.as_deref().unwrap(),
+            "f4_pending_terminal",
+            &PaypalProbeOptions {
+                approved_instructed_order_id: Some(inst_id.clone()),
+                completed_order_id: Some(inst_id),
+                order_ttl_seconds: Some(3 * 3600),
+                now: Some(now),
+                ..PaypalProbeOptions::default()
+            },
+        )
+        .await;
+        assert_eq!(find(&out, "E8").status, ProbeStatus::Skipped, "out={out:?}");
+        assert_eq!(
+            find(&out, "E14").status,
+            ProbeStatus::Skipped,
+            "out={out:?}"
+        );
+        assert!(!has_failures(out));
+    }
+
+    // Negative controls for Finding 4: switched ID, missing capture, REFUNDED, backwards update_time.
+    for (tag, r2_caps) in [
+        (
+            "switched_id",
+            vec![make_cap("cap_other", "DECLINED", Some(&t_7h), Some(&t_6h))],
+        ),
+        ("dropped_cap", vec![]),
+        (
+            "pending_to_refunded",
+            vec![make_cap("cap_p", "REFUNDED", Some(&t_7h), Some(&t_6h))],
+        ),
+        (
+            "backwards_ut",
+            vec![make_cap("cap_p", "DECLINED", Some(&t_7h), Some(&t_6h30))],
+        ),
+    ] {
+        let h = dual_harness(NO_AUTO_CAPTURE).await;
+        let inst_id = format!("pp_r11c_f4_neg_{tag}");
+        {
+            let mut scripts = h.paypal_mock.order_get_scripts.lock().unwrap();
+            let q = scripts.entry(inst_id.clone()).or_default();
+            q.push_back((
+                200,
+                make_e8_order(
+                    &inst_id,
+                    &t_8h,
+                    vec![make_cap("cap_p", "PENDING", Some(&t_7h), Some(&t_6h))],
+                ),
+            ));
+            q.push_back((200, make_e8_order(&inst_id, &t_8h, r2_caps)));
+        }
+        let out = run_paypal_probes(
+            h.processors.paypal.as_deref().unwrap(),
+            tag,
+            &PaypalProbeOptions {
+                approved_instructed_order_id: Some(inst_id.clone()),
+                completed_order_id: Some(inst_id),
+                order_ttl_seconds: Some(3 * 3600),
+                now: Some(now),
+                ..PaypalProbeOptions::default()
+            },
+        )
+        .await;
+        assert_eq!(find(&out, "E8").status, ProbeStatus::Failed, "case {tag}");
         assert!(has_failures(out));
     }
 }
