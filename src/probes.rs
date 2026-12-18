@@ -1034,14 +1034,12 @@ fn check_pending_to_completed_timestamps(
 fn check_prior_capture_create_times_precede_expected(
     phase: &str,
     order_id: &str,
+    order: &PaypalOrder,
     expected_cap_id: &str,
     prior_capture_ids: &HashSet<String>,
     cap_times: &HashMap<String, ObservedCaptureTimes>,
     before_max_prior_ts: Option<OffsetDateTime>,
 ) -> Result<(), String> {
-    let Some(expected) = cap_times.get(expected_cap_id) else {
-        return Ok(());
-    };
     let prior_floor = cap_times
         .iter()
         .filter(|(id, _)| id.as_str() != expected_cap_id && prior_capture_ids.contains(id.as_str()))
@@ -1049,6 +1047,20 @@ fn check_prior_capture_create_times_precede_expected(
         .chain(before_max_prior_ts)
         .max();
     if let Some(floor) = prior_floor {
+        if order.status.as_deref() == Some("COMPLETED") {
+            if let Some(order_ut) = order.updated_at() {
+                if order_ut < floor {
+                    return Err(format!(
+                        "{phase} of order {order_id} reported COMPLETED with order update_time ({}) preceding pre-capture/prior capture timestamp ({})",
+                        format_rfc3339_instant(order_ut),
+                        format_rfc3339_instant(floor),
+                    ));
+                }
+            }
+        }
+        let Some(expected) = cap_times.get(expected_cap_id) else {
+            return Ok(());
+        };
         if let Some(ct) = expected.create_time {
             if ct < floor {
                 return Err(format!(
@@ -1084,7 +1096,9 @@ fn check_prior_capture_create_times_precede_expected(
 /// before this probe sent `POST /capture` (allowing up to
 /// `MAX_PROCESSOR_TIMESTAMP_SKEW` for processor/local clock skew).
 ///
-/// If `expected_cap_id`'s `create_time`, earliest `update_time`, or earliest
+/// If a post-capture `COMPLETED` order carries an `order.update_time` predating
+/// `capture_started_at - MAX_PROCESSOR_TIMESTAMP_SKEW`, or if
+/// `expected_cap_id`'s `create_time`, earliest `update_time`, or earliest
 /// active (`COMPLETED` / `PENDING`) `order.update_time` predates
 /// `capture_started_at - MAX_PROCESSOR_TIMESTAMP_SKEW`, E17's local `Instant`
 /// timer only measured a pre-existing payment (e.g. a cached idempotency replay
@@ -1092,14 +1106,27 @@ fn check_prior_capture_create_times_precede_expected(
 fn check_immediate_capture_not_predating_request(
     phase: &str,
     order_id: &str,
+    order: &PaypalOrder,
     expected_cap_id: &str,
     cap_times: &HashMap<String, ObservedCaptureTimes>,
     capture_started_at: OffsetDateTime,
 ) -> Result<(), String> {
+    let min_allowed = capture_started_at - MAX_PROCESSOR_TIMESTAMP_SKEW;
+    if order.status.as_deref() == Some("COMPLETED") {
+        if let Some(order_ut) = order.updated_at() {
+            if order_ut < min_allowed {
+                return Err(format!(
+                    "{phase} of order {order_id} reported COMPLETED with order update_time ({}) predating immediate capture request start ({}) by more than {}s; cannot verify E17 visibility lag on a pre-existing payment",
+                    format_rfc3339_instant(order_ut),
+                    format_rfc3339_instant(capture_started_at),
+                    MAX_PROCESSOR_TIMESTAMP_SKEW.whole_seconds(),
+                ));
+            }
+        }
+    }
     let Some(expected) = cap_times.get(expected_cap_id) else {
         return Ok(());
     };
-    let min_allowed = capture_started_at - MAX_PROCESSOR_TIMESTAMP_SKEW;
     if let Some(ct) = expected.create_time {
         if ct < min_allowed {
             return Err(format!(
@@ -1661,6 +1688,7 @@ fn check_shared_order_timing_against_e17(
     check_prior_capture_create_times_precede_expected(
         "later E14 read",
         &obs.order_id,
+        order,
         &obs.expected_cap_id,
         &obs.prior_capture_ids,
         &cap_times,
@@ -1669,6 +1697,7 @@ fn check_shared_order_timing_against_e17(
     check_immediate_capture_not_predating_request(
         "later E14 read",
         &obs.order_id,
+        order,
         &obs.expected_cap_id,
         &cap_times,
         obs.capture_started_at,
@@ -1781,6 +1810,7 @@ fn check_shared_order_against_e16(
         check_prior_capture_create_times_precede_expected(
             "later E14 read",
             &obs.order_id,
+            order,
             &obs.expected_cap_id,
             &obs.prior_capture_ids,
             &cap_times,
@@ -4013,6 +4043,7 @@ async fn run_paypal_probes_with_env_ttl_result(
                             if let Err(err) = check_prior_capture_create_times_precede_expected(
                                 "initial capture response",
                                 approved_id,
+                                &captured,
                                 &expected_cap_id,
                                 &prior_capture_ids,
                                 &imm_cap_times,
@@ -4023,6 +4054,7 @@ async fn run_paypal_probes_with_env_ttl_result(
                             if let Err(err) = check_immediate_capture_not_predating_request(
                                 "initial capture response",
                                 approved_id,
+                                &captured,
                                 &expected_cap_id,
                                 &imm_cap_times,
                                 capture_started_at,
@@ -4144,6 +4176,7 @@ async fn run_paypal_probes_with_env_ttl_result(
                                                     check_prior_capture_create_times_precede_expected(
                                                         &format!("intervening read #{attempt}"),
                                                         approved_id,
+                                                        &read,
                                                         &expected_cap_id,
                                                         &prior_capture_ids,
                                                         &imm_cap_times,
@@ -4157,6 +4190,7 @@ async fn run_paypal_probes_with_env_ttl_result(
                                                         check_immediate_capture_not_predating_request(
                                                             &format!("intervening read #{attempt}"),
                                                             approved_id,
+                                                            &read,
                                                             &expected_cap_id,
                                                             &imm_cap_times,
                                                             capture_started_at,
@@ -4346,6 +4380,7 @@ async fn run_paypal_probes_with_env_ttl_result(
                                         check_prior_capture_create_times_precede_expected(
                                             "immediate replay response",
                                             approved_id,
+                                            replayed,
                                             &expected_cap_id,
                                             &prior_capture_ids,
                                             &imm_cap_times,
@@ -4358,6 +4393,7 @@ async fn run_paypal_probes_with_env_ttl_result(
                                     if let Err(err) = check_immediate_capture_not_predating_request(
                                         "immediate replay response",
                                         approved_id,
+                                        replayed,
                                         &expected_cap_id,
                                         &imm_cap_times,
                                         capture_started_at,
@@ -4498,6 +4534,7 @@ async fn run_paypal_probes_with_env_ttl_result(
                                             check_prior_capture_create_times_precede_expected(
                                                 "post-replay immediate read",
                                                 approved_id,
+                                                &after_imm,
                                                 &expected_cap_id,
                                                 &prior_capture_ids,
                                                 &imm_cap_times,
@@ -4511,6 +4548,7 @@ async fn run_paypal_probes_with_env_ttl_result(
                                             check_immediate_capture_not_predating_request(
                                                 "post-replay immediate read",
                                                 approved_id,
+                                                &after_imm,
                                                 &expected_cap_id,
                                                 &imm_cap_times,
                                                 capture_started_at,
@@ -4596,19 +4634,21 @@ async fn run_paypal_probes_with_env_ttl_result(
                                                 check_prior_capture_create_times_precede_expected(
                                                     "post-replay immediate read",
                                                     approved_id,
+                                                    &after_imm,
                                                     &expected_cap_id,
                                                     &prior_capture_ids,
                                                     &probe_cap_times,
                                                     before_max_prior_ts,
                                                 )
                                             });
-                                            if let Err(err) = timing_res {
-                                                mismatch_e17_timing.push(err);
+                                            if let Err(err) = &timing_res {
+                                                mismatch_e17_timing.push(err.clone());
                                             }
                                             if let Err(err) =
                                                 check_immediate_capture_not_predating_request(
                                                     "post-replay immediate read",
                                                     approved_id,
+                                                    &after_imm,
                                                     &expected_cap_id,
                                                     &probe_cap_times,
                                                     capture_started_at,
@@ -4620,6 +4660,21 @@ async fn run_paypal_probes_with_env_ttl_result(
                                                 invalidate_e17_timing(
                                                     &mut outcomes,
                                                     &mismatch_e17_timing,
+                                                );
+                                            }
+                                            if timing_res.is_ok() {
+                                                order_times = probe_order_times;
+                                                imm_cap_times = probe_cap_times;
+                                                record_pending_timestamps(
+                                                    &after_imm,
+                                                    &expected_cap_id,
+                                                    before_max_prior_ts,
+                                                    &mut latest_pending_order_ut,
+                                                    &mut latest_pending_cap_ut,
+                                                );
+                                                order_capture_times.insert(
+                                                    approved_id.trim().to_owned(),
+                                                    imm_cap_times.clone(),
                                                 );
                                             }
                                         }
