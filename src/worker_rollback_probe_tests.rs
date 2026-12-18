@@ -1703,17 +1703,31 @@ async fn claim_probes_reject_http_429_and_unrelated_4xx_errors() {
         );
     }
 
-    // 7. PayPal E9: HTTP 429, 401, bare 409 CONFLICT, and unrelated 409 conflict
-    //    on concurrent replay (call #6) must Fail E9, whereas genuine 409
-    //    PREVIOUS_REQUEST_IN_PROGRESS or DUPLICATE_REQUEST_ID conflict Passes E9.
+    // 7. PayPal E9: HTTP 429, 401, bare 409 CONFLICT/RESOURCE_CONFLICT, and
+    //    unrelated 409 conflicts on concurrent replay (call #6) must Fail E9,
+    //    whereas genuine 409 CONFLICT or RESOURCE_CONFLICT with
+    //    PREVIOUS_REQUEST_IN_PROGRESS or DUPLICATE_REQUEST_ID Passes E9.
     for (status, body, expected) in [
         (429, paypal_429, ProbeStatus::Failed),
         (401, paypal_401, ProbeStatus::Failed),
         (409, json!({"name": "CONFLICT"}), ProbeStatus::Failed),
         (
             409,
+            json!({"name": "RESOURCE_CONFLICT"}),
+            ProbeStatus::Failed,
+        ),
+        (
+            409,
             json!({
                 "name": "CONFLICT",
+                "details": [{"issue": "ORDER_ALREADY_CAPTURED"}]
+            }),
+            ProbeStatus::Failed,
+        ),
+        (
+            409,
+            json!({
+                "name": "RESOURCE_CONFLICT",
                 "details": [{"issue": "ORDER_ALREADY_CAPTURED"}]
             }),
             ProbeStatus::Failed,
@@ -1729,7 +1743,23 @@ async fn claim_probes_reject_http_429_and_unrelated_4xx_errors() {
         (
             409,
             json!({
+                "name": "RESOURCE_CONFLICT",
+                "details": [{"issue": "PREVIOUS_REQUEST_IN_PROGRESS"}]
+            }),
+            ProbeStatus::Passed,
+        ),
+        (
+            409,
+            json!({
                 "name": "CONFLICT",
+                "details": [{"issue": "DUPLICATE_REQUEST_ID"}]
+            }),
+            ProbeStatus::Passed,
+        ),
+        (
+            409,
+            json!({
+                "name": "RESOURCE_CONFLICT",
                 "details": [{"issue": "DUPLICATE_REQUEST_ID"}]
             }),
             ProbeStatus::Passed,
@@ -2451,26 +2481,20 @@ async fn claim_probes_e16_rejects_retention_replay_adding_second_capture() {
                 }]
             }),
         );
-        // Script E13's ORDER_NOT_APPROVED refusal, initial capture adding
-        // `ppcap_imm_new` COMPLETED, and immediate replay returning HTTP 200
-        // with the COMPLETED status swapped onto `ppcap_prior_decl`.
+        // Script by exact PayPal-Request-Id so the swapped capture statuses are
+        // returned on the SAME-KEY immediate replay (`cap-pp_imm_swap-0`), while
+        // the new request ID (`cap-pp_imm_swap-1`) receives ORDER_ALREADY_CAPTURED.
         {
-            let mut scripts = h.paypal_mock.capture_scripts.lock().unwrap();
-            scripts.push_back(PaypalCaptureScript::Error {
-                status: 422,
-                body: json!({
-                    "name": "UNPROCESSABLE_ENTITY",
-                    "details": [{"issue": "ORDER_NOT_APPROVED"}]
-                }),
-            });
-            scripts.push_back(PaypalCaptureScript::CaptureWithStatus {
+            let mut by_req = h.paypal_mock.capture_scripts_by_request_id.lock().unwrap();
+            let req0 = by_req.entry("cap-pp_imm_swap-0".into()).or_default();
+            req0.push_back(PaypalCaptureScript::CaptureWithStatus {
                 order_status: "COMPLETED".into(),
                 capture_status: "COMPLETED".into(),
                 capture_id: Some("ppcap_imm_new".into()),
                 delayed_read: false,
                 with_dispute: false,
             });
-            scripts.push_back(PaypalCaptureScript::Error {
+            req0.push_back(PaypalCaptureScript::Error {
                 status: 200,
                 body: json!({
                     "id": "pp_imm_swap",
@@ -2505,11 +2529,474 @@ async fn claim_probes_e16_rejects_retention_replay_adding_second_capture() {
             },
         )
         .await;
+        let e16 = find(&out_imm_swap, "E16");
+        let imm_reqs: Vec<String> = h
+            .paypal_mock
+            .capture_requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(oid, _)| oid == "pp_imm_swap")
+            .map(|(_, rid)| rid.clone())
+            .collect();
         assert_eq!(
-            find(&out_imm_swap, "E16").status,
+            imm_reqs,
+            vec![
+                "cap-pp_imm_swap-0".to_owned(),
+                "cap-pp_imm_swap-0".to_owned(),
+                "cap-pp_imm_swap-1".to_owned(),
+            ],
+            "E16 must issue initial + same-key replay + new-key capture in order"
+        );
+        assert_eq!(
+            e16.status,
             ProbeStatus::Failed,
-            "E16 must Fail when immediate replay swaps which capture ID is COMPLETED: {:?}",
-            find(&out_imm_swap, "E16")
+            "E16 must Fail when immediate replay swaps which capture ID is COMPLETED: {e16:?}",
+        );
+        assert!(
+            e16.detail.contains("captures_match=false")
+                && e16
+                    .detail
+                    .contains(r#"completed_ids=["ppcap_prior_decl"]/["ppcap_imm_new"]"#)
+                && e16.detail.contains("ORDER_ALREADY_CAPTURED"),
+            "E16 failure must come specifically from the same-key replay capture swap while new-id receives ORDER_ALREADY_CAPTURED: {}",
+            e16.detail
+        );
+    }
+}
+
+#[tokio::test]
+async fn claim_probes_e16_immediate_replay_allows_pending_to_completed_only() {
+    use crate::probes::{run_paypal_probes, PaypalProbeOptions, ProbeOutcome, ProbeStatus};
+    use serde_json::Value;
+    use time::OffsetDateTime;
+
+    let find = |outcomes: &[ProbeOutcome], claim: &str| -> ProbeOutcome {
+        outcomes
+            .iter()
+            .find(|o| o.claim == claim)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing claim {claim}"))
+    };
+    let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+    let eight_hours_ago = (now - time::Duration::hours(8))
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let seven_hours_ago = (now - time::Duration::hours(7))
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+
+    // 1. Expected newly created capture C2 transitions PENDING -> COMPLETED on
+    //    same-key idempotent replay (while C1 stays DECLINED and new request ID
+    //    receives ORDER_ALREADY_CAPTURED). E16 must proceed to the retention
+    //    sample and Pass.
+    {
+        let h = dual_harness(NO_AUTO_CAPTURE).await;
+        h.paypal_mock.orders.lock().unwrap().insert(
+            "pp_imm_p2c".into(),
+            json!({
+                "id": "pp_imm_p2c",
+                "status": "APPROVED",
+                "intent": "CAPTURE",
+                "purchase_units": [{
+                    "custom_id": "imm_p2c",
+                    "amount": {"currency_code": "USD", "value": "19.99"},
+                    "payments": {"captures": [{
+                        "id": "ppcap_p2c_c1",
+                        "status": "DECLINED",
+                        "amount": {"currency_code": "USD", "value": "19.99"}
+                    }]}
+                }]
+            }),
+        );
+        let ret_order = json!({
+            "id": "pp_ret_p2c",
+            "status": "COMPLETED",
+            "intent": "CAPTURE",
+            "create_time": eight_hours_ago,
+            "purchase_units": [{
+                "custom_id": "ret_p2c",
+                "amount": {"currency_code": "USD", "value": "19.99"},
+                "payments": {"captures": [{
+                    "id": "ppcap_ret_p2c",
+                    "status": "COMPLETED",
+                    "create_time": seven_hours_ago,
+                    "amount": {"currency_code": "USD", "value": "19.99"}
+                }]}
+            }]
+        });
+        h.paypal_mock
+            .orders
+            .lock()
+            .unwrap()
+            .insert("pp_ret_p2c".into(), ret_order.clone());
+        h.paypal_mock
+            .capture_idempotency
+            .lock()
+            .unwrap()
+            .insert("req-ret-p2c".into(), (200, ret_order));
+        {
+            let mut by_req = h.paypal_mock.capture_scripts_by_request_id.lock().unwrap();
+            let req0 = by_req.entry("cap-pp_imm_p2c-0".into()).or_default();
+            req0.push_back(PaypalCaptureScript::CaptureWithStatus {
+                order_status: "COMPLETED".into(),
+                capture_status: "PENDING".into(),
+                capture_id: Some("ppcap_p2c_c2".into()),
+                delayed_read: false,
+                with_dispute: false,
+            });
+            req0.push_back(PaypalCaptureScript::Error {
+                status: 200,
+                body: json!({
+                    "id": "pp_imm_p2c",
+                    "status": "COMPLETED",
+                    "intent": "CAPTURE",
+                    "purchase_units": [{
+                        "custom_id": "imm_p2c",
+                        "amount": {"currency_code": "USD", "value": "19.99"},
+                        "payments": {"captures": [
+                            {
+                                "id": "ppcap_p2c_c1",
+                                "status": "DECLINED",
+                                "amount": {"currency_code": "USD", "value": "19.99"}
+                            },
+                            {
+                                "id": "ppcap_p2c_c2",
+                                "status": "COMPLETED",
+                                "amount": {"currency_code": "USD", "value": "19.99"}
+                            }
+                        ]}
+                    }]
+                }),
+            });
+        }
+        let out = run_paypal_probes(
+            h.processors.paypal.as_deref().unwrap(),
+            "e16-imm-p2c",
+            &PaypalProbeOptions {
+                approved_order_id: Some("pp_imm_p2c".into()),
+                retention_order_id: Some("pp_ret_p2c".into()),
+                retention_request_id: Some("req-ret-p2c".into()),
+                retention_expected_capture_id: Some("ppcap_ret_p2c".into()),
+                retention_captured_at: Some(now - time::Duration::hours(7)),
+                now: Some(now),
+                ..PaypalProbeOptions::default()
+            },
+        )
+        .await;
+        let e16 = find(&out, "E16");
+        assert_eq!(
+            e16.status,
+            ProbeStatus::Passed,
+            "E16 must accept PENDING -> COMPLETED for the same expected capture ID on replay and verify retention: {e16:?}"
+        );
+        assert!(
+            e16.detail.contains("captures_match=true")
+                && e16.detail.contains("ORDER_ALREADY_CAPTURED")
+                && e16.detail.contains("6 h retention replay on pp_ret_p2c"),
+            "unexpected E16 detail: {}",
+            e16.detail
+        );
+    }
+
+    // 2. Reject invalid transitions on immediate replay even when new-id gets
+    //    ORDER_ALREADY_CAPTURED:
+    //    - added extra capture ID
+    //    - prior PENDING capture becoming COMPLETED instead of expected capture
+    //    - DECLINED -> COMPLETED on expected capture
+    //    - FAILED -> COMPLETED on expected capture
+    //    - COMPLETED -> PENDING regression on expected capture
+    struct InvalidReplayCase {
+        name: &'static str,
+        order_id: &'static str,
+        prior_captures: Value,
+        initial_status: &'static str,
+        replay_captures: Value,
+    }
+    let cases = [
+        InvalidReplayCase {
+            name: "added capture on replay",
+            order_id: "pp_imm_add",
+            prior_captures: json!([]),
+            initial_status: "PENDING",
+            replay_captures: json!([
+                {"id": "ppcap_exp", "status": "COMPLETED", "amount": {"currency_code": "USD", "value": "19.99"}},
+                {"id": "ppcap_extra", "status": "COMPLETED", "amount": {"currency_code": "USD", "value": "19.99"}}
+            ]),
+        },
+        InvalidReplayCase {
+            name: "prior capture completes instead of expected capture",
+            order_id: "pp_imm_other_complete",
+            prior_captures: json!([
+                {"id": "ppcap_prior_pend", "status": "PENDING", "amount": {"currency_code": "USD", "value": "19.99"}}
+            ]),
+            initial_status: "PENDING",
+            replay_captures: json!([
+                {"id": "ppcap_prior_pend", "status": "COMPLETED", "amount": {"currency_code": "USD", "value": "19.99"}},
+                {"id": "ppcap_exp", "status": "PENDING", "amount": {"currency_code": "USD", "value": "19.99"}}
+            ]),
+        },
+        InvalidReplayCase {
+            name: "DECLINED -> COMPLETED on expected capture",
+            order_id: "pp_imm_decl_to_comp",
+            prior_captures: json!([]),
+            initial_status: "DECLINED",
+            replay_captures: json!([
+                {"id": "ppcap_exp", "status": "COMPLETED", "amount": {"currency_code": "USD", "value": "19.99"}}
+            ]),
+        },
+        InvalidReplayCase {
+            name: "FAILED -> COMPLETED on expected capture",
+            order_id: "pp_imm_fail_to_comp",
+            prior_captures: json!([]),
+            initial_status: "FAILED",
+            replay_captures: json!([
+                {"id": "ppcap_exp", "status": "COMPLETED", "amount": {"currency_code": "USD", "value": "19.99"}}
+            ]),
+        },
+        InvalidReplayCase {
+            name: "COMPLETED -> PENDING regression on expected capture",
+            order_id: "pp_imm_comp_to_pend",
+            prior_captures: json!([]),
+            initial_status: "COMPLETED",
+            replay_captures: json!([
+                {"id": "ppcap_exp", "status": "PENDING", "amount": {"currency_code": "USD", "value": "19.99"}}
+            ]),
+        },
+    ];
+
+    for case in cases {
+        let h = dual_harness(NO_AUTO_CAPTURE).await;
+        h.paypal_mock.orders.lock().unwrap().insert(
+            case.order_id.into(),
+            json!({
+                "id": case.order_id,
+                "status": "APPROVED",
+                "intent": "CAPTURE",
+                "purchase_units": [{
+                    "custom_id": case.order_id,
+                    "amount": {"currency_code": "USD", "value": "19.99"},
+                    "payments": {"captures": case.prior_captures}
+                }]
+            }),
+        );
+        {
+            let mut by_req = h.paypal_mock.capture_scripts_by_request_id.lock().unwrap();
+            let req0 = by_req
+                .entry(format!("cap-{}-0", case.order_id))
+                .or_default();
+            req0.push_back(PaypalCaptureScript::CaptureWithStatus {
+                order_status: "COMPLETED".into(),
+                capture_status: case.initial_status.into(),
+                capture_id: Some("ppcap_exp".into()),
+                delayed_read: false,
+                with_dispute: false,
+            });
+            req0.push_back(PaypalCaptureScript::Error {
+                status: 200,
+                body: json!({
+                    "id": case.order_id,
+                    "status": "COMPLETED",
+                    "intent": "CAPTURE",
+                    "purchase_units": [{
+                        "custom_id": case.order_id,
+                        "amount": {"currency_code": "USD", "value": "19.99"},
+                        "payments": {"captures": case.replay_captures}
+                    }]
+                }),
+            });
+        }
+        let out = run_paypal_probes(
+            h.processors.paypal.as_deref().unwrap(),
+            case.order_id,
+            &PaypalProbeOptions {
+                approved_order_id: Some(case.order_id.into()),
+                now: Some(now),
+                ..PaypalProbeOptions::default()
+            },
+        )
+        .await;
+        let e16 = find(&out, "E16");
+        assert_eq!(
+            e16.status,
+            ProbeStatus::Failed,
+            "E16 must Fail for {}: {e16:?}",
+            case.name
+        );
+        assert!(
+            e16.detail.contains("captures_match=false")
+                && e16.detail.contains("ORDER_ALREADY_CAPTURED"),
+            "E16 failure for {} must be driven by immediate replay comparison: {}",
+            case.name,
+            e16.detail
+        );
+    }
+}
+
+#[tokio::test]
+async fn claim_probes_e16_retention_checks_timestamps_on_replay_and_final_read() {
+    use crate::probes::{run_paypal_probes, PaypalProbeOptions, ProbeOutcome, ProbeStatus};
+    use time::OffsetDateTime;
+
+    let find = |outcomes: &[ProbeOutcome], claim: &str| -> ProbeOutcome {
+        outcomes
+            .iter()
+            .find(|o| o.claim == claim)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing claim {claim}"))
+    };
+    let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+    let fmt = |ts: OffsetDateTime| {
+        ts.format(&time::format_description::well_known::Rfc3339)
+            .unwrap()
+    };
+    let nine_hours_ago = fmt(now - time::Duration::hours(9));
+    let eight_hours_ago = fmt(now - time::Duration::hours(8));
+    let seven_hours_ago = fmt(now - time::Duration::hours(7));
+    let two_mins_ago = fmt(now - time::Duration::minutes(2));
+
+    let make_ret_order = |order_id: &str, cap_create_time: Option<&str>| {
+        let mut cap = json!({
+            "id": "ppcap_ret_ts",
+            "status": "COMPLETED",
+            "amount": {"currency_code": "USD", "value": "19.99"}
+        });
+        if let Some(ct) = cap_create_time {
+            cap.as_object_mut()
+                .unwrap()
+                .insert("create_time".into(), json!(ct));
+        }
+        json!({
+            "id": order_id,
+            "status": "COMPLETED",
+            "intent": "CAPTURE",
+            "create_time": eight_hours_ago,
+            "purchase_units": [{
+                "custom_id": order_id,
+                "amount": {"currency_code": "USD", "value": "19.99"},
+                "payments": {"captures": [cap]}
+            }]
+        })
+    };
+
+    struct RetentionTsCase<'a> {
+        name: &'a str,
+        order_id: &'a str,
+        before_cap_ct: Option<&'a str>,
+        replay_cap_ct: Option<&'a str>,
+        after_cap_ct: Option<&'a str>,
+        expected: ProbeStatus,
+    }
+    let cases = [
+        RetentionTsCase {
+            name: "2m-old capture.create_time on replay only",
+            order_id: "pp_ret_ts_replay_2m",
+            before_cap_ct: None,
+            replay_cap_ct: Some(&two_mins_ago),
+            after_cap_ct: None,
+            expected: ProbeStatus::Skipped,
+        },
+        RetentionTsCase {
+            name: "2m-old capture.create_time on final read only",
+            order_id: "pp_ret_ts_final_2m",
+            before_cap_ct: None,
+            replay_cap_ct: None,
+            after_cap_ct: Some(&two_mins_ago),
+            expected: ProbeStatus::Skipped,
+        },
+        RetentionTsCase {
+            name: "pre-order-creation capture.create_time on replay only",
+            order_id: "pp_ret_ts_replay_pre",
+            before_cap_ct: None,
+            replay_cap_ct: Some(&nine_hours_ago),
+            after_cap_ct: None,
+            expected: ProbeStatus::Failed,
+        },
+        RetentionTsCase {
+            name: "pre-order-creation capture.create_time on final read only",
+            order_id: "pp_ret_ts_final_pre",
+            before_cap_ct: None,
+            replay_cap_ct: None,
+            after_cap_ct: Some(&nine_hours_ago),
+            expected: ProbeStatus::Failed,
+        },
+        RetentionTsCase {
+            name: "contradictory capture.create_time between initial read and replay",
+            order_id: "pp_ret_ts_contradict",
+            before_cap_ct: Some(&seven_hours_ago),
+            replay_cap_ct: Some(&two_mins_ago),
+            after_cap_ct: Some(&seven_hours_ago),
+            expected: ProbeStatus::Failed,
+        },
+        RetentionTsCase {
+            name: "unparseable capture.create_time on final read",
+            order_id: "pp_ret_ts_bad_final",
+            before_cap_ct: None,
+            replay_cap_ct: None,
+            after_cap_ct: Some("not-rfc3339"),
+            expected: ProbeStatus::Failed,
+        },
+        RetentionTsCase {
+            name: "consistent 7h-old capture.create_time on replay and final read passes",
+            order_id: "pp_ret_ts_ok",
+            before_cap_ct: None,
+            replay_cap_ct: Some(&seven_hours_ago),
+            after_cap_ct: Some(&seven_hours_ago),
+            expected: ProbeStatus::Passed,
+        },
+    ];
+
+    for case in cases {
+        let h = dual_harness(NO_AUTO_CAPTURE).await;
+        let app_id = format!("app_{}", case.order_id);
+        let req_id = format!("req_{}", case.order_id);
+        h.paypal_mock.orders.lock().unwrap().insert(
+            app_id.clone(),
+            json!({
+                "id": app_id,
+                "status": "APPROVED",
+                "intent": "CAPTURE",
+                "purchase_units": [{
+                    "custom_id": app_id,
+                    "amount": {"currency_code": "USD", "value": "19.99"}
+                }]
+            }),
+        );
+        {
+            let mut get_scripts = h.paypal_mock.order_get_scripts.lock().unwrap();
+            let q = get_scripts.entry(case.order_id.into()).or_default();
+            q.push_back((200, make_ret_order(case.order_id, case.before_cap_ct)));
+            q.push_back((200, make_ret_order(case.order_id, case.after_cap_ct)));
+        }
+        {
+            let mut by_req = h.paypal_mock.capture_scripts_by_request_id.lock().unwrap();
+            by_req
+                .entry(req_id.clone())
+                .or_default()
+                .push_back(PaypalCaptureScript::Error {
+                    status: 200,
+                    body: make_ret_order(case.order_id, case.replay_cap_ct),
+                });
+        }
+        let out = run_paypal_probes(
+            h.processors.paypal.as_deref().unwrap(),
+            case.order_id,
+            &PaypalProbeOptions {
+                approved_order_id: Some(app_id),
+                retention_order_id: Some(case.order_id.into()),
+                retention_request_id: Some(req_id),
+                retention_expected_capture_id: Some("ppcap_ret_ts".into()),
+                retention_captured_at: Some(now - time::Duration::hours(7)),
+                now: Some(now),
+                ..PaypalProbeOptions::default()
+            },
+        )
+        .await;
+        let e16 = find(&out, "E16");
+        assert_eq!(
+            e16.status, case.expected,
+            "E16 retention timestamp case '{}' failed: {e16:?}",
+            case.name
         );
     }
 }

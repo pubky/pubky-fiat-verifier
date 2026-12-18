@@ -569,8 +569,9 @@ fn is_paypal_instruction_refusal(err: &PaypalError) -> bool {
 }
 
 /// Matches a PayPal 409/422 concurrent `PayPal-Request-Id` conflict. Explicitly
-/// rejects bare `CONFLICT` responses without a request-key/idempotency issue,
-/// HTTP 429/401/403/404, and unrelated 4xx errors.
+/// rejects bare `CONFLICT` / `RESOURCE_CONFLICT` responses without a
+/// request-key/idempotency detail issue, HTTP 429/401/403/404, and unrelated
+/// 4xx errors.
 fn is_paypal_idempotency_conflict(err: &PaypalError) -> bool {
     let (Some(status), name, details) = err.error_details() else {
         return false;
@@ -589,7 +590,7 @@ fn is_paypal_idempotency_conflict(err: &PaypalError) -> bool {
     }
     matches!(
         name.as_deref(),
-        None | Some("CONFLICT" | "UNPROCESSABLE_ENTITY")
+        None | Some("CONFLICT" | "RESOURCE_CONFLICT" | "UNPROCESSABLE_ENTITY")
     ) && details
         .iter()
         .any(|detail| detail.issue.as_deref().is_some_and(is_idempotency_code))
@@ -621,6 +622,127 @@ fn capture_snapshot(order: &PaypalOrder) -> CaptureSnapshot {
         all_captures,
         completed_ids,
     }
+}
+
+/// Checks whether an immediate same-`PayPal-Request-Id` capture replay matches
+/// the initial capture snapshot. PayPal's idempotency contract returns the
+/// latest status on retry, so the newly created `expected_cap_id` may
+/// transition `PENDING -> COMPLETED` without creating or swapping capture IDs.
+/// Any added/removed capture ID, swapped `COMPLETED` ID, `DECLINED`/`FAILED`
+/// change, `COMPLETED` regression, or status change on any other capture fails.
+fn immediate_replay_captures_match(
+    captured: &CaptureSnapshot,
+    replayed: &CaptureSnapshot,
+    expected_cap_id: &str,
+) -> bool {
+    if captured.all_captures.len() != replayed.all_captures.len() {
+        return false;
+    }
+    let per_capture_ok = captured
+        .all_captures
+        .iter()
+        .zip(replayed.all_captures.iter())
+        .all(|((cap_id, cap_status), (rep_id, rep_status))| {
+            cap_id == rep_id
+                && (cap_status == rep_status
+                    || (cap_id == expected_cap_id
+                        && cap_status.as_deref() == Some("PENDING")
+                        && rep_status.as_deref() == Some("COMPLETED")))
+        });
+    if !per_capture_ok {
+        return false;
+    }
+    let completed_only_expected = |snap: &CaptureSnapshot| {
+        snap.completed_ids.len() <= 1
+            && (snap.completed_ids.is_empty() || snap.completed_ids.as_slice() == [expected_cap_id])
+    };
+    let completed_consistent = if captured.completed_ids.is_empty() {
+        replayed.completed_ids.is_empty() || replayed.completed_ids.as_slice() == [expected_cap_id]
+    } else {
+        replayed.completed_ids == captured.completed_ids
+    };
+    completed_only_expected(captured) && completed_only_expected(replayed) && completed_consistent
+}
+
+/// Validates order and expected-capture timestamps (`create_time`, `update_time`)
+/// on a single E16 retention response (`pre-replay read`, `retention replay`, or
+/// `post-replay read`). Returns `(capture_create_time, capture_update_time)`.
+fn inspect_retention_response_timestamps(
+    phase: &str,
+    order: &PaypalOrder,
+    ret_order: &str,
+    ret_cap: &str,
+    baseline_order_ct: i64,
+    ret_at_ts: i64,
+) -> Result<(Option<i64>, Option<i64>), String> {
+    if order.create_time.is_some() && order.created_at_unix().is_none() {
+        return Err(format!(
+            "{phase} of retention order {ret_order} has unparseable create_time={:?}",
+            order.create_time
+        ));
+    }
+    if let Some(ct) = order.created_at_unix() {
+        if ct != baseline_order_ct {
+            return Err(format!(
+                "{phase} of retention order {ret_order} returned contradictory create_time ({ct}) != pre-replay create_time ({baseline_order_ct})"
+            ));
+        }
+    }
+    if order.update_time.is_some() && order.updated_at_unix().is_none() {
+        return Err(format!(
+            "{phase} of retention order {ret_order} has unparseable update_time={:?}",
+            order.update_time
+        ));
+    }
+    if let Some(updated_ts) = order.updated_at_unix() {
+        if updated_ts < baseline_order_ct {
+            return Err(format!(
+                "{phase} of retention order {ret_order} update_time ({updated_ts}) precedes create_time ({baseline_order_ct})"
+            ));
+        }
+    }
+    if ret_at_ts < baseline_order_ct {
+        return Err(format!(
+            "supplied --paypal-retention-captured-at ({ret_at_ts}) precedes retention order {ret_order} create_time ({baseline_order_ct})"
+        ));
+    }
+    let expected_cap = order.capture_by_id(ret_cap);
+    if expected_cap.is_some_and(|c| c.create_time.is_some() && c.created_at_unix().is_none()) {
+        return Err(format!(
+            "{phase} of retention capture {ret_cap} has unparseable create_time={:?}",
+            expected_cap.and_then(|c| c.create_time.as_deref())
+        ));
+    }
+    if expected_cap.is_some_and(|c| c.update_time.is_some() && c.updated_at_unix().is_none()) {
+        return Err(format!(
+            "{phase} of retention capture {ret_cap} has unparseable update_time={:?}",
+            expected_cap.and_then(|c| c.update_time.as_deref())
+        ));
+    }
+    let cap_ct = expected_cap.and_then(crate::paypal::Capture::created_at_unix);
+    let cap_ut = expected_cap.and_then(crate::paypal::Capture::updated_at_unix);
+    if let Some(ct) = cap_ct {
+        if ct < baseline_order_ct {
+            return Err(format!(
+                "{phase} of retention capture {ret_cap} create_time ({ct}) precedes retention order {ret_order} create_time ({baseline_order_ct})"
+            ));
+        }
+    }
+    if let Some(ut) = cap_ut {
+        if ut < baseline_order_ct {
+            return Err(format!(
+                "{phase} of retention capture {ret_cap} update_time ({ut}) precedes retention order {ret_order} create_time ({baseline_order_ct})"
+            ));
+        }
+        if let Some(ct) = cap_ct {
+            if ut < ct {
+                return Err(format!(
+                    "{phase} of retention capture {ret_cap} update_time ({ut}) precedes capture create_time ({ct})"
+                ));
+            }
+        }
+    }
+    Ok((cap_ct, cap_ut))
 }
 
 fn format_stripe_err_shape(err: &StripeError) -> String {
@@ -1734,23 +1856,16 @@ async fn run_paypal_probes_with_env_ttl_result(
                                 let replayed_snap = capture_snapshot(replayed);
                                 let same_order = replayed.id == captured.id;
                                 let matches_id = replayed.capture_by_id(&expected_cap_id).is_some();
-                                let same_captures =
-                                    replayed_snap.all_captures == captured_snap.all_captures;
-                                let same_completed =
-                                    replayed_snap.completed_ids == captured_snap.completed_ids;
-                                let completed_ok = replayed_snap.completed_ids.len() <= 1
-                                    && (replayed_snap.completed_ids.is_empty()
-                                        || replayed_snap.completed_ids.as_slice()
-                                            == [expected_cap_id.as_str()]);
-                                let ok = same_order
-                                    && matches_id
-                                    && same_captures
-                                    && same_completed
-                                    && completed_ok;
+                                let captures_match = immediate_replay_captures_match(
+                                    &captured_snap,
+                                    &replayed_snap,
+                                    &expected_cap_id,
+                                );
+                                let ok = same_order && matches_id && captures_match;
                                 (
                                     ok,
                                     format!(
-                                        "same_order={same_order} matched_capture_id={matches_id} captures={:?}/{:?} completed_ids={:?}/{:?}",
+                                        "same_order={same_order} matched_capture_id={matches_id} captures_match={captures_match} captures={:?}/{:?} completed_ids={:?}/{:?}",
                                         replayed_snap.all_captures,
                                         captured_snap.all_captures,
                                         replayed_snap.completed_ids,
@@ -1826,145 +1941,245 @@ async fn run_paypal_probes_with_env_ttl_result(
                                         });
                                     } else if let Some(order_ct) = before_ret.created_at_unix() {
                                         let ret_at_ts = ret_at.unix_timestamp();
-                                        let expected_cap_obj = before_ret.capture_by_id(ret_cap);
-                                        let cap_ct_invalid = expected_cap_obj.is_some_and(|c| {
-                                            c.create_time.is_some() && c.created_at_unix().is_none()
-                                        });
-                                        let cap_ct = expected_cap_obj
-                                            .and_then(crate::paypal::Capture::created_at_unix);
-                                        if ret_at_ts < order_ct {
-                                            outcomes.push(ProbeOutcome {
-                                                claim: "E16",
-                                                processor: ProbeProcessor::Paypal,
-                                                status: ProbeStatus::Failed,
-                                                detail: format!(
-                                                    "{immediate_detail}; supplied --paypal-retention-captured-at ({ret_at_ts}) precedes retention order {ret_order} create_time ({order_ct})"
-                                                ),
-                                            });
-                                        } else if cap_ct_invalid {
-                                            outcomes.push(ProbeOutcome {
-                                                claim: "E16",
-                                                processor: ProbeProcessor::Paypal,
-                                                status: ProbeStatus::Failed,
-                                                detail: format!(
-                                                    "{immediate_detail}; retention capture {ret_cap} has unparseable create_time"
-                                                ),
-                                            });
-                                        } else if cap_ct.is_some_and(|ct| ct < order_ct) {
-                                            let ct = cap_ct.unwrap();
-                                            outcomes.push(ProbeOutcome {
-                                                claim: "E16",
-                                                processor: ProbeProcessor::Paypal,
-                                                status: ProbeStatus::Failed,
-                                                detail: format!(
-                                                    "{immediate_detail}; retention capture {ret_cap} create_time ({ct}) precedes retention order {ret_order} create_time ({order_ct})"
-                                                ),
-                                            });
-                                        } else {
-                                            let effective_captured_at =
-                                                cap_ct.map_or(ret_at_ts, |ct| ret_at_ts.max(ct));
-                                            let elapsed_secs = now
-                                                .unix_timestamp()
-                                                .saturating_sub(effective_captured_at);
-                                            if elapsed_secs < required_secs {
+                                        let now_ts = now.unix_timestamp();
+                                        match inspect_retention_response_timestamps(
+                                            "pre-replay read",
+                                            &before_ret,
+                                            ret_order,
+                                            ret_cap,
+                                            order_ct,
+                                            ret_at_ts,
+                                        ) {
+                                            Err(err_msg) => {
                                                 outcomes.push(ProbeOutcome {
                                                     claim: "E16",
                                                     processor: ProbeProcessor::Paypal,
-                                                    status: ProbeStatus::Skipped,
+                                                    status: ProbeStatus::Failed,
                                                     detail: format!(
-                                                        "{immediate_detail}; 6 h retention sample {ret_order} is only {elapsed_secs}s old (< {required_secs}s)"
+                                                        "{immediate_detail}; {err_msg}"
                                                     ),
                                                 });
-                                            } else {
-                                                match paypal.capture_order(ret_order, ret_req).await
-                                                {
-                                                    Ok(ret_replayed) => {
-                                                        let replayed_snap =
-                                                            capture_snapshot(&ret_replayed);
-                                                        let replay_matches = ret_replayed.id
-                                                            == ret_order
-                                                            && replayed_snap.all_captures
-                                                                == before_snap.all_captures
-                                                            && replayed_snap.completed_ids
-                                                                == expected_completed;
-                                                        if !replay_matches {
-                                                            outcomes.push(ProbeOutcome {
-                                                                claim: "E16",
-                                                                processor: ProbeProcessor::Paypal,
-                                                                status: ProbeStatus::Failed,
-                                                                detail: format!(
-                                                                    "{immediate_detail}; 6 h retention replay on {ret_order} altered order/captures (order_id={}, expected_completed={expected_completed:?}, before_captures={:?}, replayed_captures={:?}, replayed_completed={:?})",
-                                                                    ret_replayed.id,
-                                                                    before_snap.all_captures,
-                                                                    replayed_snap.all_captures,
-                                                                    replayed_snap.completed_ids
-                                                                ),
-                                                            });
-                                                        } else {
-                                                            match paypal
-                                                                .retrieve_order(ret_order)
-                                                                .await
-                                                            {
-                                                                Ok(after_ret) => {
-                                                                    let after_snap =
-                                                                        capture_snapshot(
-                                                                            &after_ret,
-                                                                        );
-                                                                    if after_ret.id == ret_order
-                                                                        && after_snap.all_captures
-                                                                            == before_snap
+                                            }
+                                            Ok((before_cap_ct, before_cap_ut)) => {
+                                                let before_effective = before_cap_ct
+                                                    .map_or(ret_at_ts, |ct| ret_at_ts.max(ct));
+                                                let before_elapsed =
+                                                    now_ts.saturating_sub(before_effective);
+                                                if before_elapsed < required_secs {
+                                                    outcomes.push(ProbeOutcome {
+                                                        claim: "E16",
+                                                        processor: ProbeProcessor::Paypal,
+                                                        status: ProbeStatus::Skipped,
+                                                        detail: format!(
+                                                            "{immediate_detail}; 6 h retention sample {ret_order} is only {before_elapsed}s old (< {required_secs}s)"
+                                                        ),
+                                                    });
+                                                } else {
+                                                    match paypal
+                                                        .capture_order(ret_order, ret_req)
+                                                        .await
+                                                    {
+                                                        Ok(ret_replayed) => {
+                                                            let replayed_snap =
+                                                                capture_snapshot(&ret_replayed);
+                                                            let replay_matches = ret_replayed.id
+                                                                == ret_order
+                                                                && replayed_snap.all_captures
+                                                                    == before_snap.all_captures
+                                                                && replayed_snap.completed_ids
+                                                                    == expected_completed;
+                                                            if !replay_matches {
+                                                                outcomes.push(ProbeOutcome {
+                                                                    claim: "E16",
+                                                                    processor: ProbeProcessor::Paypal,
+                                                                    status: ProbeStatus::Failed,
+                                                                    detail: format!(
+                                                                        "{immediate_detail}; 6 h retention replay on {ret_order} altered order/captures (order_id={}, expected_completed={expected_completed:?}, before_captures={:?}, replayed_captures={:?}, replayed_completed={:?})",
+                                                                        ret_replayed.id,
+                                                                        before_snap.all_captures,
+                                                                        replayed_snap.all_captures,
+                                                                        replayed_snap.completed_ids
+                                                                    ),
+                                                                });
+                                                            } else {
+                                                                match paypal
+                                                                    .retrieve_order(ret_order)
+                                                                    .await
+                                                                {
+                                                                    Ok(after_ret) => {
+                                                                        let after_snap =
+                                                                            capture_snapshot(
+                                                                                &after_ret,
+                                                                            );
+                                                                        let after_matches = after_ret
+                                                                            .id
+                                                                            == ret_order
+                                                                            && after_snap
                                                                                 .all_captures
-                                                                        && after_snap.completed_ids
-                                                                            == expected_completed
-                                                                    {
-                                                                        outcomes.push(ProbeOutcome {
-                                                                            claim: "E16",
-                                                                            processor: ProbeProcessor::Paypal,
-                                                                            status: ProbeStatus::Passed,
-                                                                            detail: format!(
-                                                                                "{immediate_detail}; 6 h retention replay on {ret_order} (age={elapsed_secs}s) preserved order and sole completed capture {ret_cap} (captures={:?})",
-                                                                                after_snap.all_captures
-                                                                            ),
-                                                                        });
-                                                                    } else {
+                                                                                == before_snap
+                                                                                    .all_captures
+                                                                            && after_snap
+                                                                                .completed_ids
+                                                                                == expected_completed;
+                                                                        if !after_matches {
+                                                                            outcomes.push(ProbeOutcome {
+                                                                                claim: "E16",
+                                                                                processor: ProbeProcessor::Paypal,
+                                                                                status: ProbeStatus::Failed,
+                                                                                detail: format!(
+                                                                                    "{immediate_detail}; post-replay read of {ret_order} showed capture change (order_id={}, expected_completed={expected_completed:?}, before_captures={:?}, after_captures={:?}, after_completed={:?})",
+                                                                                    after_ret.id,
+                                                                                    before_snap.all_captures,
+                                                                                    after_snap.all_captures,
+                                                                                    after_snap.completed_ids
+                                                                                ),
+                                                                            });
+                                                                        } else {
+                                                                            let replay_ts = inspect_retention_response_timestamps(
+                                                                                "retention replay",
+                                                                                &ret_replayed,
+                                                                                ret_order,
+                                                                                ret_cap,
+                                                                                order_ct,
+                                                                                ret_at_ts,
+                                                                            );
+                                                                            let after_ts = inspect_retention_response_timestamps(
+                                                                                "post-replay read",
+                                                                                &after_ret,
+                                                                                ret_order,
+                                                                                ret_cap,
+                                                                                order_ct,
+                                                                                ret_at_ts,
+                                                                            );
+                                                                            match (
+                                                                                replay_ts, after_ts,
+                                                                            ) {
+                                                                                (
+                                                                                    Err(err_msg),
+                                                                                    _,
+                                                                                )
+                                                                                | (
+                                                                                    _,
+                                                                                    Err(err_msg),
+                                                                                ) => {
+                                                                                    outcomes.push(ProbeOutcome {
+                                                                                        claim: "E16",
+                                                                                        processor: ProbeProcessor::Paypal,
+                                                                                        status: ProbeStatus::Failed,
+                                                                                        detail: format!("{immediate_detail}; {err_msg}"),
+                                                                                    });
+                                                                                }
+                                                                                (
+                                                                                    Ok((
+                                                                                        replay_cap_ct,
+                                                                                        replay_cap_ut,
+                                                                                    )),
+                                                                                    Ok((
+                                                                                        after_cap_ct,
+                                                                                        after_cap_ut,
+                                                                                    )),
+                                                                                ) => {
+                                                                                    let observed_cap_cts: Vec<i64> = [
+                                                                                        before_cap_ct,
+                                                                                        replay_cap_ct,
+                                                                                        after_cap_ct,
+                                                                                    ]
+                                                                                    .into_iter()
+                                                                                    .flatten()
+                                                                                    .collect();
+                                                                                    let contradictory_cap_ct = observed_cap_cts
+                                                                                        .first()
+                                                                                        .is_some_and(|first| {
+                                                                                            observed_cap_cts
+                                                                                                .iter()
+                                                                                                .any(|ct| ct != first)
+                                                                                        });
+                                                                                    let observed_cap_ct =
+                                                                                        observed_cap_cts.into_iter().max();
+                                                                                    let cap_ut_precedes_ct = observed_cap_ct
+                                                                                        .is_some_and(|ct| {
+                                                                                            [
+                                                                                                before_cap_ut,
+                                                                                                replay_cap_ut,
+                                                                                                after_cap_ut,
+                                                                                            ]
+                                                                                            .into_iter()
+                                                                                            .flatten()
+                                                                                            .any(|ut| ut < ct)
+                                                                                        });
+                                                                                    if contradictory_cap_ct {
+                                                                                        outcomes.push(ProbeOutcome {
+                                                                                            claim: "E16",
+                                                                                            processor: ProbeProcessor::Paypal,
+                                                                                            status: ProbeStatus::Failed,
+                                                                                            detail: format!(
+                                                                                                "{immediate_detail}; retention capture {ret_cap} returned contradictory create_time across reads (before={before_cap_ct:?}, replay={replay_cap_ct:?}, after={after_cap_ct:?})"
+                                                                                            ),
+                                                                                        });
+                                                                                    } else if cap_ut_precedes_ct {
+                                                                                        outcomes.push(ProbeOutcome {
+                                                                                            claim: "E16",
+                                                                                            processor: ProbeProcessor::Paypal,
+                                                                                            status: ProbeStatus::Failed,
+                                                                                            detail: format!(
+                                                                                                "{immediate_detail}; retention capture {ret_cap} update_time precedes create_time across reads (ct={observed_cap_ct:?}, uts=[{before_cap_ut:?}, {replay_cap_ut:?}, {after_cap_ut:?}])"
+                                                                                            ),
+                                                                                        });
+                                                                                    } else {
+                                                                                        let effective_captured_at = observed_cap_ct
+                                                                                            .map_or(ret_at_ts, |ct| ret_at_ts.max(ct));
+                                                                                        let elapsed_secs = now_ts
+                                                                                            .saturating_sub(effective_captured_at);
+                                                                                        if elapsed_secs < required_secs {
+                                                                                            outcomes.push(ProbeOutcome {
+                                                                                                claim: "E16",
+                                                                                                processor: ProbeProcessor::Paypal,
+                                                                                                status: ProbeStatus::Skipped,
+                                                                                                detail: format!(
+                                                                                                    "{immediate_detail}; 6 h retention sample {ret_order} is only {elapsed_secs}s old (< {required_secs}s; before_cap_ct={before_cap_ct:?}, replay_cap_ct={replay_cap_ct:?}, after_cap_ct={after_cap_ct:?})"
+                                                                                                ),
+                                                                                            });
+                                                                                        } else {
+                                                                                            outcomes.push(ProbeOutcome {
+                                                                                                claim: "E16",
+                                                                                                processor: ProbeProcessor::Paypal,
+                                                                                                status: ProbeStatus::Passed,
+                                                                                                detail: format!(
+                                                                                                    "{immediate_detail}; 6 h retention replay on {ret_order} (age={elapsed_secs}s) preserved order and sole completed capture {ret_cap} (captures={:?})",
+                                                                                                    after_snap.all_captures
+                                                                                                ),
+                                                                                            });
+                                                                                        }
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                    Err(err) => {
                                                                         outcomes.push(ProbeOutcome {
                                                                             claim: "E16",
                                                                             processor: ProbeProcessor::Paypal,
                                                                             status: ProbeStatus::Failed,
                                                                             detail: format!(
-                                                                                "{immediate_detail}; post-replay read of {ret_order} showed capture change (order_id={}, expected_completed={expected_completed:?}, before_captures={:?}, after_captures={:?}, after_completed={:?})",
-                                                                                after_ret.id,
-                                                                                before_snap.all_captures,
-                                                                                after_snap.all_captures,
-                                                                                after_snap.completed_ids
+                                                                                "{immediate_detail}; post-replay read of {ret_order} failed: {}",
+                                                                                format_paypal_err_shape(&err)
                                                                             ),
                                                                         });
                                                                     }
                                                                 }
-                                                                Err(err) => {
-                                                                    outcomes.push(ProbeOutcome {
-                                                                        claim: "E16",
-                                                                        processor: ProbeProcessor::Paypal,
-                                                                        status: ProbeStatus::Failed,
-                                                                        detail: format!(
-                                                                            "{immediate_detail}; post-replay read of {ret_order} failed: {}",
-                                                                            format_paypal_err_shape(&err)
-                                                                        ),
-                                                                    });
-                                                                }
                                                             }
                                                         }
-                                                    }
-                                                    Err(err) => {
-                                                        outcomes.push(ProbeOutcome {
-                                                            claim: "E16",
-                                                            processor: ProbeProcessor::Paypal,
-                                                            status: ProbeStatus::Failed,
-                                                            detail: format!(
-                                                                "{immediate_detail}; 6 h retention replay on {ret_order} failed: {}",
-                                                                format_paypal_err_shape(&err)
-                                                            ),
-                                                        });
+                                                        Err(err) => {
+                                                            outcomes.push(ProbeOutcome {
+                                                                claim: "E16",
+                                                                processor: ProbeProcessor::Paypal,
+                                                                status: ProbeStatus::Failed,
+                                                                detail: format!(
+                                                                    "{immediate_detail}; 6 h retention replay on {ret_order} failed: {}",
+                                                                    format_paypal_err_shape(&err)
+                                                                ),
+                                                            });
+                                                        }
                                                     }
                                                 }
                                             }

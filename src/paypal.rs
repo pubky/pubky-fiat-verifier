@@ -190,12 +190,22 @@ pub struct Capture {
     /// RFC 3339 capture creation time when returned by PayPal.
     #[serde(default)]
     pub create_time: Option<String>,
+    /// RFC 3339 capture last update time when returned by PayPal.
+    #[serde(default)]
+    pub update_time: Option<String>,
 }
 
 impl Capture {
     pub fn created_at_unix(&self) -> Option<i64> {
         let create_time = self.create_time.as_deref()?;
         OffsetDateTime::parse(create_time, &time::format_description::well_known::Rfc3339)
+            .ok()
+            .map(OffsetDateTime::unix_timestamp)
+    }
+
+    pub fn updated_at_unix(&self) -> Option<i64> {
+        let update_time = self.update_time.as_deref()?;
+        OffsetDateTime::parse(update_time, &time::format_description::well_known::Rfc3339)
             .ok()
             .map(OffsetDateTime::unix_timestamp)
     }

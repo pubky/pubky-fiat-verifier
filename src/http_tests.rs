@@ -667,6 +667,8 @@ pub(crate) enum PaypalCaptureScript {
     Delay(Duration),
 }
 
+type ScriptedHttpResponse = (u16, Value);
+
 #[derive(Clone, Default)]
 pub(crate) struct MockPaypal {
     pub(crate) clock: TestClock,
@@ -677,7 +679,9 @@ pub(crate) struct MockPaypal {
     /// Optional stale view returned by `GET /v2/checkout/orders/:id` to simulate read lag.
     pub(crate) delayed_orders: Arc<Mutex<HashMap<String, Value>>>,
     /// Per-order scripted error for `GET /v2/checkout/orders/:id`.
-    pub(crate) order_get_errors: Arc<Mutex<HashMap<String, (u16, Value)>>>,
+    pub(crate) order_get_errors: Arc<Mutex<HashMap<String, ScriptedHttpResponse>>>,
+    /// Per-order FIFO scripted responses for `GET /v2/checkout/orders/:id`.
+    pub(crate) order_get_scripts: Arc<Mutex<HashMap<String, VecDeque<ScriptedHttpResponse>>>>,
     /// When set, all `GET /v2/checkout/orders/:id` answer 503.
     pub(crate) orders_unavailable: Arc<Mutex<bool>>,
     /// Count of `GET /v2/checkout/orders/:id` calls.
@@ -703,6 +707,11 @@ pub(crate) struct MockPaypal {
     pub(crate) capture_gate: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
     /// Scripted capture behaviors (FIFO).
     pub(crate) capture_scripts: Arc<Mutex<VecDeque<PaypalCaptureScript>>>,
+    /// Scripted capture behaviors keyed by `PayPal-Request-Id` (FIFO per key,
+    /// consulted before `capture_idempotency` so tests can script mutated same-key
+    /// replays without affecting other request IDs).
+    pub(crate) capture_scripts_by_request_id:
+        Arc<Mutex<HashMap<String, VecDeque<PaypalCaptureScript>>>>,
     /// Scripted create-order error (FIFO).
     pub(crate) create_errors: Arc<Mutex<VecDeque<(u16, Value)>>>,
     /// Scripted create-order error keyed by 1-indexed `create_calls` number.
@@ -1006,6 +1015,19 @@ async fn mock_paypal_get_order(
         )
             .into_response();
     }
+    if let Some((status, body)) = mock
+        .order_get_scripts
+        .lock()
+        .unwrap()
+        .get_mut(&id)
+        .and_then(VecDeque::pop_front)
+    {
+        return (
+            axum::http::StatusCode::from_u16(status).unwrap(),
+            Json(body),
+        )
+            .into_response();
+    }
     if let Some(delayed) = mock.delayed_orders.lock().unwrap().get(&id).cloned() {
         return Json(delayed).into_response();
     }
@@ -1040,7 +1062,17 @@ async fn mock_paypal_capture_order(
         .unwrap()
         .push((id.clone(), request_id.clone()));
 
-    if !request_id.is_empty() {
+    let keyed_script = if !request_id.is_empty() {
+        mock.capture_scripts_by_request_id
+            .lock()
+            .unwrap()
+            .get_mut(&request_id)
+            .and_then(VecDeque::pop_front)
+    } else {
+        None
+    };
+
+    if keyed_script.is_none() && !request_id.is_empty() {
         if let Some((status, body)) = mock
             .capture_idempotency
             .lock()
@@ -1056,7 +1088,7 @@ async fn mock_paypal_capture_order(
         }
     }
 
-    let script = mock.capture_scripts.lock().unwrap().pop_front();
+    let script = keyed_script.or_else(|| mock.capture_scripts.lock().unwrap().pop_front());
     if let Some(PaypalCaptureScript::Delay(dur)) = script {
         tokio::time::sleep(dur).await;
     } else if let Some(script) = script {
