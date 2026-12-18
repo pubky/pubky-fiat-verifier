@@ -74,6 +74,11 @@ impl TestClock {
         let mut guard = self.0.lock().unwrap();
         *guard += time::Duration::try_from(by).expect("duration fits time::Duration");
     }
+
+    pub(crate) fn set_now(&self, target: OffsetDateTime) {
+        let mut guard = self.0.lock().unwrap();
+        *guard = target - OffsetDateTime::now_utc();
+    }
 }
 
 impl Clock for TestClock {
@@ -948,6 +953,7 @@ async fn mock_paypal_create_order(
         "status": "CREATED",
         "intent": parsed["intent"],
         "processing_instruction": parsed["processing_instruction"],
+        "payment_source": parsed["payment_source"],
         "create_time": (mock.clock.now()
             + time::Duration::seconds(std::mem::take(
                 &mut *mock.next_create_time_ahead.lock().unwrap()

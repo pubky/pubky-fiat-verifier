@@ -28,6 +28,15 @@ pub enum StripeError {
     Shape(String),
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StripeErrorDetails {
+    pub status: Option<u16>,
+    pub err_type: Option<String>,
+    pub code: Option<String>,
+    pub param: Option<String>,
+    pub message: Option<String>,
+}
+
 impl StripeError {
     /// 4xx API refusal from Stripe (e.g. expire refused on a non-open session,
     /// claim E1; or idempotency conflict, claim E9).
@@ -35,26 +44,34 @@ impl StripeError {
         matches!(self, Self::Api { status, .. } if (400..500).contains(status))
     }
 
-    /// Extracts `(http_status, error.type, error.code)` from a Stripe API error
-    /// payload so probes match specific refusals/conflicts rather than accepting
-    /// unrelated 4xx responses such as HTTP 429 rate limits.
-    pub fn error_details(&self) -> (Option<u16>, Option<String>, Option<String>) {
+    /// Extracts `(http_status, error.type, error.code, error.param, error.message)`
+    /// from a Stripe API error payload so probes match specific refusals/conflicts
+    /// rather than accepting unrelated 4xx responses such as HTTP 429 rate limits,
+    /// `parameter_unknown`, or `lock_timeout`.
+    pub fn error_details(&self) -> StripeErrorDetails {
         let Self::Api { status, body } = self else {
-            return (None, None, None);
+            return StripeErrorDetails::default();
         };
         let Ok(parsed) = serde_json::from_str::<serde_json::Value>(body) else {
-            return (Some(*status), None, None);
+            return StripeErrorDetails {
+                status: Some(*status),
+                ..Default::default()
+            };
         };
         let err_obj = parsed.get("error");
-        let err_type = err_obj
-            .and_then(|e| e.get("type"))
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned);
-        let err_code = err_obj
-            .and_then(|e| e.get("code"))
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned);
-        (Some(*status), err_type, err_code)
+        let get_str = |key: &str| {
+            err_obj
+                .and_then(|e| e.get(key))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        };
+        StripeErrorDetails {
+            status: Some(*status),
+            err_type: get_str("type"),
+            code: get_str("code"),
+            param: get_str("param"),
+            message: get_str("message"),
+        }
     }
 
     /// 5xx or transport failure on a create call: Stripe saves and replays a

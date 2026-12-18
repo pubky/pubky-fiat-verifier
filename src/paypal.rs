@@ -187,6 +187,18 @@ pub struct Capture {
     pub status: Option<String>,
     pub amount: Option<Amount>,
     pub custom_id: Option<String>,
+    /// RFC 3339 capture creation time when returned by PayPal.
+    #[serde(default)]
+    pub create_time: Option<String>,
+}
+
+impl Capture {
+    pub fn created_at_unix(&self) -> Option<i64> {
+        let create_time = self.create_time.as_deref()?;
+        OffsetDateTime::parse(create_time, &time::format_description::well_known::Rfc3339)
+            .ok()
+            .map(OffsetDateTime::unix_timestamp)
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -209,9 +221,15 @@ pub struct Order {
     /// `PAYER_ACTION_REQUIRED`. `COMPLETED` alone is not payment — the
     /// capture object's own status must also be `COMPLETED`.
     pub status: Option<String>,
+    /// `CAPTURE` | `AUTHORIZE` (claim E8 requires `CAPTURE`).
+    #[serde(default)]
+    pub intent: Option<String>,
     /// `ORDER_COMPLETE_ON_PAYMENT_APPROVAL` | `NO_INSTRUCTION` (claim E8).
     #[serde(default)]
     pub processing_instruction: Option<String>,
+    /// Orders v2 `payment_source` object (claim E8 requires `payment_source.paypal`).
+    #[serde(default)]
+    pub payment_source: Option<serde_json::Value>,
     /// RFC 3339 creation time. A `PayPal-Request-Id` replay is assumed to
     /// return the original order with its original value; that has not yet
     /// been confirmed against the PayPal sandbox.
@@ -227,6 +245,19 @@ pub struct Order {
 }
 
 impl Order {
+    /// True iff `payment_source` exclusively identifies a PayPal wallet
+    /// (`payment_source.paypal` is an object and no other payment source keys exist).
+    pub fn is_paypal_wallet_payment_source(&self) -> bool {
+        let Some(obj) = self
+            .payment_source
+            .as_ref()
+            .and_then(serde_json::Value::as_object)
+        else {
+            return false;
+        };
+        obj.len() == 1 && obj.get("paypal").is_some_and(serde_json::Value::is_object)
+    }
+
     pub fn created_at_unix(&self) -> Option<i64> {
         let create_time = self.create_time.as_deref()?;
         OffsetDateTime::parse(create_time, &time::format_description::well_known::Rfc3339)

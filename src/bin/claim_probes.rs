@@ -14,9 +14,10 @@ use time::OffsetDateTime;
 use pubky_fiat_verifier::gate::GateResults;
 use pubky_fiat_verifier::paypal::PaypalProcessor;
 use pubky_fiat_verifier::probes::{
-    resolve_paypal_order_ttl_seconds, run_paypal_probes, run_stripe_probes,
-    validate_paypal_order_ttl_seconds, validate_paypal_probe_target, validate_stripe_probe_target,
-    GateSummary, PaypalProbeOptions, ProbeReport, StripeProbeOptions, CLAIM_CATALOG,
+    read_paypal_order_ttl_env, resolve_paypal_order_ttl_seconds, run_paypal_probes,
+    run_stripe_probes, validate_paypal_order_ttl_seconds, validate_paypal_probe_options,
+    validate_paypal_probe_target, validate_stripe_probe_target, GateSummary, PaypalProbeOptions,
+    ProbeReport, StripeProbeOptions, CLAIM_CATALOG,
 };
 use pubky_fiat_verifier::stripe::StripeProcessor;
 
@@ -173,6 +174,31 @@ async fn main() {
     let run_tag = format!("{}", OffsetDateTime::now_utc().unix_timestamp());
     let mut outcomes = Vec::new();
 
+    // Validate all PayPal CLI options and TTL configuration before making any
+    // HTTP requests to either processor.
+    if run_paypal {
+        if let Err(err) = validate_paypal_probe_options(&paypal_opts) {
+            eprintln!("{err}");
+            std::process::exit(2);
+        }
+        let env_ttl = match paypal_opts.order_ttl_seconds {
+            Some(_) => Ok(None),
+            None => read_paypal_order_ttl_env(),
+        };
+        let resolved_ttl = env_ttl.and_then(|env_val| {
+            resolve_paypal_order_ttl_seconds(paypal_opts.order_ttl_seconds, env_val.as_deref())
+        });
+        match resolved_ttl {
+            Ok(ttl_secs) => {
+                paypal_opts.order_ttl_seconds = Some(ttl_secs as u64);
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                std::process::exit(2);
+            }
+        }
+    }
+
     if run_stripe {
         let secret_key = match std::env::var("STRIPE_SECRET_KEY") {
             Ok(v) if !v.is_empty() => v,
@@ -228,16 +254,6 @@ async fn main() {
                 std::process::exit(2);
             }
         };
-        let env_ttl = std::env::var("FIAT_PAYPAL_ORDER_TTL_SECONDS").ok();
-        match resolve_paypal_order_ttl_seconds(paypal_opts.order_ttl_seconds, env_ttl.as_deref()) {
-            Ok(ttl_secs) => {
-                paypal_opts.order_ttl_seconds = Some(ttl_secs as u64);
-            }
-            Err(err) => {
-                eprintln!("{err}");
-                std::process::exit(2);
-            }
-        }
         let paypal = PaypalProcessor::new(api_base, client_id, client_secret, None);
         outcomes.extend(run_paypal_probes(&paypal, &run_tag, &paypal_opts).await);
     }

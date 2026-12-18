@@ -4251,7 +4251,8 @@ async fn paypal_failed_refusal_write_holds_claim_and_propagates_store_errors() {
 }
 
 async fn check_stale_paypal_read_crossing_settlement_cutoff_stays_open(
-    store: Arc<dyn CorrelationStore>,
+    store_ac: Arc<dyn CorrelationStore>,
+    store_no_ac: Arc<dyn CorrelationStore>,
 ) {
     let harness = build_harness_with_store(
         HarnessOptions {
@@ -4261,7 +4262,7 @@ async fn check_stale_paypal_read_crossing_settlement_cutoff_stays_open(
             gate: GateResults::COMPILED,
             ..HarnessOptions::default()
         },
-        store,
+        store_ac,
     )
     .await;
 
@@ -4269,29 +4270,40 @@ async fn check_stale_paypal_read_crossing_settlement_cutoff_stays_open(
     //    with zero local capture attempts.
     two_paypal_orders(&harness).await;
     harness.paypal_mock.complete("pporder_2");
-    harness.tick(harness.clock.now()).await;
+    harness.tick_live().await;
     let row = harness.store.get(CREATOR, BUNDLE).await.unwrap().unwrap();
     assert_eq!(row.state, CorrelationState::Paid);
     assert_eq!(row.paid_session_id.as_deref(), Some("pporder_2"));
 
-    // 2. Original order auto-captures 1 s before its approval window ends, while
-    //    PayPal GET still returns APPROVED 2 s before `window_end + CAPTURE_READ_SETTLE`.
-    let window_secs = DEFAULT_PAYPAL_ORDER_TTL_SECONDS + PAYPAL_APPROVAL_WINDOW.as_secs();
-    harness.clock.advance(Duration::from_secs(window_secs - 1));
-    harness.paypal_mock.approve("pporder_1");
-    harness
-        .clock
-        .advance(Duration::from_secs(CAPTURE_READ_SETTLE.as_secs() - 1));
+    // 2. Derive the exact settlement cutoff from pporder_1's recorded `expires_at`
+    //    so setup latency (e.g. PostgreSQL round-trips) never consumes the margin.
+    let (_, orig_sess) = harness
+        .store
+        .find_session("paypal", "pporder_1")
+        .await
+        .unwrap()
+        .unwrap();
+    let window_end = orig_sess
+        .expires_at
+        .saturating_add(PAYPAL_APPROVAL_WINDOW.as_secs() as i64);
+    let settlement_cutoff = window_end.saturating_add(CAPTURE_READ_SETTLE.as_secs() as i64);
 
-    // 3. Start a tick 2 s before the settlement cutoff, park the PayPal GET
-    //    mid-flight, advance the clock 3 s PAST the settlement cutoff before DB
-    //    work runs, then release GET returning APPROVED. Because `read_started_at`
-    //    preceded the cutoff, pporder_1 MUST stay Open (never closed on a stale read).
+    // Original order auto-captures 1 s before its approval window ends, while
+    // PayPal GET still returns APPROVED 2 s before `window_end + CAPTURE_READ_SETTLE`.
+    harness.paypal_mock.approve("pporder_1");
+    harness.clock.set_now(
+        time::OffsetDateTime::from_unix_timestamp(settlement_cutoff - 2).expect("valid timestamp"),
+    );
+
+    // 3. Drive the worker with `tick_live()` (live TestClock) so it sees the
+    //    clock cross `window_end + CAPTURE_READ_SETTLE` while GET is parked
+    //    mid-flight. Because `read_started_at` preceded the cutoff, pporder_1
+    //    MUST stay Open (never closed on a stale read).
     let (release_read, read_gate) = tokio::sync::oneshot::channel();
     *harness.paypal_mock.order_read_gate.lock().unwrap() = Some(read_gate);
     let reads_before = harness.paypal_mock.order_reads.load(Ordering::SeqCst);
 
-    let tick_fut = harness.tick(harness.clock.now());
+    let tick_fut = harness.tick_live();
     let cross_cutoff_fut = async {
         for _ in 0..500 {
             if harness.paypal_mock.order_reads.load(Ordering::SeqCst) > reads_before {
@@ -4303,8 +4315,15 @@ async fn check_stale_paypal_read_crossing_settlement_cutoff_stays_open(
             harness.paypal_mock.order_reads.load(Ordering::SeqCst) > reads_before,
             "expected pporder_1 GET to reach the mock gate"
         );
+        assert!(
+            harness.clock.now().unix_timestamp() < settlement_cutoff,
+            "expected pporder_1 GET to start strictly before settlement_cutoff"
+        );
         // Clock crosses `window_end + CAPTURE_READ_SETTLE` while the read is in flight.
-        harness.clock.advance(Duration::from_secs(3));
+        harness.clock.set_now(
+            time::OffsetDateTime::from_unix_timestamp(settlement_cutoff + 1)
+                .expect("valid timestamp"),
+        );
         let _ = release_read.send(());
     };
     tokio::join!(tick_fut, cross_cutoff_fut);
@@ -4324,7 +4343,7 @@ async fn check_stale_paypal_read_crossing_settlement_cutoff_stays_open(
     // 4. Capture becomes visible; next poll (starting past the cutoff) observes
     //    the duplicate capture and queues pporder_1 in the refund queue.
     harness.paypal_mock.complete("pporder_1");
-    harness.tick(harness.clock.now()).await;
+    harness.tick_live().await;
 
     let (_, orig_paid) = harness
         .store
@@ -4342,14 +4361,17 @@ async fn check_stale_paypal_read_crossing_settlement_cutoff_stays_open(
     assert_eq!(dups[0].1.session_id, "pporder_1");
 
     // 5. Also verify non-auto-capture (`paypal_auto_capture: false`) gates closing
-    //    on `read_started_at >= window_end` when a read crosses `window_end`.
-    let harness_no_ac = build_harness(HarnessOptions {
-        settlement_delay: Duration::from_secs(60),
-        with_stripe: false,
-        with_paypal: true,
-        gate: NO_AUTO_CAPTURE,
-        ..HarnessOptions::default()
-    })
+    //    on `read_started_at >= window_end` when a live read crosses `window_end`.
+    let harness_no_ac = build_harness_with_store(
+        HarnessOptions {
+            settlement_delay: Duration::from_secs(60),
+            with_stripe: false,
+            with_paypal: true,
+            gate: NO_AUTO_CAPTURE,
+            ..HarnessOptions::default()
+        },
+        store_no_ac,
+    )
     .await;
     assert_eq!(
         harness_no_ac
@@ -4359,13 +4381,23 @@ async fn check_stale_paypal_read_crossing_settlement_cutoff_stays_open(
             .as_u16(),
         204
     );
-    harness_no_ac
-        .clock
-        .advance(Duration::from_secs(window_secs - 2));
+    let (_, orig_no_ac) = harness_no_ac
+        .store
+        .find_session("paypal", "pporder_1")
+        .await
+        .unwrap()
+        .unwrap();
+    let window_end_no_ac = orig_no_ac
+        .expires_at
+        .saturating_add(PAYPAL_APPROVAL_WINDOW.as_secs() as i64);
+    harness_no_ac.clock.set_now(
+        time::OffsetDateTime::from_unix_timestamp(window_end_no_ac - 2).expect("valid timestamp"),
+    );
+
     let (release2, gate2) = tokio::sync::oneshot::channel();
     *harness_no_ac.paypal_mock.order_read_gate.lock().unwrap() = Some(gate2);
     let reads_before2 = harness_no_ac.paypal_mock.order_reads.load(Ordering::SeqCst);
-    let tick_fut2 = harness_no_ac.tick(harness_no_ac.clock.now());
+    let tick_fut2 = harness_no_ac.tick_live();
     let cross2 = async {
         for _ in 0..500 {
             if harness_no_ac.paypal_mock.order_reads.load(Ordering::SeqCst) > reads_before2 {
@@ -4373,7 +4405,18 @@ async fn check_stale_paypal_read_crossing_settlement_cutoff_stays_open(
             }
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
-        harness_no_ac.clock.advance(Duration::from_secs(3));
+        assert!(
+            harness_no_ac.paypal_mock.order_reads.load(Ordering::SeqCst) > reads_before2,
+            "expected non-auto-capture GET to reach the mock gate"
+        );
+        assert!(
+            harness_no_ac.clock.now().unix_timestamp() < window_end_no_ac,
+            "expected non-auto-capture GET to start strictly before window_end"
+        );
+        harness_no_ac.clock.set_now(
+            time::OffsetDateTime::from_unix_timestamp(window_end_no_ac + 1)
+                .expect("valid timestamp"),
+        );
         let _ = release2.send(());
     };
     tokio::join!(tick_fut2, cross2);
@@ -4390,7 +4433,7 @@ async fn check_stale_paypal_read_crossing_settlement_cutoff_stays_open(
         "stale read starting before window_end must not close non-auto-capture order"
     );
     // A subsequent read starting after window_end closes it cleanly.
-    harness_no_ac.tick(harness_no_ac.clock.now()).await;
+    harness_no_ac.tick_live().await;
     assert_eq!(
         harness_no_ac
             .store
@@ -4406,16 +4449,28 @@ async fn check_stale_paypal_read_crossing_settlement_cutoff_stays_open(
 
 #[tokio::test]
 async fn paypal_stale_read_crossing_settlement_cutoff_stays_open_and_queues_duplicate_memory() {
-    check_stale_paypal_read_crossing_settlement_cutoff_stays_open(Arc::new(MemoryStore::default()))
-        .await;
+    check_stale_paypal_read_crossing_settlement_cutoff_stays_open(
+        Arc::new(MemoryStore::default()),
+        Arc::new(MemoryStore::default()),
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn paypal_stale_read_crossing_settlement_cutoff_stays_open_and_queues_duplicate_postgres() {
-    let Some((pg, _schema)) =
-        crate::store::postgres_tests::isolated_store("stale_read_cutoff").await
+    let Some((pg_ac, _schema_ac)) =
+        crate::store::postgres_tests::isolated_store("stale_read_cutoff_ac").await
     else {
         return;
     };
-    check_stale_paypal_read_crossing_settlement_cutoff_stays_open(Arc::new(pg)).await;
+    let Some((pg_no_ac, _schema_no_ac)) =
+        crate::store::postgres_tests::isolated_store("stale_read_cutoff_no_ac").await
+    else {
+        return;
+    };
+    check_stale_paypal_read_crossing_settlement_cutoff_stays_open(
+        Arc::new(pg_ac),
+        Arc::new(pg_no_ac),
+    )
+    .await;
 }
