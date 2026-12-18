@@ -14,9 +14,9 @@ use time::OffsetDateTime;
 use pubky_fiat_verifier::gate::GateResults;
 use pubky_fiat_verifier::paypal::PaypalProcessor;
 use pubky_fiat_verifier::probes::{
-    run_paypal_probes, run_stripe_probes, validate_paypal_probe_target,
-    validate_stripe_probe_target, GateSummary, PaypalProbeOptions, ProbeReport, StripeProbeOptions,
-    CLAIM_CATALOG,
+    resolve_paypal_order_ttl_seconds, run_paypal_probes, run_stripe_probes,
+    validate_paypal_order_ttl_seconds, validate_paypal_probe_target, validate_stripe_probe_target,
+    GateSummary, PaypalProbeOptions, ProbeReport, StripeProbeOptions, CLAIM_CATALOG,
 };
 use pubky_fiat_verifier::stripe::StripeProcessor;
 
@@ -66,6 +66,16 @@ async fn main() {
                     "--paypal-approved-instructed-order",
                 ));
             }
+            "--paypal-approved-instructed-at" => {
+                let raw = next_arg(&args, &mut i, "--paypal-approved-instructed-at");
+                match OffsetDateTime::parse(&raw, &time::format_description::well_known::Rfc3339) {
+                    Ok(ts) => paypal_opts.approved_instructed_at = Some(ts),
+                    Err(_) => {
+                        eprintln!("invalid RFC3339 --paypal-approved-instructed-at value: {raw}");
+                        std::process::exit(2);
+                    }
+                }
+            }
             "--paypal-approved-order" => {
                 paypal_opts.approved_order_id =
                     Some(next_arg(&args, &mut i, "--paypal-approved-order"));
@@ -80,10 +90,14 @@ async fn main() {
             }
             "--paypal-order-ttl-seconds" => {
                 let raw = next_arg(&args, &mut i, "--paypal-order-ttl-seconds");
-                match raw.parse::<u64>() {
+                match raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --paypal-order-ttl-seconds value: {raw}"))
+                    .and_then(|secs| validate_paypal_order_ttl_seconds(secs).map(|_| secs))
+                {
                     Ok(secs) => paypal_opts.order_ttl_seconds = Some(secs),
-                    Err(_) => {
-                        eprintln!("invalid --paypal-order-ttl-seconds value: {raw}");
+                    Err(err) => {
+                        eprintln!("{err}");
                         std::process::exit(2);
                     }
                 }
@@ -117,6 +131,7 @@ async fn main() {
                      \x20 --stripe-complete-session <cs_test_...>\n\
                      \x20 --stripe-failed-async-session <cs_test_...>\n\
                      \x20 --paypal-approved-instructed-order <ORDER_ID>\n\
+                     \x20 --paypal-approved-instructed-at <RFC3339>\n\
                      \x20 --paypal-approved-order <ORDER_ID>\n\
                      \x20 --paypal-expired-order <ORDER_ID>\n\
                      \x20 --paypal-completed-order <ORDER_ID>\n\
@@ -213,6 +228,16 @@ async fn main() {
                 std::process::exit(2);
             }
         };
+        let env_ttl = std::env::var("FIAT_PAYPAL_ORDER_TTL_SECONDS").ok();
+        match resolve_paypal_order_ttl_seconds(paypal_opts.order_ttl_seconds, env_ttl.as_deref()) {
+            Ok(ttl_secs) => {
+                paypal_opts.order_ttl_seconds = Some(ttl_secs as u64);
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                std::process::exit(2);
+            }
+        }
         let paypal = PaypalProcessor::new(api_base, client_id, client_secret, None);
         outcomes.extend(run_paypal_probes(&paypal, &run_tag, &paypal_opts).await);
     }

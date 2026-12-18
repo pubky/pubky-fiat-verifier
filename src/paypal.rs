@@ -33,6 +33,12 @@ pub enum PaypalError {
     InvalidWebhookBody,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaypalErrorDetail {
+    pub issue: Option<String>,
+    pub field: Option<String>,
+}
+
 impl PaypalError {
     /// Claim E7 / E14: missing or expired order returns HTTP 404.
     pub fn is_not_found(&self) -> bool {
@@ -73,6 +79,42 @@ impl PaypalError {
             })
             .unwrap_or_default();
         (name, issues)
+    }
+
+    /// Extracts `(http_status, name, details)` from a PayPal API error body so
+    /// probes match specific refusals/conflicts and reject unrelated 4xx errors
+    /// such as HTTP 429 rate limits.
+    pub fn error_details(&self) -> (Option<u16>, Option<String>, Vec<PaypalErrorDetail>) {
+        let Self::Api { status, body } = self else {
+            return (None, None, Vec::new());
+        };
+        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(body) else {
+            return (Some(*status), None, Vec::new());
+        };
+        let name = parsed
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        let details = parsed
+            .get("details")
+            .and_then(serde_json::Value::as_array)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .map(|detail| PaypalErrorDetail {
+                        issue: detail
+                            .get("issue")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned),
+                        field: detail
+                            .get("field")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        (Some(*status), name, details)
     }
 }
 
@@ -167,11 +209,17 @@ pub struct Order {
     /// `PAYER_ACTION_REQUIRED`. `COMPLETED` alone is not payment — the
     /// capture object's own status must also be `COMPLETED`.
     pub status: Option<String>,
+    /// `ORDER_COMPLETE_ON_PAYMENT_APPROVAL` | `NO_INSTRUCTION` (claim E8).
+    #[serde(default)]
+    pub processing_instruction: Option<String>,
     /// RFC 3339 creation time. A `PayPal-Request-Id` replay is assumed to
     /// return the original order with its original value; that has not yet
     /// been confirmed against the PayPal sandbox.
     #[serde(default)]
     pub create_time: Option<String>,
+    /// RFC 3339 last update time (updated by PayPal when the buyer approves).
+    #[serde(default)]
+    pub update_time: Option<String>,
     #[serde(default)]
     pub links: Vec<Link>,
     #[serde(default)]
@@ -182,6 +230,13 @@ impl Order {
     pub fn created_at_unix(&self) -> Option<i64> {
         let create_time = self.create_time.as_deref()?;
         OffsetDateTime::parse(create_time, &time::format_description::well_known::Rfc3339)
+            .ok()
+            .map(OffsetDateTime::unix_timestamp)
+    }
+
+    pub fn updated_at_unix(&self) -> Option<i64> {
+        let update_time = self.update_time.as_deref()?;
+        OffsetDateTime::parse(update_time, &time::format_description::well_known::Rfc3339)
             .ok()
             .map(OffsetDateTime::unix_timestamp)
     }

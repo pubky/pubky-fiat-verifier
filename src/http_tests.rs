@@ -174,6 +174,7 @@ impl CriterionSource for StaticCriteria {
 
 #[derive(Clone, Debug)]
 pub(crate) enum StripeExpireScript {
+    Pass,
     Error(u16, Value),
     /// Expires the session on Stripe first, then returns an error (lost response).
     ExpireThenError(u16, Value),
@@ -181,6 +182,7 @@ pub(crate) enum StripeExpireScript {
 
 #[derive(Clone, Debug)]
 pub(crate) enum StripeCreateScript {
+    Pass,
     /// Saves a 500 keyed by Idempotency-Key so retries with the same key replay 500.
     Saved500,
     /// Returns a one-shot HTTP error without saving.
@@ -230,6 +232,8 @@ pub(crate) struct MockStripe {
     pub(crate) omit_payment_method_types: Arc<Mutex<bool>>,
     /// When set, `POST /v1/payment_intents/:id/cancel` succeeds instead of refusing with 400 (for E2 Fail tests).
     pub(crate) allow_pi_cancel: Arc<Mutex<bool>>,
+    /// One-shot scripted error for `POST /v1/payment_intents/:id/cancel` (e.g. HTTP 429 / 401).
+    pub(crate) cancel_pi_error: Arc<Mutex<Option<(u16, Value)>>>,
 }
 
 impl MockStripe {
@@ -354,6 +358,7 @@ async fn mock_create_session(
     }
     if let Some(script) = mock.create_scripts.lock().unwrap().pop_front() {
         match script {
+            StripeCreateScript::Pass => {}
             StripeCreateScript::Saved500 => {
                 mock.saved_500_keys.lock().unwrap().insert(idempotency);
                 return (
@@ -440,6 +445,7 @@ async fn mock_expire_session(
     mock.expire_calls.lock().unwrap().push(id.clone());
     if let Some(script) = mock.expire_scripts.lock().unwrap().pop_front() {
         match script {
+            StripeExpireScript::Pass => {}
             StripeExpireScript::Error(status, body) => {
                 return (
                     axum::http::StatusCode::from_u16(status).unwrap(),
@@ -566,6 +572,13 @@ async fn mock_cancel_payment_intent(
         )
             .into_response();
     }
+    if let Some((status, err_body)) = mock.cancel_pi_error.lock().unwrap().take() {
+        return (
+            axum::http::StatusCode::from_u16(status).unwrap(),
+            Json(err_body),
+        )
+            .into_response();
+    }
     if *mock.allow_pi_cancel.lock().unwrap() {
         return Json(json!({
             "id": id,
@@ -687,6 +700,8 @@ pub(crate) struct MockPaypal {
     pub(crate) capture_scripts: Arc<Mutex<VecDeque<PaypalCaptureScript>>>,
     /// Scripted create-order error (FIFO).
     pub(crate) create_errors: Arc<Mutex<VecDeque<(u16, Value)>>>,
+    /// Scripted create-order error keyed by 1-indexed `create_calls` number.
+    pub(crate) create_error_on_call: Arc<Mutex<HashMap<usize, (u16, Value)>>>,
     pub(crate) counter: Arc<Mutex<u32>>,
     /// Incremented when a create-order call ARRIVES (before any gate).
     pub(crate) create_calls: Arc<std::sync::atomic::AtomicUsize>,
@@ -878,8 +893,10 @@ async fn mock_paypal_create_order(
     headers: HeaderMap,
     body: Bytes,
 ) -> axum::response::Response {
-    mock.create_calls
-        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let call_num = mock
+        .create_calls
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        + 1;
     let request_id = headers
         .get("paypal-request-id")
         .and_then(|value| value.to_str().ok())
@@ -896,6 +913,13 @@ async fn mock_paypal_create_order(
         if let Some(gate) = gate {
             let _ = gate.await;
         }
+    }
+    if let Some((status, err_body)) = mock.create_error_on_call.lock().unwrap().remove(&call_num) {
+        return (
+            axum::http::StatusCode::from_u16(status).unwrap(),
+            Json(err_body),
+        )
+            .into_response();
     }
     if let Some((status, err_body)) = mock.create_errors.lock().unwrap().pop_front() {
         return (

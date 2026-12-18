@@ -627,9 +627,9 @@ mod tests {
             )
             .await
             .unwrap());
-        // Atomic lease-checked release with reset_definitive_outcome = true
-        // (e.g. Step 2 reread observed PAYER_ACTION_REQUIRED) clears the refusal
-        // in the same release transaction so the next Poll claims attempt = 2.
+        // Release WITHOUT atomic reset: Poll remains blocked until a later poll
+        // observes PAYER_ACTION_REQUIRED/CREATED via mark_session_seen below the
+        // attempt limit (covers store_postgres.rs mark_session_seen reset).
         assert!(store
             .end_capture_attempt(
                 CREATOR,
@@ -637,11 +637,35 @@ mod tests {
                 "pp_c1",
                 &claim2.lease_token,
                 true,
-                true,
+                false,
                 now + Duration::from_secs(5),
             )
             .await
             .unwrap());
+        assert!(store
+            .claim_capture(
+                CREATOR,
+                "B_CAP",
+                "pp_c1",
+                now + Duration::from_secs(6),
+                lease,
+                PAYPAL_APPROVAL_WINDOW,
+                CaptureTrigger::Poll,
+            )
+            .await
+            .unwrap()
+            .is_none());
+        store
+            .mark_session_seen(
+                "paypal",
+                "pp_c1",
+                SessionObservation {
+                    reset_definitive_outcome: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
         let claim3 = store
             .claim_capture(
                 CREATOR,
@@ -654,7 +678,7 @@ mod tests {
             )
             .await
             .unwrap()
-            .expect("third claim succeeds after atomic reset_definitive_outcome on release");
+            .expect("third claim succeeds after below-limit later-poll mark_session_seen reset");
         assert_eq!(claim3.capture_attempt, 2);
         let refused_at_3 = now + Duration::from_secs(7);
         assert!(store
@@ -735,7 +759,9 @@ mod tests {
             .unwrap()
             .is_none());
 
-        // Hydrated `session_capture_attempt` reflects attempts on the current session (pp_c2).
+        // Hydrated `session_capture_attempt` AND below-limit atomic release reset
+        // on `pp_c2`: releasing with `reset_definitive_outcome = true` clears the
+        // definitive outcome atomically so the next Poll claims attempt = 1.
         let c2_claim = store
             .claim_capture(
                 CREATOR,
@@ -768,13 +794,39 @@ mod tests {
                 "pp_c2",
                 &c2_claim.lease_token,
                 true,
-                false,
+                true,
                 now + Duration::from_secs(9),
             )
             .await
             .unwrap());
         let corr_after_c2 = store.get(CREATOR, "B_CAP").await.unwrap().unwrap();
         assert_eq!(corr_after_c2.session_capture_attempt, Some(1));
+        let c2_claim2 = store
+            .claim_capture(
+                CREATOR,
+                "B_CAP",
+                "pp_c2",
+                now + Duration::from_secs(10),
+                lease,
+                PAYPAL_APPROVAL_WINDOW,
+                CaptureTrigger::Poll,
+            )
+            .await
+            .unwrap()
+            .expect("pp_c2 Poll succeeds immediately after below-limit atomic release reset");
+        assert_eq!(c2_claim2.capture_attempt, 1);
+        assert!(store
+            .end_capture_attempt(
+                CREATOR,
+                "B_CAP",
+                "pp_c2",
+                &c2_claim2.lease_token,
+                true,
+                false,
+                now + Duration::from_secs(10),
+            )
+            .await
+            .unwrap());
 
         // Closed and unresolved orders cannot be claimed.
         assert!(store

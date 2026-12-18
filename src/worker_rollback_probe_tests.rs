@@ -783,13 +783,19 @@ async fn claim_probes_pass_against_mock_stripe_and_mock_paypal() {
     // - retention_* pre-seeded 6 h old capture replay (E16 6 h retention check)
     // - expired_order_id (E7 = 404)
     let now = harness.clock.now();
+    let instructed_updated_at = (now
+        - time::Duration::seconds(CAPTURE_READ_SETTLE.as_secs() as i64 + 60))
+    .format(&time::format_description::well_known::Rfc3339)
+    .unwrap();
     harness.paypal_mock.orders.lock().unwrap().insert(
         "pp_probe_instructed_approved".into(),
         json!({
             "id": "pp_probe_instructed_approved",
             "status": "APPROVED",
             "intent": "CAPTURE",
-            "processing_instruction": "NO_INSTRUCTION",
+            "processing_instruction": "ORDER_COMPLETE_ON_PAYMENT_APPROVAL",
+            "create_time": instructed_updated_at,
+            "update_time": instructed_updated_at,
             "purchase_units": [{
                 "custom_id": "probe_instructed_approved",
                 "amount": {"currency_code": "USD", "value": "19.99"}
@@ -832,31 +838,32 @@ async fn claim_probes_pass_against_mock_stripe_and_mock_paypal() {
             }]
         }),
     );
+    let retention_order = json!({
+        "id": "pp_probe_retention",
+        "status": "COMPLETED",
+        "intent": "CAPTURE",
+        "purchase_units": [{
+            "custom_id": "probe_retention",
+            "amount": {"currency_code": "USD", "value": "19.99"},
+            "payments": {"captures": [{
+                "id": "ppcap_probe_retention",
+                "status": "COMPLETED",
+                "amount": {"currency_code": "USD", "value": "19.99"}
+            }]}
+        }]
+    });
+    harness
+        .paypal_mock
+        .orders
+        .lock()
+        .unwrap()
+        .insert("pp_probe_retention".into(), retention_order.clone());
     harness
         .paypal_mock
         .capture_idempotency
         .lock()
         .unwrap()
-        .insert(
-            "probe-e16-retention-req".into(),
-            (
-                200,
-                json!({
-                    "id": "pp_probe_retention",
-                    "status": "COMPLETED",
-                    "intent": "CAPTURE",
-                    "purchase_units": [{
-                        "custom_id": "probe_retention",
-                        "amount": {"currency_code": "USD", "value": "19.99"},
-                        "payments": {"captures": [{
-                            "id": "ppcap_probe_retention",
-                            "status": "COMPLETED",
-                            "amount": {"currency_code": "USD", "value": "19.99"}
-                        }]}
-                    }]
-                }),
-            ),
-        );
+        .insert("probe-e16-retention-req".into(), (200, retention_order));
 
     let paypal_outcomes = run_paypal_probes(
         harness.processors.paypal.as_deref().unwrap(),
@@ -864,6 +871,7 @@ async fn claim_probes_pass_against_mock_stripe_and_mock_paypal() {
         &PaypalProbeOptions {
             approved_order_id: Some("pp_probe_approved".into()),
             approved_instructed_order_id: Some("pp_probe_instructed_approved".into()),
+            approved_instructed_at: None,
             expired_order_id: Some("pp_probe_expired_404".into()),
             completed_order_id: Some("pp_probe_completed".into()),
             order_ttl_seconds: Some(DEFAULT_PAYPAL_ORDER_TTL_SECONDS),
@@ -1177,7 +1185,16 @@ async fn claim_probes_strictly_skip_unmet_preconditions_and_fail_processor_error
             .create_errors
             .lock()
             .unwrap()
-            .push_back((422, json!({"name": "UNPROCESSABLE_ENTITY"})));
+            .push_back((
+                422,
+                json!({
+                    "name": "UNPROCESSABLE_ENTITY",
+                    "details": [{
+                        "field": "/processing_instruction",
+                        "issue": "INVALID_PARAMETER_VALUE"
+                    }]
+                }),
+            ));
         let out_create_422 = run_paypal_probes(
             harness3.processors.paypal.as_deref().unwrap(),
             "e8-create-422",
@@ -1307,6 +1324,23 @@ async fn claim_probes_strictly_skip_unmet_preconditions_and_fail_processor_error
                 }]
             }),
         );
+        harness_mismatch.paypal_mock.orders.lock().unwrap().insert(
+            "pp_mm_ret".into(),
+            json!({
+                "id": "pp_mm_ret",
+                "status": "COMPLETED",
+                "intent": "CAPTURE",
+                "purchase_units": [{
+                    "custom_id": "mm_ret",
+                    "amount": {"currency_code": "USD", "value": "19.99"},
+                    "payments": {"captures": [{
+                        "id": "ppcap_EXPECTED",
+                        "status": "COMPLETED",
+                        "amount": {"currency_code": "USD", "value": "19.99"}
+                    }]}
+                }]
+            }),
+        );
         harness_mismatch
             .paypal_mock
             .capture_idempotency
@@ -1348,6 +1382,621 @@ async fn claim_probes_strictly_skip_unmet_preconditions_and_fail_processor_error
         .await;
         assert_eq!(find(&out_mm, "E16").status, ProbeStatus::Failed);
     }
+}
+
+#[tokio::test]
+async fn claim_probes_reject_http_429_and_unrelated_4xx_errors() {
+    use crate::http_tests::{StripeCreateScript, StripeExpireScript};
+    use crate::probes::{
+        run_paypal_probes, run_stripe_probes, PaypalProbeOptions, ProbeOutcome, ProbeStatus,
+        StripeProbeOptions,
+    };
+
+    let find = |outcomes: &[ProbeOutcome], claim: &str| -> ProbeOutcome {
+        outcomes
+            .iter()
+            .find(|o| o.claim == claim)
+            .unwrap_or_else(|| panic!("missing outcome for {claim}: {outcomes:?}"))
+            .clone()
+    };
+
+    let stripe_429 = json!({"error": {"type": "rate_limit_error", "message": "Too many requests"}});
+    let stripe_401 =
+        json!({"error": {"type": "authentication_error", "message": "Invalid API key"}});
+    let stripe_403 =
+        json!({"error": {"type": "invalid_request_error", "code": "permission_denied"}});
+    let paypal_429 = json!({"name": "RATE_LIMIT_REACHED", "message": "Too many requests"});
+    let paypal_401 = json!({"name": "AUTHENTICATION_FAILURE"});
+    let paypal_403 = json!({"name": "NOT_AUTHORIZED"});
+
+    let seed_complete = |h: &crate::http_tests::Harness| {
+        let exp = h.clock.now().unix_timestamp() + 3600;
+        h.stripe_mock.sessions.lock().unwrap().insert(
+            "cs_complete_429".into(),
+            json!({
+                "id": "cs_complete_429",
+                "status": "complete",
+                "payment_status": "paid",
+                "payment_intent": "pi_complete_429",
+                "amount_total": 1999,
+                "currency": "usd",
+                "expires_at": exp,
+            }),
+        );
+    };
+
+    // 1. Stripe E1: HTTP 429 on repeat expire (call #2) must Fail E1.
+    {
+        let h = dual_harness(NO_AUTO_CAPTURE).await;
+        seed_complete(&h);
+        {
+            let mut scripts = h.stripe_mock.expire_scripts.lock().unwrap();
+            scripts.push_back(StripeExpireScript::Pass); // #1 open -> expired
+            scripts.push_back(StripeExpireScript::Error(429, stripe_429.clone()));
+            // #2 repeat expire
+        }
+        let out = run_stripe_probes(
+            h.processors.stripe.as_deref().unwrap(),
+            "e1-repeat-429",
+            &StripeProbeOptions {
+                complete_session_id: Some("cs_complete_429".into()),
+                failed_async_session_id: None,
+            },
+        )
+        .await;
+        assert_eq!(find(&out, "E1").status, ProbeStatus::Failed);
+    }
+
+    // 2. Stripe E1: HTTP 429 and 401 on complete-session expire (call #3) must Fail E1.
+    for (status, body) in [(429, stripe_429.clone()), (401, stripe_401.clone())] {
+        let h = dual_harness(NO_AUTO_CAPTURE).await;
+        seed_complete(&h);
+        {
+            let mut scripts = h.stripe_mock.expire_scripts.lock().unwrap();
+            scripts.push_back(StripeExpireScript::Pass); // #1 open -> expired
+            scripts.push_back(StripeExpireScript::Pass); // #2 repeat expire (400 invalid_request_error)
+            scripts.push_back(StripeExpireScript::Error(status, body)); // #3 complete session expire
+        }
+        let out = run_stripe_probes(
+            h.processors.stripe.as_deref().unwrap(),
+            "e1-complete-err",
+            &StripeProbeOptions {
+                complete_session_id: Some("cs_complete_429".into()),
+                failed_async_session_id: None,
+            },
+        )
+        .await;
+        assert_eq!(
+            find(&out, "E1").status,
+            ProbeStatus::Failed,
+            "E1 must Fail on HTTP {status} for complete-session expire"
+        );
+    }
+
+    // 3. Stripe E2: HTTP 429 and 403 on PaymentIntent cancel must Fail E2.
+    for (status, body) in [(429, stripe_429.clone()), (403, stripe_403.clone())] {
+        let h = dual_harness(NO_AUTO_CAPTURE).await;
+        seed_complete(&h);
+        *h.stripe_mock.cancel_pi_error.lock().unwrap() = Some((status, body));
+        let out = run_stripe_probes(
+            h.processors.stripe.as_deref().unwrap(),
+            "e2-cancel-err",
+            &StripeProbeOptions {
+                complete_session_id: Some("cs_complete_429".into()),
+                failed_async_session_id: None,
+            },
+        )
+        .await;
+        assert_eq!(
+            find(&out, "E2").status,
+            ProbeStatus::Failed,
+            "E2 must Fail on HTTP {status} for PI cancel"
+        );
+    }
+
+    // 4. Stripe E9: HTTP 429 on mismatch (call #4) must Fail E9.
+    {
+        let h = dual_harness(NO_AUTO_CAPTURE).await;
+        {
+            let mut scripts = h.stripe_mock.create_scripts.lock().unwrap();
+            scripts.push_back(StripeCreateScript::Pass); // #1 E1/E4
+            scripts.push_back(StripeCreateScript::Pass); // #2 E9 seq 1
+            scripts.push_back(StripeCreateScript::Pass); // #3 E9 seq 2
+            scripts.push_back(StripeCreateScript::Error(429, stripe_429.clone()));
+            // #4 E9 mismatch
+        }
+        let out = run_stripe_probes(
+            h.processors.stripe.as_deref().unwrap(),
+            "e9-mismatch-429",
+            &StripeProbeOptions::default(),
+        )
+        .await;
+        assert_eq!(find(&out, "E9").status, ProbeStatus::Failed);
+    }
+
+    // 5. Stripe E9: HTTP 429 and 401 on concurrent replay (call #6) must Fail E9,
+    //    whereas genuine 409 idempotency_error conflict Passes E9.
+    for (status, body, expected) in [
+        (429, stripe_429.clone(), ProbeStatus::Failed),
+        (401, stripe_401.clone(), ProbeStatus::Failed),
+        (
+            409,
+            json!({"error": {"type": "idempotency_error", "code": "lock_timeout"}}),
+            ProbeStatus::Passed,
+        ),
+    ] {
+        let h = dual_harness(NO_AUTO_CAPTURE).await;
+        {
+            let mut scripts = h.stripe_mock.create_scripts.lock().unwrap();
+            scripts.push_back(StripeCreateScript::Pass); // #1 E1/E4
+            scripts.push_back(StripeCreateScript::Pass); // #2 E9 seq 1
+            scripts.push_back(StripeCreateScript::Pass); // #3 E9 seq 2
+            scripts.push_back(StripeCreateScript::Pass); // #4 E9 mismatch (400 idempotency_error)
+            scripts.push_back(StripeCreateScript::Pass); // #5 E9 concurrent 1
+            scripts.push_back(StripeCreateScript::Error(status, body)); // #6 E9 concurrent 2
+        }
+        let out = run_stripe_probes(
+            h.processors.stripe.as_deref().unwrap(),
+            "e9-conc-stripe",
+            &StripeProbeOptions::default(),
+        )
+        .await;
+        assert_eq!(
+            find(&out, "E9").status,
+            expected,
+            "Stripe E9 concurrent HTTP {status}: {:?}",
+            find(&out, "E9")
+        );
+    }
+
+    // 6. PayPal E8: HTTP 429, 401, 403, and unrelated 422 on instructed create must Fail E8.
+    for (status, body) in [
+        (429, paypal_429.clone()),
+        (401, paypal_401.clone()),
+        (403, paypal_403.clone()),
+        (
+            422,
+            json!({
+                "name": "UNPROCESSABLE_ENTITY",
+                "details": [{"issue": "CURRENCY_NOT_SUPPORTED"}]
+            }),
+        ),
+    ] {
+        let h = dual_harness(NO_AUTO_CAPTURE).await;
+        h.paypal_mock
+            .create_error_on_call
+            .lock()
+            .unwrap()
+            .insert(1, (status, body));
+        let out = run_paypal_probes(
+            h.processors.paypal.as_deref().unwrap(),
+            "e8-paypal-err",
+            &PaypalProbeOptions::default(),
+        )
+        .await;
+        assert_eq!(
+            find(&out, "E8").status,
+            ProbeStatus::Failed,
+            "PayPal E8 must Fail on HTTP {status}: {:?}",
+            find(&out, "E8")
+        );
+    }
+
+    // 7. PayPal E9: HTTP 429 and 401 on concurrent replay (call #6) must Fail E9,
+    //    whereas genuine 409 PREVIOUS_REQUEST_IN_PROGRESS conflict Passes E9.
+    for (status, body, expected) in [
+        (429, paypal_429, ProbeStatus::Failed),
+        (401, paypal_401, ProbeStatus::Failed),
+        (
+            409,
+            json!({
+                "name": "CONFLICT",
+                "details": [{"issue": "PREVIOUS_REQUEST_IN_PROGRESS"}]
+            }),
+            ProbeStatus::Passed,
+        ),
+    ] {
+        let h = dual_harness(NO_AUTO_CAPTURE).await;
+        // Call order: #1 E8 with, #2 E8 without, #3 E9 seq 1, #4 E9 seq 2, #5/#6 E9 concurrent.
+        h.paypal_mock
+            .create_error_on_call
+            .lock()
+            .unwrap()
+            .insert(6, (status, body));
+        let out = run_paypal_probes(
+            h.processors.paypal.as_deref().unwrap(),
+            "e9-conc-paypal",
+            &PaypalProbeOptions::default(),
+        )
+        .await;
+        assert_eq!(
+            find(&out, "E9").status,
+            expected,
+            "PayPal E9 concurrent HTTP {status}: {:?}",
+            find(&out, "E9")
+        );
+    }
+}
+
+#[tokio::test]
+async fn claim_probes_e8_requires_instruction_and_settle_window() {
+    use crate::probes::{run_paypal_probes, PaypalProbeOptions, ProbeOutcome, ProbeStatus};
+
+    let find = |outcomes: &[ProbeOutcome], claim: &str| -> ProbeOutcome {
+        outcomes
+            .iter()
+            .find(|o| o.claim == claim)
+            .unwrap_or_else(|| panic!("missing outcome for {claim}: {outcomes:?}"))
+            .clone()
+    };
+
+    let harness = dual_harness(NO_AUTO_CAPTURE).await;
+    let now = harness.clock.now();
+    let old_ts = (now - time::Duration::seconds(CAPTURE_READ_SETTLE.as_secs() as i64 + 30))
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let fresh_ts = (now - time::Duration::seconds(120))
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+
+    // 1. Order marked NO_INSTRUCTION (even past CAPTURE_READ_SETTLE) -> Skipped.
+    harness.paypal_mock.orders.lock().unwrap().insert(
+        "pp_e8_no_instr".into(),
+        json!({
+            "id": "pp_e8_no_instr",
+            "status": "APPROVED",
+            "intent": "CAPTURE",
+            "processing_instruction": "NO_INSTRUCTION",
+            "create_time": old_ts,
+            "update_time": old_ts,
+            "purchase_units": [{
+                "custom_id": "e8_no_instr",
+                "amount": {"currency_code": "USD", "value": "19.99"}
+            }]
+        }),
+    );
+    let out_no_instr = run_paypal_probes(
+        harness.processors.paypal.as_deref().unwrap(),
+        "e8-no-instr",
+        &PaypalProbeOptions {
+            approved_instructed_order_id: Some("pp_e8_no_instr".into()),
+            now: Some(now),
+            ..PaypalProbeOptions::default()
+        },
+    )
+    .await;
+    assert_eq!(find(&out_no_instr, "E8").status, ProbeStatus::Skipped);
+
+    // 2. ORDER_COMPLETE_ON_PAYMENT_APPROVAL + APPROVED + 0 captures inside
+    //    CAPTURE_READ_SETTLE observation window -> Skipped (inconclusive while capture may lag).
+    harness.paypal_mock.orders.lock().unwrap().insert(
+        "pp_e8_lagging".into(),
+        json!({
+            "id": "pp_e8_lagging",
+            "status": "APPROVED",
+            "intent": "CAPTURE",
+            "processing_instruction": "ORDER_COMPLETE_ON_PAYMENT_APPROVAL",
+            "create_time": fresh_ts,
+            "update_time": fresh_ts,
+            "purchase_units": [{
+                "custom_id": "e8_lagging",
+                "amount": {"currency_code": "USD", "value": "19.99"}
+            }]
+        }),
+    );
+    let out_early = run_paypal_probes(
+        harness.processors.paypal.as_deref().unwrap(),
+        "e8-early",
+        &PaypalProbeOptions {
+            approved_instructed_order_id: Some("pp_e8_lagging".into()),
+            now: Some(now),
+            ..PaypalProbeOptions::default()
+        },
+    )
+    .await;
+    assert_eq!(find(&out_early, "E8").status, ProbeStatus::Skipped);
+
+    // 2b. Old create_time WITHOUT update_time or approved_instructed_at -> still Skipped.
+    harness.paypal_mock.orders.lock().unwrap().insert(
+        "pp_e8_no_update_time".into(),
+        json!({
+            "id": "pp_e8_no_update_time",
+            "status": "APPROVED",
+            "intent": "CAPTURE",
+            "processing_instruction": "ORDER_COMPLETE_ON_PAYMENT_APPROVAL",
+            "create_time": old_ts,
+            "purchase_units": [{
+                "custom_id": "e8_no_update_time",
+                "amount": {"currency_code": "USD", "value": "19.99"}
+            }]
+        }),
+    );
+    let out_no_ut = run_paypal_probes(
+        harness.processors.paypal.as_deref().unwrap(),
+        "e8-no-ut",
+        &PaypalProbeOptions {
+            approved_instructed_order_id: Some("pp_e8_no_update_time".into()),
+            now: Some(now),
+            ..PaypalProbeOptions::default()
+        },
+    )
+    .await;
+    assert_eq!(find(&out_no_ut, "E8").status, ProbeStatus::Skipped);
+
+    // 3. Same order once CAPTURE_READ_SETTLE has elapsed with still 0 captures -> Passed (false).
+    let later = now + time::Duration::seconds(CAPTURE_READ_SETTLE.as_secs() as i64);
+    let out_settled = run_paypal_probes(
+        harness.processors.paypal.as_deref().unwrap(),
+        "e8-settled",
+        &PaypalProbeOptions {
+            approved_instructed_order_id: Some("pp_e8_lagging".into()),
+            now: Some(later),
+            ..PaypalProbeOptions::default()
+        },
+    )
+    .await;
+    let e8_false = find(&out_settled, "E8");
+    assert_eq!(e8_false.status, ProbeStatus::Passed);
+    assert!(
+        e8_false.detail.contains("paypal_auto_capture=false"),
+        "{}",
+        e8_false.detail
+    );
+
+    // 4. Same instructed order showing COMPLETED + capture (even immediately) -> Passed (true).
+    harness.paypal_mock.orders.lock().unwrap().insert(
+        "pp_e8_autocap".into(),
+        json!({
+            "id": "pp_e8_autocap",
+            "status": "COMPLETED",
+            "intent": "CAPTURE",
+            "processing_instruction": "ORDER_COMPLETE_ON_PAYMENT_APPROVAL",
+            "create_time": fresh_ts,
+            "update_time": fresh_ts,
+            "purchase_units": [{
+                "custom_id": "e8_autocap",
+                "amount": {"currency_code": "USD", "value": "19.99"},
+                "payments": {"captures": [{
+                    "id": "ppcap_e8_auto",
+                    "status": "COMPLETED",
+                    "amount": {"currency_code": "USD", "value": "19.99"}
+                }]}
+            }]
+        }),
+    );
+    let out_true = run_paypal_probes(
+        harness.processors.paypal.as_deref().unwrap(),
+        "e8-autocap",
+        &PaypalProbeOptions {
+            approved_instructed_order_id: Some("pp_e8_autocap".into()),
+            now: Some(now),
+            ..PaypalProbeOptions::default()
+        },
+    )
+    .await;
+    let e8_true = find(&out_true, "E8");
+    assert_eq!(e8_true.status, ProbeStatus::Passed);
+    assert!(
+        e8_true.detail.contains("paypal_auto_capture=true"),
+        "{}",
+        e8_true.detail
+    );
+}
+
+#[tokio::test]
+async fn claim_probes_e14_honors_env_ttl_and_validates_allowed_durations() {
+    use crate::probes::{
+        resolve_paypal_order_ttl_seconds, run_paypal_probes_with_env_ttl,
+        validate_paypal_order_ttl_seconds, PaypalProbeOptions, ProbeOutcome, ProbeStatus,
+    };
+
+    // Validation rejects 0, u64::MAX, and non-allowed durations; accepts 3/24/48/72 h.
+    assert!(validate_paypal_order_ttl_seconds(0).is_err());
+    assert!(validate_paypal_order_ttl_seconds(u64::MAX).is_err());
+    assert!(validate_paypal_order_ttl_seconds(3600).is_err());
+    assert_eq!(validate_paypal_order_ttl_seconds(10_800), Ok(10_800));
+    assert_eq!(validate_paypal_order_ttl_seconds(86_400), Ok(86_400));
+    assert_eq!(resolve_paypal_order_ttl_seconds(None, None), Ok(10_800));
+    assert_eq!(
+        resolve_paypal_order_ttl_seconds(None, Some("86400")),
+        Ok(86_400)
+    );
+    assert!(resolve_paypal_order_ttl_seconds(None, Some("0")).is_err());
+    assert!(resolve_paypal_order_ttl_seconds(None, Some("18446744073709551615")).is_err());
+
+    let find = |outcomes: &[ProbeOutcome], claim: &str| -> ProbeOutcome {
+        outcomes
+            .iter()
+            .find(|o| o.claim == claim)
+            .unwrap_or_else(|| panic!("missing outcome for {claim}: {outcomes:?}"))
+            .clone()
+    };
+
+    let harness = dual_harness(NO_AUTO_CAPTURE).await;
+    let now = harness.clock.now();
+    // 7-hour-old completed order: past default 6 h window (3 h + 3 h), inside 27 h window (24 h + 3 h).
+    let seven_hours_ago = (now - time::Duration::hours(7))
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    harness.paypal_mock.orders.lock().unwrap().insert(
+        "pp_7h_completed".into(),
+        json!({
+            "id": "pp_7h_completed",
+            "status": "COMPLETED",
+            "intent": "CAPTURE",
+            "create_time": seven_hours_ago,
+            "purchase_units": [{
+                "custom_id": "7h_completed",
+                "amount": {"currency_code": "USD", "value": "19.99"},
+                "payments": {"captures": [{
+                    "id": "ppcap_7h",
+                    "status": "COMPLETED",
+                    "amount": {"currency_code": "USD", "value": "19.99"}
+                }]}
+            }]
+        }),
+    );
+
+    // With FIAT_PAYPAL_ORDER_TTL_SECONDS=86400, 7-hour-old order MUST be Skipped (matches flag).
+    let out_env_24h = run_paypal_probes_with_env_ttl(
+        harness.processors.paypal.as_deref().unwrap(),
+        "e14-env-24h",
+        &PaypalProbeOptions {
+            completed_order_id: Some("pp_7h_completed".into()),
+            now: Some(now),
+            ..PaypalProbeOptions::default()
+        },
+        Some("86400"),
+    )
+    .await;
+    assert_eq!(find(&out_env_24h, "E14").status, ProbeStatus::Skipped);
+
+    // Same order with flag --paypal-order-ttl-seconds 86400 is also Skipped.
+    let out_flag_24h = run_paypal_probes_with_env_ttl(
+        harness.processors.paypal.as_deref().unwrap(),
+        "e14-flag-24h",
+        &PaypalProbeOptions {
+            completed_order_id: Some("pp_7h_completed".into()),
+            order_ttl_seconds: Some(86_400),
+            now: Some(now),
+            ..PaypalProbeOptions::default()
+        },
+        None,
+    )
+    .await;
+    assert_eq!(find(&out_flag_24h, "E14").status, ProbeStatus::Skipped);
+
+    // With 0 or u64::MAX (via flag or env), E14 MUST Fail (never wrap or pass early).
+    for (flag, env) in [
+        (Some(0), None),
+        (Some(u64::MAX), None),
+        (None, Some("0")),
+        (None, Some("18446744073709551615")),
+    ] {
+        let out_bad = run_paypal_probes_with_env_ttl(
+            harness.processors.paypal.as_deref().unwrap(),
+            "e14-invalid-ttl",
+            &PaypalProbeOptions {
+                completed_order_id: Some("pp_7h_completed".into()),
+                order_ttl_seconds: flag,
+                now: Some(now),
+                ..PaypalProbeOptions::default()
+            },
+            env,
+        )
+        .await;
+        assert_eq!(
+            find(&out_bad, "E14").status,
+            ProbeStatus::Failed,
+            "E14 must Fail for invalid TTL flag={flag:?} env={env:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn claim_probes_e16_rejects_retention_replay_adding_second_capture() {
+    use crate::probes::{run_paypal_probes, PaypalProbeOptions, ProbeOutcome, ProbeStatus};
+
+    let find = |outcomes: &[ProbeOutcome], claim: &str| -> ProbeOutcome {
+        outcomes
+            .iter()
+            .find(|o| o.claim == claim)
+            .unwrap_or_else(|| panic!("missing outcome for {claim}: {outcomes:?}"))
+            .clone()
+    };
+
+    let harness = dual_harness(NO_AUTO_CAPTURE).await;
+    let now = harness.clock.now();
+    harness.paypal_mock.orders.lock().unwrap().insert(
+        "pp_dup_approved".into(),
+        json!({
+            "id": "pp_dup_approved",
+            "status": "APPROVED",
+            "intent": "CAPTURE",
+            "purchase_units": [{
+                "custom_id": "dup_approved",
+                "amount": {"currency_code": "USD", "value": "19.99"}
+            }]
+        }),
+    );
+    // Pre-replay retention order has 1 completed capture `ppcap_orig`.
+    harness.paypal_mock.orders.lock().unwrap().insert(
+        "pp_dup_ret".into(),
+        json!({
+            "id": "pp_dup_ret",
+            "status": "COMPLETED",
+            "intent": "CAPTURE",
+            "purchase_units": [{
+                "custom_id": "dup_ret",
+                "amount": {"currency_code": "USD", "value": "19.99"},
+                "payments": {"captures": [{
+                    "id": "ppcap_orig",
+                    "status": "COMPLETED",
+                    "amount": {"currency_code": "USD", "value": "19.99"}
+                }]}
+            }]
+        }),
+    );
+    // Retention replay returns `ppcap_orig` PLUS a second completed capture `ppcap_extra_2`.
+    harness
+        .paypal_mock
+        .capture_idempotency
+        .lock()
+        .unwrap()
+        .insert(
+            "dup-ret-req".into(),
+            (
+                200,
+                json!({
+                    "id": "pp_dup_ret",
+                    "status": "COMPLETED",
+                    "intent": "CAPTURE",
+                    "purchase_units": [{
+                        "custom_id": "dup_ret",
+                        "amount": {"currency_code": "USD", "value": "19.99"},
+                        "payments": {"captures": [
+                            {
+                                "id": "ppcap_orig",
+                                "status": "COMPLETED",
+                                "amount": {"currency_code": "USD", "value": "19.99"}
+                            },
+                            {
+                                "id": "ppcap_extra_2",
+                                "status": "COMPLETED",
+                                "amount": {"currency_code": "USD", "value": "19.99"}
+                            }
+                        ]}
+                    }]
+                }),
+            ),
+        );
+
+    let out_dup = run_paypal_probes(
+        harness.processors.paypal.as_deref().unwrap(),
+        "e16-second-capture",
+        &PaypalProbeOptions {
+            approved_order_id: Some("pp_dup_approved".into()),
+            retention_order_id: Some("pp_dup_ret".into()),
+            retention_request_id: Some("dup-ret-req".into()),
+            retention_expected_capture_id: Some("ppcap_orig".into()),
+            retention_captured_at: Some(now - time::Duration::hours(7)),
+            now: Some(now),
+            ..PaypalProbeOptions::default()
+        },
+    )
+    .await;
+    let e16 = find(&out_dup, "E16");
+    assert_eq!(
+        e16.status,
+        ProbeStatus::Failed,
+        "E16 must Fail when retention replay adds a second completed capture: {}",
+        e16.detail
+    );
+    assert!(
+        e16.detail.contains("ppcap_extra_2") || e16.detail.contains("replayed_completed=2"),
+        "{}",
+        e16.detail
+    );
 }
 
 #[tokio::test]

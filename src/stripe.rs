@@ -35,6 +35,28 @@ impl StripeError {
         matches!(self, Self::Api { status, .. } if (400..500).contains(status))
     }
 
+    /// Extracts `(http_status, error.type, error.code)` from a Stripe API error
+    /// payload so probes match specific refusals/conflicts rather than accepting
+    /// unrelated 4xx responses such as HTTP 429 rate limits.
+    pub fn error_details(&self) -> (Option<u16>, Option<String>, Option<String>) {
+        let Self::Api { status, body } = self else {
+            return (None, None, None);
+        };
+        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(body) else {
+            return (Some(*status), None, None);
+        };
+        let err_obj = parsed.get("error");
+        let err_type = err_obj
+            .and_then(|e| e.get("type"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        let err_code = err_obj
+            .and_then(|e| e.get("code"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        (Some(*status), err_type, err_code)
+    }
+
     /// 5xx or transport failure on a create call: Stripe saves and replays a
     /// 500 for the same `Idempotency-Key` for at least 24 h (claim E9), so the
     /// caller rotates the per-row mint nonce before retrying (C8). A 4xx

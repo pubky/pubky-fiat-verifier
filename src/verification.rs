@@ -622,6 +622,11 @@ async fn pull_paypal_session(
         .expires_at
         .saturating_add(ctx.paypal_approval_window.as_secs() as i64);
     let claimed_on_this = correlation.capture_claim.as_deref() == Some(order_id);
+    // Snapshot the clock BEFORE starting the PayPal order read so a read that
+    // began before `window_end` or `window_end + CAPTURE_READ_SETTLE` can never
+    // close an order (or mark it rechecked) just because DB work crossed the cutoff.
+    let read_started_at = clock.now();
+    let window_plus_settle = window_end.saturating_add(ctx.capture_read_settle.as_secs() as i64);
 
     let order = match paypal.retrieve_order(order_id).await {
         Ok(order) => order,
@@ -639,7 +644,7 @@ async fn pull_paypal_session(
                 );
                 return Pulled::Unavailable;
             }
-            let past_window = now.unix_timestamp() >= window_end;
+            let past_window = read_started_at.unix_timestamp() >= window_end;
             let lease_live = correlation.capture_lease_until.is_some_and(|u| u > now);
             if !past_window {
                 tracing::warn!(%error, order_id, "paypal order pull failed inside window");
@@ -773,9 +778,9 @@ async fn pull_paypal_session(
     };
 
     let read_now = clock.now();
-    let past_window_plus_settle = read_now.unix_timestamp()
-        >= window_end.saturating_add(ctx.capture_read_settle.as_secs() as i64);
-    let mark_rechecked = session.status == SessionStatus::Closed && past_window_plus_settle;
+    let past_window_at_read = read_started_at.unix_timestamp() >= window_end;
+    let past_window_plus_settle_at_read = read_started_at.unix_timestamp() >= window_plus_settle;
+    let mark_rechecked = session.status == SessionStatus::Closed && past_window_plus_settle_at_read;
     if let Err(error) = store
         .mark_session_seen(
             "paypal",
@@ -847,7 +852,6 @@ async fn pull_paypal_session(
         _ => (correlation.clone(), session.clone()),
     };
     let after_now = clock.now();
-    let past_window = after_now.unix_timestamp() >= window_end;
     let claimed_now = fresh_corr.capture_claim.as_deref() == Some(order_id);
     let lease_live_now = fresh_corr
         .capture_lease_until
@@ -882,11 +886,12 @@ async fn pull_paypal_session(
                 unresolved: false,
             };
         }
-        // Terminal rule (§4.6): only while `terminal_rule_enabled = true`.
+        // Terminal rule (§4.6): only while `terminal_rule_enabled = true`, and
+        // gated on `read_started_at` so a pre-cutoff read cannot release early.
         let settled_past_attempt = fresh_sess
             .capture_attempted_at
-            .is_some_and(|at| after_now >= at + ctx.capture_read_settle);
-        if ctx.gate.terminal_rule_enabled && past_window && settled_past_attempt {
+            .is_some_and(|at| read_started_at >= at + ctx.capture_read_settle);
+        if ctx.gate.terminal_rule_enabled && past_window_at_read && settled_past_attempt {
             let _ = store
                 .release_claim_outside_attempt(
                     &fresh_corr.creator,
@@ -912,17 +917,16 @@ async fn pull_paypal_session(
 
     // PayPal non-404 closing triggers (§4.1):
     let voided = order.status.as_deref() == Some("VOIDED");
-    // While PayPal auto-capture may be active (E8 unconfirmed or true), keep
-    // orders under observation until a successful read past the full approval
-    // window PLUS CAPTURE_READ_SETTLE so a late auto-capture on a superseded
-    // order cannot miss the refund queue.
-    let past_window_plus_settle_after = after_now.unix_timestamp()
-        >= window_end.saturating_add(ctx.capture_read_settle.as_secs() as i64);
-    let settled_after_window = past_window
-        && (!ctx.gate.paypal_auto_capture || past_window_plus_settle_after)
+    // Require the successful order read to have STARTED after the applicable
+    // deadline (`window_end + CAPTURE_READ_SETTLE` while PayPal auto-capture may
+    // be active, or `window_end` when disabled) so a stale pre-cutoff read whose
+    // DB work finishes after the cutoff can never close a duplicate before it
+    // enters the refund queue.
+    let settled_after_window = past_window_at_read
+        && (!ctx.gate.paypal_auto_capture || past_window_plus_settle_at_read)
         && fresh_sess
             .capture_attempted_at
-            .is_none_or(|at| after_now >= at + ctx.capture_read_settle);
+            .is_none_or(|at| read_started_at >= at + ctx.capture_read_settle);
     let paid_elsewhere = !ctx.gate.paypal_auto_capture
         && fresh_corr
             .paid_session_id
