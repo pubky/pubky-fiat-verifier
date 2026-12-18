@@ -1035,6 +1035,7 @@ fn check_prior_capture_create_times_precede_expected(
     phase: &str,
     order_id: &str,
     expected_cap_id: &str,
+    prior_capture_ids: &HashSet<String>,
     cap_times: &HashMap<String, ObservedCaptureTimes>,
     before_max_prior_ts: Option<OffsetDateTime>,
 ) -> Result<(), String> {
@@ -1043,7 +1044,7 @@ fn check_prior_capture_create_times_precede_expected(
     };
     let prior_floor = cap_times
         .iter()
-        .filter(|(id, _)| id.as_str() != expected_cap_id)
+        .filter(|(id, _)| id.as_str() != expected_cap_id && prior_capture_ids.contains(id.as_str()))
         .filter_map(|(_, t)| t.create_time)
         .chain(before_max_prior_ts)
         .max();
@@ -1077,6 +1078,89 @@ fn check_prior_capture_create_times_precede_expected(
         }
     }
     Ok(())
+}
+
+/// Checks that the newly requested immediate capture did not already exist
+/// before this probe sent `POST /capture` (allowing up to
+/// `MAX_PROCESSOR_TIMESTAMP_SKEW` for processor/local clock skew).
+///
+/// If `expected_cap_id`'s `create_time`, earliest `update_time`, or earliest
+/// active (`COMPLETED` / `PENDING`) `order.update_time` predates
+/// `capture_started_at - MAX_PROCESSOR_TIMESTAMP_SKEW`, E17's local `Instant`
+/// timer only measured a pre-existing payment (e.g. a cached idempotency replay
+/// after a stale `APPROVED` read) and cannot confirm 5-minute visibility lag.
+fn check_immediate_capture_not_predating_request(
+    phase: &str,
+    order_id: &str,
+    expected_cap_id: &str,
+    cap_times: &HashMap<String, ObservedCaptureTimes>,
+    capture_started_at: OffsetDateTime,
+) -> Result<(), String> {
+    let Some(expected) = cap_times.get(expected_cap_id) else {
+        return Ok(());
+    };
+    let min_allowed = capture_started_at - MAX_PROCESSOR_TIMESTAMP_SKEW;
+    if let Some(ct) = expected.create_time {
+        if ct < min_allowed {
+            return Err(format!(
+                "{phase} of capture {expected_cap_id} on order {order_id} had create_time ({}) predating immediate capture request start ({}) by more than {}s; cannot verify E17 visibility lag on a pre-existing payment",
+                format_rfc3339_instant(ct),
+                format_rfc3339_instant(capture_started_at),
+                MAX_PROCESSOR_TIMESTAMP_SKEW.whole_seconds(),
+            ));
+        }
+    }
+    if let Some(ut) = expected.earliest_update_time {
+        if ut < min_allowed {
+            return Err(format!(
+                "{phase} of capture {expected_cap_id} on order {order_id} had update_time ({}) predating immediate capture request start ({}) by more than {}s; cannot verify E17 visibility lag on a pre-existing payment",
+                format_rfc3339_instant(ut),
+                format_rfc3339_instant(capture_started_at),
+                MAX_PROCESSOR_TIMESTAMP_SKEW.whole_seconds(),
+            ));
+        }
+    }
+    if let Some(order_ut) = expected.earliest_active_order_ut {
+        if order_ut < min_allowed {
+            return Err(format!(
+                "{phase} of order {order_id} had active capture order update_time ({}) for capture {expected_cap_id} predating immediate capture request start ({}) by more than {}s; cannot verify E17 visibility lag on a pre-existing payment",
+                format_rfc3339_instant(order_ut),
+                format_rfc3339_instant(capture_started_at),
+                MAX_PROCESSOR_TIMESTAMP_SKEW.whole_seconds(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Revises an already-recorded `E17` outcome to `Failed` when a later read
+/// (`replayed`, `after_imm`, or shared `E14`) invalidates the timing of the
+/// immediate capture used for E17's lag measurement. Replaces any prior
+/// `Passed` detail so no stale `observed_lag_ms` pass text survives.
+fn invalidate_e17_timing(outcomes: &mut [ProbeOutcome], violations: &[String]) {
+    if violations.is_empty() {
+        return;
+    }
+    if let Some(e17) = outcomes
+        .iter_mut()
+        .find(|o| o.claim == "E17" && o.processor == ProbeProcessor::Paypal)
+    {
+        for violation in violations {
+            if e17.status == ProbeStatus::Failed {
+                let duplicate_predate = violation
+                    .contains("predating immediate capture request start")
+                    && e17
+                        .detail
+                        .contains("predating immediate capture request start");
+                if !duplicate_predate && !e17.detail.contains(violation.as_str()) {
+                    e17.detail.push_str(&format!("; {violation}"));
+                }
+            } else {
+                e17.status = ProbeStatus::Failed;
+                e17.detail = violation.clone();
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1522,9 +1606,80 @@ fn record_all_order_capture_timestamps(
     Ok(())
 }
 
+struct E17ObservedOrder {
+    order_id: String,
+    expected_cap_id: String,
+    prior_capture_ids: HashSet<String>,
+    cap_times: HashMap<String, ObservedCaptureTimes>,
+    latest_pending_order_ut: Option<OffsetDateTime>,
+    latest_pending_cap_ut: Option<OffsetDateTime>,
+    before_max_prior_ts: Option<OffsetDateTime>,
+    capture_started_at: OffsetDateTime,
+}
+
+/// Validates payment-timing invariants of the immediate E17 capture when a
+/// later shared E14 read returns the same order ID, even if E16 failed on an
+/// unrelated replay error. Unrelated E16 replay/retention/capture-set errors
+/// stay confined to E16; only timestamp/freshness violations invalidate E17.
+fn check_shared_order_timing_against_e17(
+    obs: &E17ObservedOrder,
+    read: &Result<PaypalOrder, PaypalError>,
+    e14_pure_ts_err: Option<&str>,
+    known_order_ct: Option<OffsetDateTime>,
+    now: OffsetDateTime,
+) -> Result<(), String> {
+    let Ok(order) = read else {
+        return Ok(());
+    };
+    if order.id != obs.order_id {
+        return Ok(());
+    }
+    if let Some(ts_err) = e14_pure_ts_err {
+        return Err(format!(
+            "later E14 read of shared order {} had conflicting timestamps: {ts_err}",
+            obs.order_id
+        ));
+    }
+    let mut cap_times = obs.cap_times.clone();
+    record_all_order_capture_timestamps(
+        &mut cap_times,
+        "later E14 read",
+        &obs.order_id,
+        order,
+        known_order_ct,
+        CaptureUpdateTimeMonotonicity::Enforce,
+        now,
+    )?;
+    check_pending_to_completed_timestamps(
+        "later E14 read",
+        &obs.order_id,
+        &obs.expected_cap_id,
+        order,
+        obs.latest_pending_order_ut,
+        obs.latest_pending_cap_ut,
+    )?;
+    check_prior_capture_create_times_precede_expected(
+        "later E14 read",
+        &obs.order_id,
+        &obs.expected_cap_id,
+        &obs.prior_capture_ids,
+        &cap_times,
+        obs.before_max_prior_ts,
+    )?;
+    check_immediate_capture_not_predating_request(
+        "later E14 read",
+        &obs.order_id,
+        &obs.expected_cap_id,
+        &cap_times,
+        obs.capture_started_at,
+    )?;
+    Ok(())
+}
+
 struct E16ObservedOrder {
     order_id: String,
     expected_cap_id: String,
+    prior_capture_ids: HashSet<String>,
     snapshot: CaptureSnapshot,
     cap_times: HashMap<String, ObservedCaptureTimes>,
     is_retention: bool,
@@ -1627,6 +1782,7 @@ fn check_shared_order_against_e16(
             "later E14 read",
             &obs.order_id,
             &obs.expected_cap_id,
+            &obs.prior_capture_ids,
             &cap_times,
             obs.before_max_prior_ts,
         )?;
@@ -3312,6 +3468,7 @@ async fn run_paypal_probes_with_env_ttl_result(
         HashMap::new();
     let mut e8_observed_order: Option<E8ObservedOrder> = None;
     let mut e16_observed_orders: Vec<E16ObservedOrder> = Vec::new();
+    let mut e17_observed_order: Option<E17ObservedOrder> = None;
 
     // E8 (FV-3 gate step 1): create WITH and WITHOUT processing_instruction.
     // Creating an instructed order alone does not observe post-approval behavior:
@@ -3768,6 +3925,7 @@ async fn run_paypal_probes_with_env_ttl_result(
             let mut stale_poll_order_ut = before_order_ut;
             let mut stale_poll_cap_uts = before_cap_uts.clone();
             let req0 = format!("cap-{approved_id}-0");
+            let capture_started_at = observation_now();
             let started = Instant::now();
             match paypal.capture_order(approved_id, &req0).await {
                 Ok(captured) => {
@@ -3850,15 +4008,26 @@ async fn run_paypal_probes_with_env_ttl_result(
                                 "initial capture response of order {approved_id} returned blank capture id={expected_cap_id:?}"
                             ));
                         }
+                        let mut e17_timing_anomalies: Vec<String> = Vec::new();
                         if captured.id == approved_id {
                             if let Err(err) = check_prior_capture_create_times_precede_expected(
                                 "initial capture response",
                                 approved_id,
                                 &expected_cap_id,
+                                &prior_capture_ids,
                                 &imm_cap_times,
                                 before_max_prior_ts,
                             ) {
                                 imm_ts_anomalies.push(err);
+                            }
+                            if let Err(err) = check_immediate_capture_not_predating_request(
+                                "initial capture response",
+                                approved_id,
+                                &expected_cap_id,
+                                &imm_cap_times,
+                                capture_started_at,
+                            ) {
+                                e17_timing_anomalies.push(err);
                             }
                         }
                         let captured_expected_status = captured
@@ -3976,11 +4145,25 @@ async fn run_paypal_probes_with_env_ttl_result(
                                                         &format!("intervening read #{attempt}"),
                                                         approved_id,
                                                         &expected_cap_id,
+                                                        &prior_capture_ids,
                                                         &imm_cap_times,
                                                         before_max_prior_ts,
                                                     )
                                                 {
                                                     intervening_anomalies.push(err);
+                                                }
+                                                if e17_timing_anomalies.is_empty() {
+                                                    if let Err(err) =
+                                                        check_immediate_capture_not_predating_request(
+                                                            &format!("intervening read #{attempt}"),
+                                                            approved_id,
+                                                            &expected_cap_id,
+                                                            &imm_cap_times,
+                                                            capture_started_at,
+                                                        )
+                                                    {
+                                                        e17_timing_anomalies.push(err);
+                                                    }
                                                 }
                                                 order_capture_times.insert(
                                                     approved_id.trim().to_owned(),
@@ -4025,16 +4208,15 @@ async fn run_paypal_probes_with_env_ttl_result(
                             && saw_capture
                             && worst_lag <= Duration::from_secs(5 * 60)
                             && intervening_anomalies.is_empty()
-                            && imm_ts_anomalies.is_empty();
-                        outcomes.push(ProbeOutcome {
-                            claim: "E17",
-                            processor: ProbeProcessor::Paypal,
-                            status: if lag_ok {
-                                ProbeStatus::Passed
-                            } else {
-                                ProbeStatus::Failed
-                            },
-                            detail: format!(
+                            && imm_ts_anomalies.is_empty()
+                            && e17_timing_anomalies.is_empty();
+                        let e17_detail = if !e17_timing_anomalies.is_empty() {
+                            let mut parts = e17_timing_anomalies.clone();
+                            parts.extend(intervening_anomalies.iter().cloned());
+                            parts.extend(imm_ts_anomalies.iter().cloned());
+                            parts.join(" | ")
+                        } else {
+                            format!(
                                 "order {} (expected={approved_id}) requested_capture={expected_cap_id} saw_requested_capture={saw_capture} observed_lag_ms={} (5-min gate threshold=300000ms){}{}{}",
                                 captured.id,
                                 worst_lag.as_millis(),
@@ -4057,7 +4239,17 @@ async fn run_paypal_probes_with_env_ttl_result(
                                         imm_ts_anomalies.join(" | ")
                                     )
                                 }
-                            ),
+                            )
+                        };
+                        outcomes.push(ProbeOutcome {
+                            claim: "E17",
+                            processor: ProbeProcessor::Paypal,
+                            status: if lag_ok {
+                                ProbeStatus::Passed
+                            } else {
+                                ProbeStatus::Failed
+                            },
+                            detail: e17_detail,
                         });
 
                         let captured_snap = capture_snapshot(&captured);
@@ -4090,6 +4282,7 @@ async fn run_paypal_probes_with_env_ttl_result(
                                     } else {
                                         UpdateTimeMonotonicity::Enforce
                                     };
+                                    let mut replay_e17_timing_anomalies: Vec<String> = Vec::new();
                                     if let Err(err) = record_order_timestamps(
                                         &mut order_times,
                                         "immediate replay response",
@@ -4098,7 +4291,8 @@ async fn run_paypal_probes_with_env_ttl_result(
                                         order_replay_mono,
                                         replayed_now,
                                     ) {
-                                        imm_ts_anomalies.push(err);
+                                        imm_ts_anomalies.push(err.clone());
+                                        replay_e17_timing_anomalies.push(err);
                                     }
                                     let known_order_ct = order_times
                                         .get(approved_id.trim())
@@ -4125,7 +4319,10 @@ async fn run_paypal_probes_with_env_ttl_result(
                                                 imm_cap_times.clone(),
                                             );
                                         }
-                                        Err(err) => imm_ts_anomalies.push(err),
+                                        Err(err) => {
+                                            imm_ts_anomalies.push(err.clone());
+                                            replay_e17_timing_anomalies.push(err);
+                                        }
                                     }
                                     record_pending_timestamps(
                                         replayed,
@@ -4142,18 +4339,36 @@ async fn run_paypal_probes_with_env_ttl_result(
                                         latest_pending_order_ut,
                                         latest_pending_cap_ut,
                                     ) {
-                                        imm_ts_anomalies.push(err);
+                                        imm_ts_anomalies.push(err.clone());
+                                        replay_e17_timing_anomalies.push(err);
                                     }
                                     if let Err(err) =
                                         check_prior_capture_create_times_precede_expected(
                                             "immediate replay response",
                                             approved_id,
                                             &expected_cap_id,
+                                            &prior_capture_ids,
                                             &imm_cap_times,
                                             before_max_prior_ts,
                                         )
                                     {
-                                        imm_ts_anomalies.push(err);
+                                        imm_ts_anomalies.push(err.clone());
+                                        replay_e17_timing_anomalies.push(err);
+                                    }
+                                    if let Err(err) = check_immediate_capture_not_predating_request(
+                                        "immediate replay response",
+                                        approved_id,
+                                        &expected_cap_id,
+                                        &imm_cap_times,
+                                        capture_started_at,
+                                    ) {
+                                        replay_e17_timing_anomalies.push(err);
+                                    }
+                                    if !replay_e17_timing_anomalies.is_empty() {
+                                        invalidate_e17_timing(
+                                            &mut outcomes,
+                                            &replay_e17_timing_anomalies,
+                                        );
                                     }
                                     if replayed.status.as_deref() != Some("COMPLETED") {
                                         imm_ts_anomalies.push(format!(
@@ -4250,18 +4465,117 @@ async fn run_paypal_probes_with_env_ttl_result(
                                         )
                                     {
                                         let after_imm_now = observation_now();
-                                        let order_ts_res = record_order_timestamps(
+                                        let mut after_e17_timing_anomalies: Vec<String> =
+                                            Vec::new();
+                                        let timing_res = record_order_timestamps(
                                             &mut order_times,
                                             "post-replay immediate read",
                                             approved_id,
                                             &after_imm,
                                             UpdateTimeMonotonicity::Enforce,
                                             after_imm_now,
-                                        );
-                                        let cap_ts_res = order_ts_res
+                                        )
+                                        .and_then(|known_order_ct| {
+                                            record_all_order_capture_timestamps(
+                                                &mut imm_cap_times,
+                                                "post-replay immediate read",
+                                                approved_id,
+                                                &after_imm,
+                                                known_order_ct,
+                                                CaptureUpdateTimeMonotonicity::Enforce,
+                                                after_imm_now,
+                                            )
+                                        })
+                                        .and_then(|()| {
+                                            check_pending_to_completed_timestamps(
+                                                "post-replay immediate read",
+                                                approved_id,
+                                                &expected_cap_id,
+                                                &after_imm,
+                                                latest_pending_order_ut,
+                                                latest_pending_cap_ut,
+                                            )?;
+                                            check_prior_capture_create_times_precede_expected(
+                                                "post-replay immediate read",
+                                                approved_id,
+                                                &expected_cap_id,
+                                                &prior_capture_ids,
+                                                &imm_cap_times,
+                                                before_max_prior_ts,
+                                            )
+                                        });
+                                        if let Err(err) = &timing_res {
+                                            after_e17_timing_anomalies.push(err.clone());
+                                        }
+                                        if let Err(err) =
+                                            check_immediate_capture_not_predating_request(
+                                                "post-replay immediate read",
+                                                approved_id,
+                                                &expected_cap_id,
+                                                &imm_cap_times,
+                                                capture_started_at,
+                                            )
+                                        {
+                                            after_e17_timing_anomalies.push(err);
+                                        }
+                                        if !after_e17_timing_anomalies.is_empty() {
+                                            invalidate_e17_timing(
+                                                &mut outcomes,
+                                                &after_e17_timing_anomalies,
+                                            );
+                                        }
+                                        if timing_res.is_ok() {
+                                            record_pending_timestamps(
+                                                &after_imm,
+                                                &expected_cap_id,
+                                                before_max_prior_ts,
+                                                &mut latest_pending_order_ut,
+                                                &mut latest_pending_cap_ut,
+                                            );
+                                            order_capture_times.insert(
+                                                approved_id.trim().to_owned(),
+                                                imm_cap_times.clone(),
+                                            );
+                                        }
+                                        let cap_ts_res = timing_res.and_then(|()| {
+                                            check_order_read_capture_intent(
+                                                "post-replay immediate read",
+                                                approved_id,
+                                                &after_imm,
+                                            )?;
+                                            if after_imm.status.as_deref() != Some("COMPLETED") {
+                                                return Err(format!(
+                                                    "post-replay immediate read of order {approved_id} returned status={:?} (expected COMPLETED)",
+                                                    after_imm.status
+                                                ));
+                                            }
+                                            check_order_status_for_active_captures(
+                                                "post-replay immediate read",
+                                                approved_id,
+                                                &after_imm,
+                                            )
+                                        });
+                                        match cap_ts_res {
+                                            Ok(()) => (true, String::new(), Some(after_imm_snap)),
+                                            Err(ts_err) => (false, format!("; {ts_err}"), None),
+                                        }
+                                    } else {
+                                        if after_imm.id == approved_id {
+                                            let after_imm_now = observation_now();
+                                            let mut probe_order_times = order_times.clone();
+                                            let mut probe_cap_times = imm_cap_times.clone();
+                                            let mut mismatch_e17_timing: Vec<String> = Vec::new();
+                                            let timing_res = record_order_timestamps(
+                                                &mut probe_order_times,
+                                                "post-replay immediate read",
+                                                approved_id,
+                                                &after_imm,
+                                                UpdateTimeMonotonicity::Enforce,
+                                                after_imm_now,
+                                            )
                                             .and_then(|known_order_ct| {
                                                 record_all_order_capture_timestamps(
-                                                    &mut imm_cap_times,
+                                                    &mut probe_cap_times,
                                                     "post-replay immediate read",
                                                     approved_id,
                                                     &after_imm,
@@ -4271,18 +4585,6 @@ async fn run_paypal_probes_with_env_ttl_result(
                                                 )
                                             })
                                             .and_then(|()| {
-                                                check_order_read_capture_intent(
-                                                    "post-replay immediate read",
-                                                    approved_id,
-                                                    &after_imm,
-                                                )?;
-                                                if after_imm.status.as_deref() != Some("COMPLETED")
-                                                {
-                                                    return Err(format!(
-                                                        "post-replay immediate read of order {approved_id} returned status={:?} (expected COMPLETED)",
-                                                        after_imm.status
-                                                    ));
-                                                }
                                                 check_pending_to_completed_timestamps(
                                                     "post-replay immediate read",
                                                     approved_id,
@@ -4295,33 +4597,32 @@ async fn run_paypal_probes_with_env_ttl_result(
                                                     "post-replay immediate read",
                                                     approved_id,
                                                     &expected_cap_id,
-                                                    &imm_cap_times,
+                                                    &prior_capture_ids,
+                                                    &probe_cap_times,
                                                     before_max_prior_ts,
-                                                )?;
-                                                check_order_status_for_active_captures(
-                                                    "post-replay immediate read",
-                                                    approved_id,
-                                                    &after_imm,
                                                 )
                                             });
-                                        match cap_ts_res {
-                                            Ok(()) => {
-                                                record_pending_timestamps(
-                                                    &after_imm,
-                                                    &expected_cap_id,
-                                                    before_max_prior_ts,
-                                                    &mut latest_pending_order_ut,
-                                                    &mut latest_pending_cap_ut,
-                                                );
-                                                order_capture_times.insert(
-                                                    approved_id.trim().to_owned(),
-                                                    imm_cap_times.clone(),
-                                                );
-                                                (true, String::new(), Some(after_imm_snap))
+                                            if let Err(err) = timing_res {
+                                                mismatch_e17_timing.push(err);
                                             }
-                                            Err(ts_err) => (false, format!("; {ts_err}"), None),
+                                            if let Err(err) =
+                                                check_immediate_capture_not_predating_request(
+                                                    "post-replay immediate read",
+                                                    approved_id,
+                                                    &expected_cap_id,
+                                                    &probe_cap_times,
+                                                    capture_started_at,
+                                                )
+                                            {
+                                                mismatch_e17_timing.push(err);
+                                            }
+                                            if !mismatch_e17_timing.is_empty() {
+                                                invalidate_e17_timing(
+                                                    &mut outcomes,
+                                                    &mismatch_e17_timing,
+                                                );
+                                            }
                                         }
-                                    } else {
                                         (
                                             false,
                                             format!(
@@ -4355,6 +4656,18 @@ async fn run_paypal_probes_with_env_ttl_result(
                                 Err(e) => format_paypal_err_shape(e),
                             }
                         );
+                        if captured.id == approved_id {
+                            e17_observed_order = Some(E17ObservedOrder {
+                                order_id: approved_id.to_owned(),
+                                expected_cap_id: expected_cap_id.clone(),
+                                prior_capture_ids: prior_capture_ids.clone(),
+                                cap_times: imm_cap_times.clone(),
+                                latest_pending_order_ut,
+                                latest_pending_cap_ut,
+                                before_max_prior_ts,
+                                capture_started_at,
+                            });
+                        }
                         if !(replay_ok && already_captured && post_imm_ok) {
                             outcomes.push(ProbeOutcome {
                                 claim: "E16",
@@ -4369,6 +4682,7 @@ async fn run_paypal_probes_with_env_ttl_result(
                                 e16_observed_orders.push(E16ObservedOrder {
                                     order_id: approved_id.to_owned(),
                                     expected_cap_id: expected_cap_id.clone(),
+                                    prior_capture_ids: prior_capture_ids.clone(),
                                     snapshot: after_imm_snap,
                                     cap_times: imm_cap_times,
                                     is_retention: false,
@@ -4503,6 +4817,7 @@ async fn run_paypal_probes_with_env_ttl_result(
                                                 e16_observed_orders.push(E16ObservedOrder {
                                                     order_id: ret_order.to_owned(),
                                                     expected_cap_id: ret_cap.to_owned(),
+                                                    prior_capture_ids: HashSet::new(),
                                                     snapshot: before_snap.clone(),
                                                     cap_times: ret_cap_times,
                                                     is_retention: true,
@@ -5111,6 +5426,7 @@ async fn run_paypal_probes_with_env_ttl_result(
                 let e14_read = paypal.retrieve_order(completed_id).await;
                 let e14_now = observation_now();
                 let mut e14_ts_err: Option<String> = None;
+                let mut e14_pure_ts_err: Option<String> = None;
                 let mut e14_known_order_ct: Option<OffsetDateTime> = order_times
                     .get(completed_id.trim())
                     .and_then(|t| t.create_time);
@@ -5139,6 +5455,7 @@ async fn run_paypal_probes_with_env_ttl_result(
                             ) {
                                 Err(ts_err) => {
                                     e14_ts_err = Some(ts_err.clone());
+                                    e14_pure_ts_err = Some(ts_err.clone());
                                     outcomes.push(ProbeOutcome {
                                         claim: "E14",
                                         processor: ProbeProcessor::Paypal,
@@ -5161,6 +5478,7 @@ async fn run_paypal_probes_with_env_ttl_result(
                                         e14_now,
                                     ) {
                                         e14_ts_err = Some(cap_ts_err.clone());
+                                        e14_pure_ts_err = Some(cap_ts_err.clone());
                                         outcomes.push(ProbeOutcome {
                                             claim: "E14",
                                             processor: ProbeProcessor::Paypal,
@@ -5283,6 +5601,19 @@ async fn run_paypal_probes_with_env_ttl_result(
                                     e16.detail = violation;
                                 }
                             }
+                        }
+                    }
+                }
+                if let Some(e17_obs) = &e17_observed_order {
+                    if e17_obs.order_id.trim() == completed_id.trim() {
+                        if let Err(violation) = check_shared_order_timing_against_e17(
+                            e17_obs,
+                            &e14_read,
+                            e14_pure_ts_err.as_deref(),
+                            e14_known_order_ct,
+                            e14_now,
+                        ) {
+                            invalidate_e17_timing(&mut outcomes, &[violation]);
                         }
                     }
                 }
