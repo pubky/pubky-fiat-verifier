@@ -739,19 +739,21 @@ fn immediate_replay_captures_match(
         && completed_consistent
 }
 
-/// Checks an order read observed during E16's immediate capture flow
-/// (intervening E17 poll reads and the post-replay read). Allows stale reads
-/// that omit `expected_cap_id` while containing only `DECLINED` / `FAILED`
-/// history, and fails closed on wrong order ID, duplicate `expected_cap_id`,
-/// any other capture outside the `DECLINED` / `FAILED` allow-list, or an
-/// unexpected status on `expected_cap_id`.
-fn check_immediate_order_read(
+/// Checks an intervening order read observed while polling E17 between initial
+/// capture and immediate replay. Allows stale reads that omit `expected_cap_id`
+/// while containing only pre-existing `DECLINED` / `FAILED` captures from
+/// `prior_capture_ids`, and fails closed on wrong order ID, duplicate
+/// `expected_cap_id`, any capture outside `DECLINED` / `FAILED`, any brand-new
+/// `DECLINED` / `FAILED` capture ID not in `prior_capture_ids`, or an
+/// unexpected status (including `COMPLETED -> PENDING` oscillation).
+fn check_intervening_order_read(
     phase: &str,
     read: &PaypalOrder,
     approved_id: &str,
     expected_cap_id: &str,
+    prior_capture_ids: &HashSet<String>,
     captured_expected_status: Option<&str>,
-    replayed_expected_status: Option<&str>,
+    saw_expected_completed: &mut bool,
 ) -> Result<(), String> {
     if read.id != approved_id {
         return Err(format!(
@@ -764,6 +766,18 @@ fn check_immediate_order_read(
     if !disallowed.is_empty() {
         return Err(format!(
             "{phase} of {approved_id} showed disallowed non-DECLINED/FAILED capture(s) besides {expected_cap_id}: {disallowed:?} (all_captures={:?})",
+            read_snap.all_captures
+        ));
+    }
+    let unexpected_new_historical: Vec<(String, Option<String>)> = read_snap
+        .all_captures
+        .iter()
+        .filter(|(id, _)| id != expected_cap_id && !prior_capture_ids.contains(id))
+        .cloned()
+        .collect();
+    if !unexpected_new_historical.is_empty() {
+        return Err(format!(
+            "{phase} of {approved_id} showed unexpected new capture(s) not present before capture: {unexpected_new_historical:?} (all_captures={:?})",
             read_snap.all_captures
         ));
     }
@@ -780,17 +794,23 @@ fn check_immediate_order_read(
         ));
     }
     if let Some(&observed_status) = expected_entries.first() {
-        let status_allowed = match (captured_expected_status, observed_status) {
-            (Some("COMPLETED"), Some("COMPLETED")) => true,
-            (Some("PENDING"), Some("PENDING" | "COMPLETED")) => true,
-            _ => replayed_expected_status.is_some_and(|rep| {
-                matches!(rep, "COMPLETED" | "PENDING") && observed_status == Some(rep)
-            }),
+        let status_allowed = if *saw_expected_completed {
+            observed_status == Some("COMPLETED")
+        } else {
+            matches!(
+                (captured_expected_status, observed_status),
+                (Some("COMPLETED"), Some("COMPLETED"))
+                    | (Some("PENDING"), Some("PENDING" | "COMPLETED"))
+            )
         };
         if !status_allowed {
             return Err(format!(
-                "{phase} of {approved_id} showed unexpected status {observed_status:?} for expected capture {expected_cap_id} (captured={captured_expected_status:?}, replayed={replayed_expected_status:?})"
+                "{phase} of {approved_id} showed unexpected status {observed_status:?} for expected capture {expected_cap_id} (captured={captured_expected_status:?}, saw_completed={})",
+                *saw_expected_completed
             ));
+        }
+        if observed_status == Some("COMPLETED") {
+            *saw_expected_completed = true;
         }
     }
     Ok(())
@@ -2026,19 +2046,22 @@ async fn run_paypal_probes_with_env_ttl_result(
                             .and_then(|c| c.status.as_deref());
                         let mut worst_lag = Duration::ZERO;
                         let mut saw_capture = false;
+                        let mut saw_expected_completed =
+                            captured_expected_status == Some("COMPLETED");
                         let mut last_read_err: Option<String> = None;
                         let mut intervening_anomalies: Vec<String> = Vec::new();
                         let reads = opts.settle_probe_reads.max(1);
                         for attempt in 1..=reads {
                             match paypal.retrieve_order(approved_id).await {
                                 Ok(read) => {
-                                    if let Err(anomaly) = check_immediate_order_read(
+                                    if let Err(anomaly) = check_intervening_order_read(
                                         &format!("intervening read #{attempt}"),
                                         &read,
                                         approved_id,
                                         &expected_cap_id,
+                                        &prior_capture_ids,
                                         captured_expected_status,
-                                        None,
+                                        &mut saw_expected_completed,
                                     ) {
                                         intervening_anomalies.push(anomaly);
                                     }
@@ -2055,7 +2078,10 @@ async fn run_paypal_probes_with_env_ttl_result(
                                 }
                             }
                         }
-                        let lag_ok = saw_capture && worst_lag <= Duration::from_secs(5 * 60);
+                        let lag_ok = captured.id == approved_id
+                            && saw_capture
+                            && worst_lag <= Duration::from_secs(5 * 60)
+                            && intervening_anomalies.is_empty();
                         outcomes.push(ProbeOutcome {
                             claim: "E17",
                             processor: ProbeProcessor::Paypal,
@@ -2065,7 +2091,7 @@ async fn run_paypal_probes_with_env_ttl_result(
                                 ProbeStatus::Failed
                             },
                             detail: format!(
-                                "order {} requested_capture={expected_cap_id} saw_requested_capture={saw_capture} observed_lag_ms={} (5-min gate threshold=300000ms){}{}",
+                                "order {} (expected={approved_id}) requested_capture={expected_cap_id} saw_requested_capture={saw_capture} observed_lag_ms={} (5-min gate threshold=300000ms){}{}",
                                 captured.id,
                                 worst_lag.as_millis(),
                                 last_read_err
@@ -2087,16 +2113,18 @@ async fn run_paypal_probes_with_env_ttl_result(
                         let prior_clean = prior_disallowed.is_empty();
                         let intervening_reads_clean = intervening_anomalies.is_empty();
                         let replay = paypal.capture_order(approved_id, &req0).await;
-                        let mut replayed_expected_status: Option<String> = None;
+                        let mut replayed_snap_opt: Option<CaptureSnapshot> = None;
                         let (replay_ok, replay_detail) = match &replay {
                             Ok(replayed) => {
                                 let replayed_snap = capture_snapshot(replayed);
-                                replayed_expected_status = replayed
-                                    .capture_by_id(&expected_cap_id)
-                                    .and_then(|c| c.status.clone());
                                 let same_order =
                                     captured.id == approved_id && replayed.id == approved_id;
                                 let matches_id = replayed.capture_by_id(&expected_cap_id).is_some();
+                                let no_completed_regression = !saw_expected_completed
+                                    || replayed
+                                        .capture_by_id(&expected_cap_id)
+                                        .and_then(|c| c.status.as_deref())
+                                        == Some("COMPLETED");
                                 let captures_match = immediate_replay_captures_match(
                                     &captured_snap,
                                     &replayed_snap,
@@ -2106,32 +2134,32 @@ async fn run_paypal_probes_with_env_ttl_result(
                                     && matches_id
                                     && prior_clean
                                     && intervening_reads_clean
+                                    && no_completed_regression
                                     && captures_match;
-                                (
-                                    ok,
-                                    format!(
-                                        "same_order={same_order} matched_capture_id={matches_id} prior_clean={prior_clean} intervening_reads_clean={intervening_reads_clean} captures_match={captures_match} captures={:?}/{:?} completed_ids={:?}/{:?} pending_ids={:?}/{:?}{}{}",
-                                        replayed_snap.all_captures,
-                                        captured_snap.all_captures,
-                                        replayed_snap.completed_ids,
-                                        captured_snap.completed_ids,
-                                        replayed_snap.pending_ids,
-                                        captured_snap.pending_ids,
-                                        if prior_disallowed.is_empty() {
-                                            String::new()
-                                        } else {
-                                            format!(" prior_disallowed={prior_disallowed:?}")
-                                        },
-                                        if intervening_anomalies.is_empty() {
-                                            String::new()
-                                        } else {
-                                            format!(
-                                                " intervening_anomalies={}",
-                                                intervening_anomalies.join(" | ")
-                                            )
-                                        }
-                                    ),
-                                )
+                                let detail = format!(
+                                    "same_order={same_order} matched_capture_id={matches_id} prior_clean={prior_clean} intervening_reads_clean={intervening_reads_clean} no_completed_regression={no_completed_regression} captures_match={captures_match} captures={:?}/{:?} completed_ids={:?}/{:?} pending_ids={:?}/{:?}{}{}",
+                                    replayed_snap.all_captures,
+                                    captured_snap.all_captures,
+                                    replayed_snap.completed_ids,
+                                    captured_snap.completed_ids,
+                                    replayed_snap.pending_ids,
+                                    captured_snap.pending_ids,
+                                    if prior_disallowed.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!(" prior_disallowed={prior_disallowed:?}")
+                                    },
+                                    if intervening_anomalies.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!(
+                                            " intervening_anomalies={}",
+                                            intervening_anomalies.join(" | ")
+                                        )
+                                    }
+                                );
+                                replayed_snap_opt = Some(replayed_snap);
+                                (ok, detail)
                             }
                             Err(err) => (false, format_paypal_err_shape(err)),
                         };
@@ -2144,18 +2172,34 @@ async fn run_paypal_probes_with_env_ttl_result(
                                 || issues.iter().any(|i| i == "ORDER_ALREADY_CAPTURED")
                         });
                         let (post_imm_ok, post_imm_note) = if replay_ok && already_captured {
+                            let replayed_snap = replayed_snap_opt
+                                .as_ref()
+                                .expect("replay_ok implies Ok(replayed)");
                             match paypal.retrieve_order(approved_id).await {
-                                Ok(after_imm) => match check_immediate_order_read(
-                                    "post-replay immediate read",
-                                    &after_imm,
-                                    approved_id,
-                                    &expected_cap_id,
-                                    captured_expected_status,
-                                    replayed_expected_status.as_deref(),
-                                ) {
-                                    Ok(()) => (true, String::new()),
-                                    Err(err_msg) => (false, format!("; {err_msg}")),
-                                },
+                                Ok(after_imm) => {
+                                    let after_imm_snap = capture_snapshot(&after_imm);
+                                    if after_imm.id == approved_id
+                                        && immediate_replay_captures_match(
+                                            replayed_snap,
+                                            &after_imm_snap,
+                                            &expected_cap_id,
+                                        )
+                                    {
+                                        (true, String::new())
+                                    } else {
+                                        (
+                                            false,
+                                            format!(
+                                                "; post-replay immediate read of {approved_id} mismatched replay snapshot (order_id={}, replayed_captures={:?}, after_captures={:?}, after_completed={:?}, after_pending={:?})",
+                                                after_imm.id,
+                                                replayed_snap.all_captures,
+                                                after_imm_snap.all_captures,
+                                                after_imm_snap.completed_ids,
+                                                after_imm_snap.pending_ids,
+                                            ),
+                                        )
+                                    }
+                                }
                                 Err(err) => (
                                     false,
                                     format!(
