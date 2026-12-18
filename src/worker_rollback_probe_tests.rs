@@ -3733,6 +3733,503 @@ async fn claim_probes_preserve_subsecond_rfc3339_instants_and_boundaries() {
 }
 
 #[tokio::test]
+async fn claim_probes_e16_checks_intervening_and_post_replay_order_reads() {
+    use crate::probes::{run_paypal_probes, PaypalProbeOptions, ProbeOutcome, ProbeStatus};
+    use serde_json::Value;
+    use time::OffsetDateTime;
+
+    let find = |outcomes: &[ProbeOutcome], claim: &str| -> ProbeOutcome {
+        outcomes
+            .iter()
+            .find(|o| o.claim == claim)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing claim {claim}"))
+    };
+    let now = OffsetDateTime::parse(
+        "2026-01-01T08:00:00.000Z",
+        &time::format_description::well_known::Rfc3339,
+    )
+    .unwrap();
+    let order_ct = "2026-01-01T00:00:00.000Z";
+    let cap_ct = "2026-01-01T01:00:00.000Z";
+    let ret_at =
+        OffsetDateTime::parse(cap_ct, &time::format_description::well_known::Rfc3339).unwrap();
+
+    let cap = |id: &str, status: &str| {
+        json!({
+            "id": id,
+            "status": status,
+            "amount": {"currency_code": "USD", "value": "19.99"}
+        })
+    };
+    let make_order = |order_id: &str, status: &str, captures: Vec<Value>| {
+        json!({
+            "id": order_id,
+            "status": status,
+            "intent": "CAPTURE",
+            "purchase_units": [{
+                "custom_id": order_id,
+                "amount": {"currency_code": "USD", "value": "19.99"},
+                "payments": {"captures": captures}
+            }]
+        })
+    };
+
+    struct InterveningCase {
+        name: &'static str,
+        order_id: &'static str,
+        before_caps: Vec<Value>,
+        captured_caps: Vec<Value>,
+        intervening_reads: Vec<Vec<Value>>,
+        replayed_caps: Vec<Value>,
+        post_replay_caps: Vec<Value>,
+        ret_extra_caps: Vec<Value>,
+        expected_e16: ProbeStatus,
+    }
+
+    let cases = [
+        InterveningCase {
+            name: "intervening read shows [A COMPLETED, B COMPLETED]",
+            order_id: "pp_int_ab_comp",
+            before_caps: vec![],
+            captured_caps: vec![cap("cap_a", "COMPLETED")],
+            intervening_reads: vec![vec![cap("cap_a", "COMPLETED"), cap("cap_b", "COMPLETED")]],
+            replayed_caps: vec![cap("cap_a", "COMPLETED")],
+            post_replay_caps: vec![cap("cap_a", "COMPLETED")],
+            ret_extra_caps: vec![],
+            expected_e16: ProbeStatus::Failed,
+        },
+        InterveningCase {
+            name: "intervening read shows [A COMPLETED, B PENDING]",
+            order_id: "pp_int_ab_pend",
+            before_caps: vec![],
+            captured_caps: vec![cap("cap_a", "COMPLETED")],
+            intervening_reads: vec![vec![cap("cap_a", "COMPLETED"), cap("cap_b", "PENDING")]],
+            replayed_caps: vec![cap("cap_a", "COMPLETED")],
+            post_replay_caps: vec![cap("cap_a", "COMPLETED")],
+            ret_extra_caps: vec![],
+            expected_e16: ProbeStatus::Failed,
+        },
+        InterveningCase {
+            name: "intervening read 1 shows B COMPLETED then read 2 shows A COMPLETED",
+            order_id: "pp_int_b_then_a_comp",
+            before_caps: vec![],
+            captured_caps: vec![cap("cap_a", "COMPLETED")],
+            intervening_reads: vec![
+                vec![cap("cap_b", "COMPLETED")],
+                vec![cap("cap_a", "COMPLETED")],
+            ],
+            replayed_caps: vec![cap("cap_a", "COMPLETED")],
+            post_replay_caps: vec![cap("cap_a", "COMPLETED")],
+            ret_extra_caps: vec![],
+            expected_e16: ProbeStatus::Failed,
+        },
+        InterveningCase {
+            name: "intervening read 1 shows B PENDING then read 2 shows A COMPLETED",
+            order_id: "pp_int_b_then_a_pend",
+            before_caps: vec![],
+            captured_caps: vec![cap("cap_a", "COMPLETED")],
+            intervening_reads: vec![
+                vec![cap("cap_b", "PENDING")],
+                vec![cap("cap_a", "COMPLETED")],
+            ],
+            replayed_caps: vec![cap("cap_a", "COMPLETED")],
+            post_replay_caps: vec![cap("cap_a", "COMPLETED")],
+            ret_extra_caps: vec![],
+            expected_e16: ProbeStatus::Failed,
+        },
+        InterveningCase {
+            name: "post-replay immediate read shows [A COMPLETED, B COMPLETED]",
+            order_id: "pp_post_imm_ab",
+            before_caps: vec![],
+            captured_caps: vec![cap("cap_a", "COMPLETED")],
+            intervening_reads: vec![vec![cap("cap_a", "COMPLETED")]],
+            replayed_caps: vec![cap("cap_a", "COMPLETED")],
+            post_replay_caps: vec![cap("cap_a", "COMPLETED"), cap("cap_b", "COMPLETED")],
+            ret_extra_caps: vec![],
+            expected_e16: ProbeStatus::Failed,
+        },
+        InterveningCase {
+            name: "empty read 1 while waiting for A then read 2 shows A COMPLETED -> Passed",
+            order_id: "pp_int_empty_then_a",
+            before_caps: vec![],
+            captured_caps: vec![cap("cap_a", "COMPLETED")],
+            intervening_reads: vec![vec![], vec![cap("cap_a", "COMPLETED")]],
+            replayed_caps: vec![cap("cap_a", "COMPLETED")],
+            post_replay_caps: vec![cap("cap_a", "COMPLETED")],
+            ret_extra_caps: vec![],
+            expected_e16: ProbeStatus::Passed,
+        },
+        InterveningCase {
+            name: "read 1 shows prior DECLINED+FAILED then read 2 shows A COMPLETED (and retention has DECLINED+FAILED) -> Passed",
+            order_id: "pp_int_decl_fail_ok",
+            before_caps: vec![cap("cap_decl", "DECLINED"), cap("cap_fail", "FAILED")],
+            captured_caps: vec![
+                cap("cap_decl", "DECLINED"),
+                cap("cap_fail", "FAILED"),
+                cap("cap_a", "PENDING"),
+            ],
+            intervening_reads: vec![
+                vec![cap("cap_decl", "DECLINED"), cap("cap_fail", "FAILED")],
+                vec![
+                    cap("cap_decl", "DECLINED"),
+                    cap("cap_fail", "FAILED"),
+                    cap("cap_a", "COMPLETED"),
+                ],
+            ],
+            replayed_caps: vec![
+                cap("cap_decl", "DECLINED"),
+                cap("cap_fail", "FAILED"),
+                cap("cap_a", "COMPLETED"),
+            ],
+            post_replay_caps: vec![
+                cap("cap_decl", "DECLINED"),
+                cap("cap_fail", "FAILED"),
+                cap("cap_a", "COMPLETED"),
+            ],
+            ret_extra_caps: vec![cap("ret_decl", "DECLINED"), cap("ret_fail", "FAILED")],
+            expected_e16: ProbeStatus::Passed,
+        },
+    ];
+
+    for case in cases {
+        let h = dual_harness(NO_AUTO_CAPTURE).await;
+        let ret_id = format!("ret_{}", case.order_id);
+        let ret_req = format!("req_{ret_id}");
+
+        let mut ret_caps = case.ret_extra_caps;
+        ret_caps.push(json!({
+            "id": "ppcap_ret_ok",
+            "status": "COMPLETED",
+            "create_time": cap_ct,
+            "amount": {"currency_code": "USD", "value": "19.99"}
+        }));
+        let ret_order = json!({
+            "id": ret_id,
+            "status": "COMPLETED",
+            "intent": "CAPTURE",
+            "create_time": order_ct,
+            "purchase_units": [{
+                "custom_id": ret_id,
+                "amount": {"currency_code": "USD", "value": "19.99"},
+                "payments": {"captures": ret_caps}
+            }]
+        });
+        h.paypal_mock
+            .orders
+            .lock()
+            .unwrap()
+            .insert(ret_id.clone(), ret_order.clone());
+        h.paypal_mock
+            .capture_idempotency
+            .lock()
+            .unwrap()
+            .insert(ret_req.clone(), (200, ret_order));
+
+        // Script GET responses on approved_id in exact sequence:
+        // #1 pre-capture read, #2.. intervening E17 reads, final post-replay read.
+        {
+            let mut get_scripts = h.paypal_mock.order_get_scripts.lock().unwrap();
+            let q = get_scripts.entry(case.order_id.into()).or_default();
+            q.push_back((200, make_order(case.order_id, "APPROVED", case.before_caps)));
+            for read_caps in case.intervening_reads {
+                q.push_back((200, make_order(case.order_id, "COMPLETED", read_caps)));
+            }
+            q.push_back((
+                200,
+                make_order(case.order_id, "COMPLETED", case.post_replay_caps),
+            ));
+        }
+        {
+            let mut by_req = h.paypal_mock.capture_scripts_by_request_id.lock().unwrap();
+            let req0 = by_req
+                .entry(format!("cap-{}-0", case.order_id))
+                .or_default();
+            req0.push_back(PaypalCaptureScript::Error {
+                status: 200,
+                body: make_order(case.order_id, "COMPLETED", case.captured_caps),
+            });
+            req0.push_back(PaypalCaptureScript::Error {
+                status: 200,
+                body: make_order(case.order_id, "COMPLETED", case.replayed_caps),
+            });
+            by_req
+                .entry(format!("cap-{}-1", case.order_id))
+                .or_default()
+                .push_back(PaypalCaptureScript::Error {
+                    status: 422,
+                    body: json!({
+                        "name": "UNPROCESSABLE_ENTITY",
+                        "details": [{"issue": "ORDER_ALREADY_CAPTURED"}]
+                    }),
+                });
+        }
+
+        let out = run_paypal_probes(
+            h.processors.paypal.as_deref().unwrap(),
+            case.order_id,
+            &PaypalProbeOptions {
+                approved_order_id: Some(case.order_id.into()),
+                settle_probe_reads: 3,
+                retention_order_id: Some(ret_id),
+                retention_request_id: Some(ret_req),
+                retention_expected_capture_id: Some("ppcap_ret_ok".into()),
+                retention_captured_at: Some(ret_at),
+                now: Some(now),
+                ..PaypalProbeOptions::default()
+            },
+        )
+        .await;
+        let e16 = find(&out, "E16");
+        assert_eq!(
+            e16.status, case.expected_e16,
+            "E16 intervening/post-replay read case '{}' failed: {e16:?}",
+            case.name
+        );
+        if case.expected_e16 == ProbeStatus::Passed {
+            assert_eq!(
+                find(&out, "E17").status,
+                ProbeStatus::Passed,
+                "E17 must Pass for '{}': {:?}",
+                case.name,
+                find(&out, "E17")
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn claim_probes_e16_forbids_refunded_reversed_and_unknown_second_captures_everywhere() {
+    use crate::probes::{run_paypal_probes, PaypalProbeOptions, ProbeOutcome, ProbeStatus};
+    use serde_json::Value;
+    use time::OffsetDateTime;
+
+    let find = |outcomes: &[ProbeOutcome], claim: &str| -> ProbeOutcome {
+        outcomes
+            .iter()
+            .find(|o| o.claim == claim)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing claim {claim}"))
+    };
+    let now = OffsetDateTime::parse(
+        "2026-01-01T08:00:00.000Z",
+        &time::format_description::well_known::Rfc3339,
+    )
+    .unwrap();
+    let order_ct = "2026-01-01T00:00:00.000Z";
+    let cap_ct = "2026-01-01T01:00:00.000Z";
+    let ret_at =
+        OffsetDateTime::parse(cap_ct, &time::format_description::well_known::Rfc3339).unwrap();
+
+    let cap_with_opt_status = |id: &str, status: Option<&str>| {
+        let mut obj = json!({
+            "id": id,
+            "amount": {"currency_code": "USD", "value": "19.99"}
+        });
+        if let Some(st) = status {
+            obj.as_object_mut()
+                .unwrap()
+                .insert("status".into(), json!(st));
+        }
+        obj
+    };
+    let make_order = |order_id: &str, status: &str, create_time: Option<&str>, caps: Vec<Value>| {
+        let mut obj = json!({
+            "id": order_id,
+            "status": status,
+            "intent": "CAPTURE",
+            "purchase_units": [{
+                "custom_id": order_id,
+                "amount": {"currency_code": "USD", "value": "19.99"},
+                "payments": {"captures": caps}
+            }]
+        });
+        if let Some(ct) = create_time {
+            obj.as_object_mut()
+                .unwrap()
+                .insert("create_time".into(), json!(ct));
+        }
+        obj
+    };
+
+    #[derive(Clone, Copy, Debug)]
+    enum Position {
+        Before,
+        Captured,
+        InterveningRead,
+        Replayed,
+        BeforeRet,
+        RetReplayed,
+        AfterRet,
+    }
+
+    let disallowed_statuses: &[(&str, Option<&str>)] = &[
+        ("partially_refunded", Some("PARTIALLY_REFUNDED")),
+        ("refunded", Some("REFUNDED")),
+        ("reversed", Some("REVERSED")),
+        ("unknown", Some("SETTLEMENT_DISPUTED")),
+        ("missing", None),
+    ];
+    let positions = [
+        Position::Before,
+        Position::Captured,
+        Position::InterveningRead,
+        Position::Replayed,
+        Position::BeforeRet,
+        Position::RetReplayed,
+        Position::AfterRet,
+    ];
+
+    for &(st_label, bad_status) in disallowed_statuses {
+        for pos in positions {
+            let h = dual_harness(NO_AUTO_CAPTURE).await;
+            let tag = format!("pp_dis_{st_label}_{pos:?}").to_ascii_lowercase();
+            let app_id = format!("app_{tag}");
+            let ret_id = format!("ret_{tag}");
+            let ret_req = format!("req_{ret_id}");
+
+            let prior_decl = cap_with_opt_status("cap_hist", Some("DECLINED"));
+            let bad_hist = cap_with_opt_status("cap_hist", bad_status);
+            let bad_extra = cap_with_opt_status("cap_other", bad_status);
+            let exp_cap = cap_with_opt_status("cap_exp", Some("COMPLETED"));
+            let ret_sole = json!({
+                "id": "ppcap_ret_exp",
+                "status": "COMPLETED",
+                "create_time": cap_ct,
+                "amount": {"currency_code": "USD", "value": "19.99"}
+            });
+
+            // Build immediate sample responses; inject the disallowed status at
+            // the targeted position only (with Before also keeping a clean
+            // subsequent history to prove pre-capture read alone fails closed).
+            let before_caps = match pos {
+                Position::Before => vec![bad_hist.clone()],
+                Position::Captured | Position::InterveningRead | Position::Replayed => {
+                    vec![prior_decl.clone()]
+                }
+                _ => vec![],
+            };
+            let captured_caps = match pos {
+                Position::Captured => vec![bad_hist.clone(), exp_cap.clone()],
+                Position::InterveningRead | Position::Replayed => {
+                    vec![prior_decl.clone(), exp_cap.clone()]
+                }
+                _ => vec![exp_cap.clone()],
+            };
+            let intervening_caps = match pos {
+                Position::InterveningRead => vec![bad_hist.clone(), exp_cap.clone()],
+                Position::Captured | Position::Replayed => {
+                    vec![prior_decl.clone(), exp_cap.clone()]
+                }
+                _ => vec![exp_cap.clone()],
+            };
+            let replayed_caps = match pos {
+                Position::Replayed => vec![bad_hist.clone(), exp_cap.clone()],
+                Position::Captured => vec![bad_hist.clone(), exp_cap.clone()],
+                Position::InterveningRead => vec![prior_decl.clone(), exp_cap.clone()],
+                _ => vec![exp_cap.clone()],
+            };
+            let post_imm_caps = match pos {
+                Position::Captured | Position::InterveningRead | Position::Replayed => {
+                    vec![prior_decl.clone(), exp_cap.clone()]
+                }
+                _ => vec![exp_cap.clone()],
+            };
+
+            // Build retention sample responses.
+            let before_ret_caps = match pos {
+                Position::BeforeRet => vec![bad_extra.clone(), ret_sole.clone()],
+                _ => vec![ret_sole.clone()],
+            };
+            let replay_ret_caps = match pos {
+                Position::BeforeRet | Position::RetReplayed => {
+                    vec![bad_extra.clone(), ret_sole.clone()]
+                }
+                _ => vec![ret_sole.clone()],
+            };
+            let after_ret_caps = match pos {
+                Position::BeforeRet | Position::AfterRet => {
+                    vec![bad_extra.clone(), ret_sole.clone()]
+                }
+                _ => vec![ret_sole.clone()],
+            };
+
+            {
+                let mut get_scripts = h.paypal_mock.order_get_scripts.lock().unwrap();
+                let app_q = get_scripts.entry(app_id.clone()).or_default();
+                app_q.push_back((200, make_order(&app_id, "APPROVED", None, before_caps)));
+                app_q.push_back((
+                    200,
+                    make_order(&app_id, "COMPLETED", None, intervening_caps),
+                ));
+                app_q.push_back((200, make_order(&app_id, "COMPLETED", None, post_imm_caps)));
+
+                let ret_q = get_scripts.entry(ret_id.clone()).or_default();
+                ret_q.push_back((
+                    200,
+                    make_order(&ret_id, "COMPLETED", Some(order_ct), before_ret_caps),
+                ));
+                ret_q.push_back((
+                    200,
+                    make_order(&ret_id, "COMPLETED", Some(order_ct), after_ret_caps),
+                ));
+            }
+            {
+                let mut by_req = h.paypal_mock.capture_scripts_by_request_id.lock().unwrap();
+                let req0 = by_req.entry(format!("cap-{app_id}-0")).or_default();
+                req0.push_back(PaypalCaptureScript::Error {
+                    status: 200,
+                    body: make_order(&app_id, "COMPLETED", None, captured_caps),
+                });
+                req0.push_back(PaypalCaptureScript::Error {
+                    status: 200,
+                    body: make_order(&app_id, "COMPLETED", None, replayed_caps),
+                });
+                by_req
+                    .entry(format!("cap-{app_id}-1"))
+                    .or_default()
+                    .push_back(PaypalCaptureScript::Error {
+                        status: 422,
+                        body: json!({
+                            "name": "UNPROCESSABLE_ENTITY",
+                            "details": [{"issue": "ORDER_ALREADY_CAPTURED"}]
+                        }),
+                    });
+                by_req
+                    .entry(ret_req.clone())
+                    .or_default()
+                    .push_back(PaypalCaptureScript::Error {
+                        status: 200,
+                        body: make_order(&ret_id, "COMPLETED", Some(order_ct), replay_ret_caps),
+                    });
+            }
+
+            let out = run_paypal_probes(
+                h.processors.paypal.as_deref().unwrap(),
+                &tag,
+                &PaypalProbeOptions {
+                    approved_order_id: Some(app_id),
+                    settle_probe_reads: 1,
+                    retention_order_id: Some(ret_id),
+                    retention_request_id: Some(ret_req),
+                    retention_expected_capture_id: Some("ppcap_ret_exp".into()),
+                    retention_captured_at: Some(ret_at),
+                    now: Some(now),
+                    ..PaypalProbeOptions::default()
+                },
+            )
+            .await;
+            let e16 = find(&out, "E16");
+            assert_eq!(
+                e16.status,
+                ProbeStatus::Failed,
+                "E16 must Fail for disallowed status {st_label:?} ({bad_status:?}) at position {pos:?}: {e16:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn claim_probes_reject_timestamps_before_order_creation() {
     use crate::probes::{run_paypal_probes, PaypalProbeOptions, ProbeOutcome, ProbeStatus};
 

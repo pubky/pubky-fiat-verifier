@@ -596,6 +596,14 @@ fn is_paypal_idempotency_conflict(err: &PaypalError) -> bool {
         .any(|detail| detail.issue.as_deref().is_some_and(is_idempotency_code))
 }
 
+/// Only earlier unsuccessful attempts (`DECLINED` or `FAILED`) may appear
+/// alongside the single expected capture ID. Every other status (`COMPLETED`,
+/// `PENDING`, `REFUNDED`, `PARTIALLY_REFUNDED`, `REVERSED`, unknown, or
+/// missing) implies another payment occurred or is in flight and fails closed.
+fn is_allowed_historical_capture_status(status: Option<&str>) -> bool {
+    matches!(status, Some("DECLINED" | "FAILED"))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CaptureSnapshot {
     /// Sorted `(capture_id, status)` pairs preserving the ID-to-status link.
@@ -606,9 +614,25 @@ struct CaptureSnapshot {
     pending_ids: Vec<String>,
 }
 
+impl CaptureSnapshot {
+    /// Returns every capture whose ID is not `allowed_id` (or every capture
+    /// when `allowed_id` is `None`) and whose status is outside the strict
+    /// `DECLINED` / `FAILED` allow-list.
+    fn disallowed_other_captures(&self, allowed_id: Option<&str>) -> Vec<(String, Option<String>)> {
+        self.all_captures
+            .iter()
+            .filter(|(id, status)| {
+                allowed_id != Some(id.as_str())
+                    && !is_allowed_historical_capture_status(status.as_deref())
+            })
+            .cloned()
+            .collect()
+    }
+}
+
 /// Captures exact `(id, status)` pairs along with `COMPLETED` and `PENDING`
 /// capture IDs so replay comparisons never lose the link between capture ID and
-/// payment state and never overlook an extra pending capture.
+/// payment state and never overlook another capture outside `DECLINED`/`FAILED`.
 fn capture_snapshot(order: &PaypalOrder) -> CaptureSnapshot {
     let mut all_captures: Vec<(String, Option<String>)> = order
         .all_captures()
@@ -636,11 +660,13 @@ fn capture_snapshot(order: &PaypalOrder) -> CaptureSnapshot {
 
 /// Checks whether an immediate same-`PayPal-Request-Id` capture replay matches
 /// the initial capture snapshot. PayPal's idempotency contract returns the
-/// latest status on retry, so the sole newly created `expected_cap_id` may
-/// transition `PENDING -> COMPLETED` without creating or swapping capture IDs.
-/// Any added/removed capture ID, swapped `COMPLETED` ID, extra `PENDING`
-/// capture (prior or new), `DECLINED`/`FAILED` change, `COMPLETED` regression,
-/// or status change on any other capture fails.
+/// latest status on retry, so the sole newly created `expected_cap_id` must be
+/// `COMPLETED` or `PENDING` and may transition `PENDING -> COMPLETED` without
+/// creating or swapping capture IDs. Only earlier `DECLINED` or `FAILED`
+/// attempts may appear alongside `expected_cap_id`; any other status
+/// (`COMPLETED`, `PENDING`, `REFUNDED`, `PARTIALLY_REFUNDED`, `REVERSED`,
+/// unknown, or missing) on any other capture, any added/removed capture ID,
+/// `COMPLETED` regression, or status change on another capture fails closed.
 fn immediate_replay_captures_match(
     captured: &CaptureSnapshot,
     replayed: &CaptureSnapshot,
@@ -649,16 +675,46 @@ fn immediate_replay_captures_match(
     if captured.all_captures.len() != replayed.all_captures.len() {
         return false;
     }
+    if !captured
+        .disallowed_other_captures(Some(expected_cap_id))
+        .is_empty()
+        || !replayed
+            .disallowed_other_captures(Some(expected_cap_id))
+            .is_empty()
+    {
+        return false;
+    }
+    let expected_captured_count = captured
+        .all_captures
+        .iter()
+        .filter(|(id, _)| id == expected_cap_id)
+        .count();
+    let expected_replayed_count = replayed
+        .all_captures
+        .iter()
+        .filter(|(id, _)| id == expected_cap_id)
+        .count();
+    if expected_captured_count != 1 || expected_replayed_count != 1 {
+        return false;
+    }
     let per_capture_ok = captured
         .all_captures
         .iter()
         .zip(replayed.all_captures.iter())
         .all(|((cap_id, cap_status), (rep_id, rep_status))| {
-            cap_id == rep_id
-                && (cap_status == rep_status
-                    || (cap_id == expected_cap_id
-                        && cap_status.as_deref() == Some("PENDING")
-                        && rep_status.as_deref() == Some("COMPLETED")))
+            if cap_id != rep_id {
+                return false;
+            }
+            if cap_id == expected_cap_id {
+                matches!(
+                    (cap_status.as_deref(), rep_status.as_deref()),
+                    (Some("COMPLETED"), Some("COMPLETED"))
+                        | (Some("PENDING"), Some("PENDING" | "COMPLETED"))
+                )
+            } else {
+                is_allowed_historical_capture_status(cap_status.as_deref())
+                    && cap_status == rep_status
+            }
         });
     if !per_capture_ok {
         return false;
@@ -681,6 +737,63 @@ fn immediate_replay_captures_match(
         && pending_only_expected(captured)
         && pending_only_expected(replayed)
         && completed_consistent
+}
+
+/// Checks an order read observed during E16's immediate capture flow
+/// (intervening E17 poll reads and the post-replay read). Allows stale reads
+/// that omit `expected_cap_id` while containing only `DECLINED` / `FAILED`
+/// history, and fails closed on wrong order ID, duplicate `expected_cap_id`,
+/// any other capture outside the `DECLINED` / `FAILED` allow-list, or an
+/// unexpected status on `expected_cap_id`.
+fn check_immediate_order_read(
+    phase: &str,
+    read: &PaypalOrder,
+    approved_id: &str,
+    expected_cap_id: &str,
+    captured_expected_status: Option<&str>,
+    replayed_expected_status: Option<&str>,
+) -> Result<(), String> {
+    if read.id != approved_id {
+        return Err(format!(
+            "{phase} returned wrong order id {} (expected {approved_id})",
+            read.id
+        ));
+    }
+    let read_snap = capture_snapshot(read);
+    let disallowed = read_snap.disallowed_other_captures(Some(expected_cap_id));
+    if !disallowed.is_empty() {
+        return Err(format!(
+            "{phase} of {approved_id} showed disallowed non-DECLINED/FAILED capture(s) besides {expected_cap_id}: {disallowed:?} (all_captures={:?})",
+            read_snap.all_captures
+        ));
+    }
+    let expected_entries: Vec<Option<&str>> = read
+        .all_captures()
+        .filter(|c| c.id == expected_cap_id)
+        .map(|c| c.status.as_deref())
+        .collect();
+    if expected_entries.len() > 1 {
+        return Err(format!(
+            "{phase} of {approved_id} returned {} entries for expected capture {expected_cap_id} (all_captures={:?})",
+            expected_entries.len(),
+            read_snap.all_captures
+        ));
+    }
+    if let Some(&observed_status) = expected_entries.first() {
+        let status_allowed = match (captured_expected_status, observed_status) {
+            (Some("COMPLETED"), Some("COMPLETED")) => true,
+            (Some("PENDING"), Some("PENDING" | "COMPLETED")) => true,
+            _ => replayed_expected_status.is_some_and(|rep| {
+                matches!(rep, "COMPLETED" | "PENDING") && observed_status == Some(rep)
+            }),
+        };
+        if !status_allowed {
+            return Err(format!(
+                "{phase} of {approved_id} showed unexpected status {observed_status:?} for expected capture {expected_cap_id} (captured={captured_expected_status:?}, replayed={replayed_expected_status:?})"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Formats an RFC 3339 instant (with fractional seconds when present) for
@@ -1433,7 +1546,17 @@ async fn run_paypal_probes_with_env_ttl_result(
             if let Some(inst_id) = opts.approved_instructed_order_id.as_deref() {
                 match paypal.retrieve_order(inst_id).await {
                     Ok(order) => {
-                        if order.intent.as_deref() != Some("CAPTURE") {
+                        if order.id != inst_id {
+                            outcomes.push(ProbeOutcome {
+                                claim: "E8",
+                                processor: ProbeProcessor::Paypal,
+                                status: ProbeStatus::Failed,
+                                detail: format!(
+                                    "instructed order read returned wrong id {} (expected {inst_id})",
+                                    order.id
+                                ),
+                            });
+                        } else if order.intent.as_deref() != Some("CAPTURE") {
                             outcomes.push(ProbeOutcome {
                                 claim: "E8",
                                 processor: ProbeProcessor::Paypal,
@@ -1808,7 +1931,9 @@ async fn run_paypal_probes_with_env_ttl_result(
             Err(err) => {
                 let classified = classify_capture_error(&err);
                 let reread = paypal.retrieve_order(&unapproved.id).await;
-                let no_capture = reread.as_ref().is_ok_and(|o| !o.has_any_capture());
+                let no_capture = reread
+                    .as_ref()
+                    .is_ok_and(|o| o.id == unapproved.id && !o.has_any_capture());
                 outcomes.push(ProbeOutcome {
                     claim: "E13",
                     processor: ProbeProcessor::Paypal,
@@ -1848,6 +1973,21 @@ async fn run_paypal_probes_with_env_ttl_result(
     if let Some(approved_id) = opts.approved_order_id.as_deref() {
         let prior_state: Option<(HashSet<String>, CaptureSnapshot)> =
             match paypal.retrieve_order(approved_id).await {
+                Ok(before) if before.id != approved_id => {
+                    let msg = format!(
+                        "pre-capture read of {approved_id} returned wrong order id {}",
+                        before.id
+                    );
+                    for claim in ["E16", "E17"] {
+                        outcomes.push(ProbeOutcome {
+                            claim,
+                            processor: ProbeProcessor::Paypal,
+                            status: ProbeStatus::Failed,
+                            detail: msg.clone(),
+                        });
+                    }
+                    None
+                }
                 Ok(before) => {
                     let ids = before.all_captures().map(|c| c.id.clone()).collect();
                     let snap = capture_snapshot(&before);
@@ -1881,14 +2021,30 @@ async fn run_paypal_probes_with_env_ttl_result(
                         .collect();
                     if new_captures.len() == 1 {
                         let expected_cap_id = new_captures.into_iter().next().unwrap();
+                        let captured_expected_status = captured
+                            .capture_by_id(&expected_cap_id)
+                            .and_then(|c| c.status.as_deref());
                         let mut worst_lag = Duration::ZERO;
                         let mut saw_capture = false;
                         let mut last_read_err: Option<String> = None;
+                        let mut intervening_anomalies: Vec<String> = Vec::new();
                         let reads = opts.settle_probe_reads.max(1);
-                        for _ in 0..reads {
+                        for attempt in 1..=reads {
                             match paypal.retrieve_order(approved_id).await {
                                 Ok(read) => {
-                                    if read.capture_by_id(&expected_cap_id).is_some() {
+                                    if let Err(anomaly) = check_immediate_order_read(
+                                        &format!("intervening read #{attempt}"),
+                                        &read,
+                                        approved_id,
+                                        &expected_cap_id,
+                                        captured_expected_status,
+                                        None,
+                                    ) {
+                                        intervening_anomalies.push(anomaly);
+                                    }
+                                    if read.id == approved_id
+                                        && read.capture_by_id(&expected_cap_id).is_some()
+                                    {
                                         saw_capture = true;
                                         worst_lag = worst_lag.max(started.elapsed());
                                         break;
@@ -1909,40 +2065,71 @@ async fn run_paypal_probes_with_env_ttl_result(
                                 ProbeStatus::Failed
                             },
                             detail: format!(
-                                "order {} requested_capture={expected_cap_id} saw_requested_capture={saw_capture} observed_lag_ms={} (5-min gate threshold=300000ms){}",
+                                "order {} requested_capture={expected_cap_id} saw_requested_capture={saw_capture} observed_lag_ms={} (5-min gate threshold=300000ms){}{}",
                                 captured.id,
                                 worst_lag.as_millis(),
                                 last_read_err
                                     .map(|e| format!("; last_read_err={e}"))
-                                    .unwrap_or_default()
+                                    .unwrap_or_default(),
+                                if intervening_anomalies.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(
+                                        "; intervening_anomalies={}",
+                                        intervening_anomalies.join(" | ")
+                                    )
+                                }
                             ),
                         });
 
                         let captured_snap = capture_snapshot(&captured);
-                        let prior_clean = prior_snap.completed_ids.is_empty()
-                            && prior_snap.pending_ids.is_empty();
+                        let prior_disallowed = prior_snap.disallowed_other_captures(None);
+                        let prior_clean = prior_disallowed.is_empty();
+                        let intervening_reads_clean = intervening_anomalies.is_empty();
                         let replay = paypal.capture_order(approved_id, &req0).await;
+                        let mut replayed_expected_status: Option<String> = None;
                         let (replay_ok, replay_detail) = match &replay {
                             Ok(replayed) => {
                                 let replayed_snap = capture_snapshot(replayed);
-                                let same_order = replayed.id == captured.id;
+                                replayed_expected_status = replayed
+                                    .capture_by_id(&expected_cap_id)
+                                    .and_then(|c| c.status.clone());
+                                let same_order =
+                                    captured.id == approved_id && replayed.id == approved_id;
                                 let matches_id = replayed.capture_by_id(&expected_cap_id).is_some();
                                 let captures_match = immediate_replay_captures_match(
                                     &captured_snap,
                                     &replayed_snap,
                                     &expected_cap_id,
                                 );
-                                let ok = same_order && matches_id && prior_clean && captures_match;
+                                let ok = same_order
+                                    && matches_id
+                                    && prior_clean
+                                    && intervening_reads_clean
+                                    && captures_match;
                                 (
                                     ok,
                                     format!(
-                                        "same_order={same_order} matched_capture_id={matches_id} prior_clean={prior_clean} captures_match={captures_match} captures={:?}/{:?} completed_ids={:?}/{:?} pending_ids={:?}/{:?}",
+                                        "same_order={same_order} matched_capture_id={matches_id} prior_clean={prior_clean} intervening_reads_clean={intervening_reads_clean} captures_match={captures_match} captures={:?}/{:?} completed_ids={:?}/{:?} pending_ids={:?}/{:?}{}{}",
                                         replayed_snap.all_captures,
                                         captured_snap.all_captures,
                                         replayed_snap.completed_ids,
                                         captured_snap.completed_ids,
                                         replayed_snap.pending_ids,
                                         captured_snap.pending_ids,
+                                        if prior_disallowed.is_empty() {
+                                            String::new()
+                                        } else {
+                                            format!(" prior_disallowed={prior_disallowed:?}")
+                                        },
+                                        if intervening_anomalies.is_empty() {
+                                            String::new()
+                                        } else {
+                                            format!(
+                                                " intervening_anomalies={}",
+                                                intervening_anomalies.join(" | ")
+                                            )
+                                        }
                                     ),
                                 )
                             }
@@ -1956,14 +2143,38 @@ async fn run_paypal_probes_with_env_ttl_result(
                             n.as_deref() == Some("ORDER_ALREADY_CAPTURED")
                                 || issues.iter().any(|i| i == "ORDER_ALREADY_CAPTURED")
                         });
+                        let (post_imm_ok, post_imm_note) = if replay_ok && already_captured {
+                            match paypal.retrieve_order(approved_id).await {
+                                Ok(after_imm) => match check_immediate_order_read(
+                                    "post-replay immediate read",
+                                    &after_imm,
+                                    approved_id,
+                                    &expected_cap_id,
+                                    captured_expected_status,
+                                    replayed_expected_status.as_deref(),
+                                ) {
+                                    Ok(()) => (true, String::new()),
+                                    Err(err_msg) => (false, format!("; {err_msg}")),
+                                },
+                                Err(err) => (
+                                    false,
+                                    format!(
+                                        "; post-replay immediate read of {approved_id} failed: {}",
+                                        format_paypal_err_shape(&err)
+                                    ),
+                                ),
+                            }
+                        } else {
+                            (true, String::new())
+                        };
                         let immediate_detail = format!(
-                            "same-id replay ({replay_detail}); new-id reply={}",
+                            "same-id replay ({replay_detail}); new-id reply={}{post_imm_note}",
                             match &second {
                                 Ok(_) => "unexpected 2xx".to_owned(),
                                 Err(e) => format_paypal_err_shape(e),
                             }
                         );
-                        if !(replay_ok && already_captured) {
+                        if !(replay_ok && already_captured && post_imm_ok) {
                             outcomes.push(ProbeOutcome {
                                 claim: "E16",
                                 processor: ProbeProcessor::Paypal,
@@ -1988,6 +2199,8 @@ async fn run_paypal_probes_with_env_ttl_result(
                             match paypal.retrieve_order(ret_order).await {
                                 Ok(before_ret) => {
                                     let before_snap = capture_snapshot(&before_ret);
+                                    let before_disallowed =
+                                        before_snap.disallowed_other_captures(Some(ret_cap));
                                     let expected_cap_entries = before_ret
                                         .all_captures()
                                         .filter(|c| c.id == ret_cap)
@@ -1995,6 +2208,7 @@ async fn run_paypal_probes_with_env_ttl_result(
                                     if before_ret.id != ret_order
                                         || before_snap.completed_ids != expected_completed
                                         || !before_snap.pending_ids.is_empty()
+                                        || !before_disallowed.is_empty()
                                         || expected_cap_entries != 1
                                     {
                                         outcomes.push(ProbeOutcome {
@@ -2002,7 +2216,7 @@ async fn run_paypal_probes_with_env_ttl_result(
                                             processor: ProbeProcessor::Paypal,
                                             status: ProbeStatus::Failed,
                                             detail: format!(
-                                                "{immediate_detail}; pre-replay retention order {ret_order} mismatch (order_id={}, expected_completed={expected_completed:?}, before_completed={:?}, before_pending={:?}, before_captures={:?})",
+                                                "{immediate_detail}; pre-replay retention order {ret_order} mismatch (order_id={}, expected_completed={expected_completed:?}, before_completed={:?}, before_pending={:?}, before_disallowed={before_disallowed:?}, before_captures={:?})",
                                                 before_ret.id,
                                                 before_snap.completed_ids,
                                                 before_snap.pending_ids,
@@ -2063,6 +2277,10 @@ async fn run_paypal_probes_with_env_ttl_result(
                                                         Ok(ret_replayed) => {
                                                             let replayed_snap =
                                                                 capture_snapshot(&ret_replayed);
+                                                            let replay_disallowed = replayed_snap
+                                                                .disallowed_other_captures(Some(
+                                                                    ret_cap,
+                                                                ));
                                                             let replay_matches = ret_replayed.id
                                                                 == ret_order
                                                                 && replayed_snap.all_captures
@@ -2071,14 +2289,15 @@ async fn run_paypal_probes_with_env_ttl_result(
                                                                     == expected_completed
                                                                 && replayed_snap
                                                                     .pending_ids
-                                                                    .is_empty();
+                                                                    .is_empty()
+                                                                && replay_disallowed.is_empty();
                                                             if !replay_matches {
                                                                 outcomes.push(ProbeOutcome {
                                                                     claim: "E16",
                                                                     processor: ProbeProcessor::Paypal,
                                                                     status: ProbeStatus::Failed,
                                                                     detail: format!(
-                                                                        "{immediate_detail}; 6 h retention replay on {ret_order} altered order/captures (order_id={}, expected_completed={expected_completed:?}, before_captures={:?}, replayed_captures={:?}, replayed_completed={:?}, replayed_pending={:?})",
+                                                                        "{immediate_detail}; 6 h retention replay on {ret_order} altered order/captures (order_id={}, expected_completed={expected_completed:?}, before_captures={:?}, replayed_captures={:?}, replayed_completed={:?}, replayed_pending={:?}, replayed_disallowed={replay_disallowed:?})",
                                                                         ret_replayed.id,
                                                                         before_snap.all_captures,
                                                                         replayed_snap.all_captures,
@@ -2096,6 +2315,10 @@ async fn run_paypal_probes_with_env_ttl_result(
                                                                             capture_snapshot(
                                                                                 &after_ret,
                                                                             );
+                                                                        let after_disallowed = after_snap
+                                                                            .disallowed_other_captures(
+                                                                                Some(ret_cap),
+                                                                            );
                                                                         let after_matches = after_ret
                                                                             .id
                                                                             == ret_order
@@ -2108,6 +2331,8 @@ async fn run_paypal_probes_with_env_ttl_result(
                                                                                 == expected_completed
                                                                             && after_snap
                                                                                 .pending_ids
+                                                                                .is_empty()
+                                                                            && after_disallowed
                                                                                 .is_empty();
                                                                         if !after_matches {
                                                                             outcomes.push(ProbeOutcome {
@@ -2115,7 +2340,7 @@ async fn run_paypal_probes_with_env_ttl_result(
                                                                                 processor: ProbeProcessor::Paypal,
                                                                                 status: ProbeStatus::Failed,
                                                                                 detail: format!(
-                                                                                    "{immediate_detail}; post-replay read of {ret_order} showed capture change (order_id={}, expected_completed={expected_completed:?}, before_captures={:?}, after_captures={:?}, after_completed={:?}, after_pending={:?})",
+                                                                                    "{immediate_detail}; post-replay read of {ret_order} showed capture change (order_id={}, expected_completed={expected_completed:?}, before_captures={:?}, after_captures={:?}, after_completed={:?}, after_pending={:?}, after_disallowed={after_disallowed:?})",
                                                                                     after_ret.id,
                                                                                     before_snap.all_captures,
                                                                                     after_snap.all_captures,
@@ -2434,7 +2659,17 @@ async fn run_paypal_probes_with_env_ttl_result(
                     Ok(order) => {
                         let has_completed_or_pending = order.completed_capture().is_some()
                             || order.pending_capture().is_some();
-                        if !has_completed_or_pending {
+                        if order.id != completed_id {
+                            outcomes.push(ProbeOutcome {
+                                claim: "E14",
+                                processor: ProbeProcessor::Paypal,
+                                status: ProbeStatus::Failed,
+                                detail: format!(
+                                    "completed order read returned wrong id {} (expected {completed_id})",
+                                    order.id
+                                ),
+                            });
+                        } else if !has_completed_or_pending {
                             outcomes.push(ProbeOutcome {
                                 claim: "E14",
                                 processor: ProbeProcessor::Paypal,
