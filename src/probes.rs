@@ -5,7 +5,7 @@
 //! host (`api-m.sandbox.paypal.com`) or a loopback test server. Never logs or
 //! prints secret values.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -816,27 +816,206 @@ fn check_intervening_order_read(
     Ok(())
 }
 
+#[derive(Clone, Debug, Default)]
+struct ObservedOrderTimes {
+    create_time: Option<OffsetDateTime>,
+    earliest_update_time: Option<OffsetDateTime>,
+}
+
+/// Records `order.create_time` and earliest `order.update_time` per order ID
+/// across all reads in a single probe run, failing closed on unparseable
+/// timestamps, conflicting `create_time` values, or any `update_time` preceding
+/// `create_time` (including an earlier read's `update_time` preceding a later
+/// read's `create_time`). Returns the known `create_time` for the order ID.
+fn record_order_timestamps(
+    tracker: &mut HashMap<String, ObservedOrderTimes>,
+    phase: &str,
+    expected_id: &str,
+    order: &PaypalOrder,
+) -> Result<Option<OffsetDateTime>, String> {
+    if order.create_time.is_some() && order.created_at().is_none() {
+        return Err(format!(
+            "{phase} of order {expected_id} has unparseable create_time={:?}",
+            order.create_time
+        ));
+    }
+    if order.update_time.is_some() && order.updated_at().is_none() {
+        return Err(format!(
+            "{phase} of order {expected_id} has unparseable update_time={:?}",
+            order.update_time
+        ));
+    }
+    let entry = tracker.entry(expected_id.trim().to_owned()).or_default();
+    if let Some(ct) = order.created_at() {
+        if let Some(prev_ct) = entry.create_time {
+            if ct != prev_ct {
+                return Err(format!(
+                    "{phase} of order {expected_id} returned contradictory create_time ({}) != earlier create_time ({})",
+                    format_rfc3339_instant(ct),
+                    format_rfc3339_instant(prev_ct),
+                ));
+            }
+        } else {
+            if let Some(prev_ut) = entry.earliest_update_time {
+                if prev_ut < ct {
+                    return Err(format!(
+                        "{phase} of order {expected_id} returned create_time ({}) after earlier update_time ({})",
+                        format_rfc3339_instant(ct),
+                        format_rfc3339_instant(prev_ut),
+                    ));
+                }
+            }
+            entry.create_time = Some(ct);
+        }
+    }
+    if let Some(ut) = order.updated_at() {
+        if let Some(known_ct) = entry.create_time {
+            if ut < known_ct {
+                return Err(format!(
+                    "{phase} of order {expected_id} returned update_time ({}) preceding create_time ({})",
+                    format_rfc3339_instant(ut),
+                    format_rfc3339_instant(known_ct),
+                ));
+            }
+        }
+        entry.earliest_update_time =
+            Some(entry.earliest_update_time.map_or(ut, |prev| prev.min(ut)));
+    }
+    Ok(entry.create_time)
+}
+
+#[derive(Clone, Debug, Default)]
+struct ObservedCaptureTimes {
+    create_time: Option<OffsetDateTime>,
+    earliest_update_time: Option<OffsetDateTime>,
+}
+
+/// Records `create_time` and earliest `update_time` for a capture across reads,
+/// rejecting unparseable timestamps, contradictory `create_time` values, any
+/// capture timestamp preceding the known order `create_time`, or any capture
+/// `update_time` (from this or an earlier read) preceding capture `create_time`.
+fn record_capture_timestamps(
+    times: &mut ObservedCaptureTimes,
+    phase: &str,
+    order_id: &str,
+    cap_id: &str,
+    order: &PaypalOrder,
+    known_order_ct: Option<OffsetDateTime>,
+) -> Result<(), String> {
+    let expected_cap = order.capture_by_id(cap_id);
+    if expected_cap.is_some_and(|c| c.create_time.is_some() && c.created_at().is_none()) {
+        return Err(format!(
+            "{phase} of capture {cap_id} on order {order_id} has unparseable create_time={:?}",
+            expected_cap.and_then(|c| c.create_time.as_deref())
+        ));
+    }
+    if expected_cap.is_some_and(|c| c.update_time.is_some() && c.updated_at().is_none()) {
+        return Err(format!(
+            "{phase} of capture {cap_id} on order {order_id} has unparseable update_time={:?}",
+            expected_cap.and_then(|c| c.update_time.as_deref())
+        ));
+    }
+    let cap_ct = expected_cap.and_then(crate::paypal::Capture::created_at);
+    let cap_ut = expected_cap.and_then(crate::paypal::Capture::updated_at);
+    if let Some(ct) = cap_ct {
+        if let Some(order_ct) = known_order_ct {
+            if ct < order_ct {
+                return Err(format!(
+                    "{phase} of capture {cap_id} on order {order_id} create_time ({}) precedes order create_time ({})",
+                    format_rfc3339_instant(ct),
+                    format_rfc3339_instant(order_ct),
+                ));
+            }
+        }
+        if let Some(prev_ct) = times.create_time {
+            if ct != prev_ct {
+                return Err(format!(
+                    "{phase} of capture {cap_id} on order {order_id} returned contradictory create_time ({}) != earlier create_time ({})",
+                    format_rfc3339_instant(ct),
+                    format_rfc3339_instant(prev_ct),
+                ));
+            }
+        } else {
+            if let Some(prev_ut) = times.earliest_update_time {
+                if prev_ut < ct {
+                    return Err(format!(
+                        "{phase} of capture {cap_id} on order {order_id} returned create_time ({}) after earlier capture update_time ({})",
+                        format_rfc3339_instant(ct),
+                        format_rfc3339_instant(prev_ut),
+                    ));
+                }
+            }
+            times.create_time = Some(ct);
+        }
+    }
+    if let Some(ut) = cap_ut {
+        if let Some(order_ct) = known_order_ct {
+            if ut < order_ct {
+                return Err(format!(
+                    "{phase} of capture {cap_id} on order {order_id} update_time ({}) precedes order create_time ({})",
+                    format_rfc3339_instant(ut),
+                    format_rfc3339_instant(order_ct),
+                ));
+            }
+        }
+        if let Some(known_ct) = times.create_time {
+            if ut < known_ct {
+                return Err(format!(
+                    "{phase} of capture {cap_id} on order {order_id} update_time ({}) precedes capture create_time ({})",
+                    format_rfc3339_instant(ut),
+                    format_rfc3339_instant(known_ct),
+                ));
+            }
+        }
+        times.earliest_update_time =
+            Some(times.earliest_update_time.map_or(ut, |prev| prev.min(ut)));
+    }
+    if let Some(order_ct) = known_order_ct {
+        if let Some(known_ct) = times.create_time {
+            if known_ct < order_ct {
+                return Err(format!(
+                    "{phase} of capture {cap_id} on order {order_id} earlier create_time ({}) precedes order create_time ({})",
+                    format_rfc3339_instant(known_ct),
+                    format_rfc3339_instant(order_ct),
+                ));
+            }
+        }
+        if let Some(earliest_ut) = times.earliest_update_time {
+            if earliest_ut < order_ct {
+                return Err(format!(
+                    "{phase} of capture {cap_id} on order {order_id} earlier update_time ({}) precedes order create_time ({})",
+                    format_rfc3339_instant(earliest_ut),
+                    format_rfc3339_instant(order_ct),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 struct E16ObservedOrder {
     order_id: String,
     expected_cap_id: String,
     snapshot: CaptureSnapshot,
+    cap_times: ObservedCaptureTimes,
     is_retention: bool,
-    retention_timestamps: Option<(
-        OffsetDateTime,
-        OffsetDateTime,
-        Option<OffsetDateTime>,
-        time::Duration,
-    )>,
+    /// `(order_ct, ret_at, required_retention)` populated when E16 passed on
+    /// this retention order so a later E14 read must also satisfy the 6 h age
+    /// floor.
+    retention_age_floor: Option<(OffsetDateTime, OffsetDateTime, time::Duration)>,
 }
 
 /// Validates a later E14 read of an order ID shared with E16's immediate
 /// (`--paypal-approved-order`) or retention (`--paypal-retention-order`) sample
 /// so E16 can never stay `Passed` (or `Skipped`) when E14 observes a second
-/// payment, vanished capture, wrong order ID, decode/shape failure, or
-/// contradictory retention timestamps in the same run.
+/// payment, vanished capture, wrong order ID, decode/shape failure, conflicting
+/// order/capture timestamps (including earlier capture `update_time` preceding a
+/// later-supplied `create_time`), or an insufficiently aged retention capture.
 fn check_shared_order_against_e16(
     obs: &E16ObservedOrder,
     read: &Result<PaypalOrder, PaypalError>,
+    e14_ts_err: Option<&str>,
+    known_order_ct: Option<OffsetDateTime>,
     now: OffsetDateTime,
 ) -> Result<(), String> {
     let order = match read {
@@ -849,6 +1028,12 @@ fn check_shared_order_against_e16(
             ));
         }
     };
+    if let Some(ts_err) = e14_ts_err {
+        return Err(format!(
+            "later E14 read of shared order {} had conflicting timestamps: {ts_err}",
+            obs.order_id
+        ));
+    }
     let e14_snap = capture_snapshot(order);
     if !obs.is_retention {
         if order.id != obs.order_id
@@ -865,6 +1050,15 @@ fn check_shared_order_against_e16(
                 e14_snap.pending_ids,
             ));
         }
+        let mut cap_times = obs.cap_times.clone();
+        record_capture_timestamps(
+            &mut cap_times,
+            "later E14 read",
+            &obs.order_id,
+            &obs.expected_cap_id,
+            order,
+            known_order_ct,
+        )?;
         return Ok(());
     }
     let expected_completed = vec![obs.expected_cap_id.clone()];
@@ -890,9 +1084,21 @@ fn check_shared_order_against_e16(
             e14_snap.pending_ids,
         ));
     }
-    if let Some((order_ct, ret_at, observed_cap_ct, required_retention)) = obs.retention_timestamps
-    {
-        let (e14_cap_ct, e14_cap_ut) = inspect_retention_response_timestamps(
+    let effective_order_ct = obs
+        .retention_age_floor
+        .map(|(order_ct, _, _)| order_ct)
+        .or(known_order_ct);
+    let mut cap_times = obs.cap_times.clone();
+    record_capture_timestamps(
+        &mut cap_times,
+        "later E14 read",
+        &obs.order_id,
+        &obs.expected_cap_id,
+        order,
+        effective_order_ct,
+    )?;
+    if let Some((order_ct, ret_at, required_retention)) = obs.retention_age_floor {
+        let _ = inspect_retention_response_timestamps(
             "later E14 read",
             order,
             &obs.order_id,
@@ -900,29 +1106,7 @@ fn check_shared_order_against_e16(
             order_ct,
             ret_at,
         )?;
-        if let (Some(prev_ct), Some(new_ct)) = (observed_cap_ct, e14_cap_ct) {
-            if new_ct != prev_ct {
-                return Err(format!(
-                    "later E14 read of shared retention order {} returned contradictory capture create_time for {} (prior={}, e14={})",
-                    obs.order_id,
-                    obs.expected_cap_id,
-                    format_rfc3339_instant(prev_ct),
-                    format_rfc3339_instant(new_ct),
-                ));
-            }
-        }
-        if let (Some(ct), Some(ut)) = (observed_cap_ct.or(e14_cap_ct), e14_cap_ut) {
-            if ut < ct {
-                return Err(format!(
-                    "later E14 read of shared retention order {} returned capture {} update_time ({}) preceding create_time ({})",
-                    obs.order_id,
-                    obs.expected_cap_id,
-                    format_rfc3339_instant(ut),
-                    format_rfc3339_instant(ct),
-                ));
-            }
-        }
-        if let Some(ct) = e14_cap_ct {
+        if let Some(ct) = cap_times.create_time {
             let elapsed = now - ret_at.max(ct);
             if elapsed < required_retention {
                 return Err(format!(
@@ -937,6 +1121,367 @@ fn check_shared_order_against_e16(
         }
     }
     Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum E8Verdict {
+    AutoCaptured,
+    NotAutoCaptured,
+    Skipped,
+    Failed,
+}
+
+#[derive(Clone, Debug)]
+struct E8Evaluation {
+    verdict: E8Verdict,
+    status: ProbeStatus,
+    detail: String,
+    intent: Option<String>,
+    is_paypal_wallet: bool,
+    processing_instruction: Option<String>,
+}
+
+struct E8ObservedOrder {
+    order_id: String,
+    first_eval: E8Evaluation,
+    create_ids: (String, String),
+}
+
+/// Evaluates an instructed PayPal wallet order for claim E8 using identical
+/// criteria on both E8's initial read and any later shared E14 read. Only
+/// captures whose own status is `COMPLETED` or `PENDING` count as auto-captured
+/// (a `COMPLETED` order with only `DECLINED`, `FAILED`, `REFUNDED`,
+/// `PARTIALLY_REFUNDED`, `REVERSED`, or unknown captures stays inconclusive).
+fn evaluate_e8_order(
+    order: &PaypalOrder,
+    expected_id: &str,
+    approved_instructed_at: Option<OffsetDateTime>,
+    known_order_ct: Option<OffsetDateTime>,
+    now: OffsetDateTime,
+    create_ids: (&str, &str),
+) -> E8Evaluation {
+    let intent = order.intent.clone();
+    let is_paypal_wallet = order.is_paypal_wallet_payment_source();
+    let processing_instruction = order.processing_instruction.clone();
+    let make = |verdict: E8Verdict, status: ProbeStatus, detail: String| E8Evaluation {
+        verdict,
+        status,
+        detail,
+        intent: intent.clone(),
+        is_paypal_wallet,
+        processing_instruction: processing_instruction.clone(),
+    };
+
+    if order.id != expected_id {
+        return make(
+            E8Verdict::Failed,
+            ProbeStatus::Failed,
+            format!(
+                "instructed order read returned wrong id {} (expected {expected_id})",
+                order.id
+            ),
+        );
+    }
+    if order.intent.as_deref() != Some("CAPTURE") {
+        return make(
+            E8Verdict::Failed,
+            ProbeStatus::Failed,
+            format!(
+                "order {} has intent={:?} (expected CAPTURE); cannot establish PayPal wallet auto-capture",
+                order.id, order.intent
+            ),
+        );
+    }
+    if !is_paypal_wallet {
+        return make(
+            E8Verdict::Failed,
+            ProbeStatus::Failed,
+            format!(
+                "order {} payment_source={:?} is not a PayPal wallet payment (expected payment_source.paypal only); cannot establish PayPal wallet auto-capture",
+                order.id, order.payment_source
+            ),
+        );
+    }
+    if order.processing_instruction.as_deref() != Some(PAYPAL_AUTO_CAPTURE_INSTRUCTION) {
+        return make(
+            E8Verdict::Skipped,
+            ProbeStatus::Skipped,
+            format!(
+                "order {} has processing_instruction={:?} (expected {PAYPAL_AUTO_CAPTURE_INSTRUCTION}); cannot confirm E8",
+                order.id, order.processing_instruction
+            ),
+        );
+    }
+    if order.create_time.is_some() && order.created_at().is_none() {
+        return make(
+            E8Verdict::Failed,
+            ProbeStatus::Failed,
+            format!(
+                "instructed order {} has unparseable create_time={:?}",
+                order.id, order.create_time
+            ),
+        );
+    }
+    if order.update_time.is_some() && order.updated_at().is_none() {
+        return make(
+            E8Verdict::Failed,
+            ProbeStatus::Failed,
+            format!(
+                "instructed order {} has unparseable update_time={:?}",
+                order.id, order.update_time
+            ),
+        );
+    }
+    let effective_ct = order.created_at().or(known_order_ct);
+    if let (Some(created_at), Some(supplied_at)) = (effective_ct, approved_instructed_at) {
+        if supplied_at < created_at {
+            return make(
+                E8Verdict::Failed,
+                ProbeStatus::Failed,
+                format!(
+                    "supplied --paypal-approved-instructed-at ({}) precedes instructed order {} create_time ({})",
+                    format_rfc3339_instant(supplied_at),
+                    order.id,
+                    format_rfc3339_instant(created_at)
+                ),
+            );
+        }
+    }
+    if let (Some(created_at), Some(updated_at)) = (effective_ct, order.updated_at()) {
+        if updated_at < created_at {
+            return make(
+                E8Verdict::Failed,
+                ProbeStatus::Failed,
+                format!(
+                    "instructed order {} update_time ({}) precedes create_time ({})",
+                    order.id,
+                    format_rfc3339_instant(updated_at),
+                    format_rfc3339_instant(created_at)
+                ),
+            );
+        }
+    }
+
+    let status = order.status.as_deref();
+    let has_any_cap = order.has_any_capture();
+    let has_completed_or_pending_cap =
+        order.completed_capture().is_some() || order.pending_capture().is_some();
+    if has_completed_or_pending_cap {
+        return make(
+            E8Verdict::AutoCaptured,
+            ProbeStatus::Passed,
+            format!(
+                "instructed wallet order {} auto-captured on approval (status={status:?}, captures={}; paypal_auto_capture=true); create with/without accepted ({}, {})",
+                order.id,
+                order.all_captures().count(),
+                create_ids.0,
+                create_ids.1
+            ),
+        );
+    }
+    if status == Some("APPROVED") && !has_any_cap {
+        if effective_ct.is_none() {
+            return make(
+                E8Verdict::Skipped,
+                ProbeStatus::Skipped,
+                format!(
+                    "instructed order {} is APPROVED with 0 captures but lacks valid RFC3339 create_time; cannot verify observation window",
+                    order.id
+                ),
+            );
+        }
+        let observed_since = match (approved_instructed_at, order.updated_at()) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let required_settle =
+            time::Duration::try_from(CAPTURE_READ_SETTLE).unwrap_or(time::Duration::MAX);
+        return match observed_since {
+            Some(since) if now - since >= required_settle => {
+                let elapsed = now - since;
+                make(
+                    E8Verdict::NotAutoCaptured,
+                    ProbeStatus::Passed,
+                    format!(
+                        "instructed wallet order {} stayed APPROVED with 0 captures past observation window (elapsed={} >= {}; paypal_auto_capture=false); create with/without accepted ({}, {})",
+                        order.id,
+                        format_elapsed_duration(elapsed),
+                        format_elapsed_duration(required_settle),
+                        create_ids.0,
+                        create_ids.1
+                    ),
+                )
+            }
+            Some(since) => {
+                let elapsed = now - since;
+                make(
+                    E8Verdict::Skipped,
+                    ProbeStatus::Skipped,
+                    format!(
+                        "instructed order {} is APPROVED with 0 captures, but observation window has not elapsed (elapsed={} < required={}); auto-capture result still inconclusive",
+                        order.id,
+                        format_elapsed_duration(elapsed),
+                        format_elapsed_duration(required_settle)
+                    ),
+                )
+            }
+            None => make(
+                E8Verdict::Skipped,
+                ProbeStatus::Skipped,
+                format!(
+                    "instructed order {} is APPROVED with 0 captures but lacks RFC3339 update_time (or --paypal-approved-instructed-at); cannot verify observation window since approval",
+                    order.id
+                ),
+            ),
+        };
+    }
+
+    make(
+        E8Verdict::Skipped,
+        ProbeStatus::Skipped,
+        format!(
+            "instructed order {} has status={status:?} captures={} with no COMPLETED/PENDING capture (post-approval outcome inconclusive)",
+            order.id,
+            order.all_captures().count()
+        ),
+    )
+}
+
+/// Reconciles E8's initial read with a later E14 read on the same order ID.
+/// Returns `Some((new_status, new_detail, replace_detail))` when E8 must be
+/// updated (downgraded to `Failed` on decode/order/metadata/auto-capture
+/// contradiction, or downgraded from `Passed` to `Skipped` when the second read
+/// renders the sample inconclusive without a hard contradiction).
+fn reconcile_e8_second_read(
+    obs: &E8ObservedOrder,
+    e14_read: &Result<PaypalOrder, PaypalError>,
+    e14_ts_err: Option<&str>,
+    known_order_ct: Option<OffsetDateTime>,
+    approved_instructed_at: Option<OffsetDateTime>,
+    now: OffsetDateTime,
+) -> Option<(ProbeStatus, String, bool)> {
+    if obs.first_eval.verdict == E8Verdict::Failed {
+        return None;
+    }
+    let order = match e14_read {
+        Ok(order) => order,
+        Err(err) => {
+            return Some((
+                ProbeStatus::Failed,
+                format!(
+                    "later E14 read of shared instructed order {} failed: {}",
+                    obs.order_id,
+                    format_paypal_err_shape(err)
+                ),
+                false,
+            ));
+        }
+    };
+    if order.id != obs.order_id {
+        return Some((
+            ProbeStatus::Failed,
+            format!(
+                "later E14 read of shared instructed order {} returned wrong order id {}",
+                obs.order_id, order.id
+            ),
+            false,
+        ));
+    }
+    if let Some(ts_err) = e14_ts_err {
+        return Some((
+            ProbeStatus::Failed,
+            format!(
+                "later E14 read of shared instructed order {} had conflicting timestamps: {ts_err}",
+                obs.order_id
+            ),
+            false,
+        ));
+    }
+    let second_eval = evaluate_e8_order(
+        order,
+        &obs.order_id,
+        approved_instructed_at,
+        known_order_ct,
+        now,
+        (&obs.create_ids.0, &obs.create_ids.1),
+    );
+    if second_eval.intent != obs.first_eval.intent {
+        return Some((
+            ProbeStatus::Failed,
+            format!(
+                "later E14 read of shared instructed order {} changed intent ({:?} -> {:?})",
+                obs.order_id, obs.first_eval.intent, second_eval.intent
+            ),
+            false,
+        ));
+    }
+    if second_eval.is_paypal_wallet != obs.first_eval.is_paypal_wallet {
+        return Some((
+            ProbeStatus::Failed,
+            format!(
+                "later E14 read of shared instructed order {} changed wallet payment_source (was_wallet={} -> now_wallet={}, payment_source={:?})",
+                obs.order_id,
+                obs.first_eval.is_paypal_wallet,
+                second_eval.is_paypal_wallet,
+                order.payment_source
+            ),
+            false,
+        ));
+    }
+    if second_eval.processing_instruction != obs.first_eval.processing_instruction {
+        return Some((
+            ProbeStatus::Failed,
+            format!(
+                "later E14 read of shared instructed order {} changed processing_instruction ({:?} -> {:?})",
+                obs.order_id,
+                obs.first_eval.processing_instruction,
+                second_eval.processing_instruction
+            ),
+            false,
+        ));
+    }
+    if second_eval.verdict == E8Verdict::Failed {
+        return Some((
+            ProbeStatus::Failed,
+            format!(
+                "later E14 read of shared instructed order {} failed E8 checks: {}",
+                obs.order_id, second_eval.detail
+            ),
+            false,
+        ));
+    }
+    match (obs.first_eval.verdict, second_eval.verdict) {
+        (E8Verdict::AutoCaptured, E8Verdict::AutoCaptured)
+        | (E8Verdict::NotAutoCaptured, E8Verdict::NotAutoCaptured)
+        | (E8Verdict::Skipped, _) => None,
+        (E8Verdict::AutoCaptured, E8Verdict::NotAutoCaptured | E8Verdict::Skipped) => Some((
+            ProbeStatus::Failed,
+            format!(
+                "later E14 read of shared instructed order {} lost its COMPLETED/PENDING capture ({})",
+                obs.order_id, second_eval.detail
+            ),
+            false,
+        )),
+        (E8Verdict::NotAutoCaptured, E8Verdict::AutoCaptured) => Some((
+            ProbeStatus::Failed,
+            format!(
+                "later E14 read of shared instructed order {} observed COMPLETED/PENDING capture after E8 reported 0 captures ({})",
+                obs.order_id, second_eval.detail
+            ),
+            false,
+        )),
+        (E8Verdict::NotAutoCaptured, E8Verdict::Skipped) => Some((
+            ProbeStatus::Skipped,
+            format!(
+                "later E14 read of shared instructed order {} rendered E8 inconclusive: {}",
+                obs.order_id, second_eval.detail
+            ),
+            true,
+        )),
+        (E8Verdict::Failed, _) | (_, E8Verdict::Failed) => unreachable!(),
+    }
 }
 
 /// Formats an RFC 3339 instant (with fractional seconds when present) for
@@ -1654,7 +2199,8 @@ async fn run_paypal_probes_with_env_ttl_result(
     });
 
     let now = opts.now.unwrap_or_else(OffsetDateTime::now_utc);
-    let mut e8_observed_order: Option<(String, bool)> = None;
+    let mut order_times: HashMap<String, ObservedOrderTimes> = HashMap::new();
+    let mut e8_observed_order: Option<E8ObservedOrder> = None;
     let mut e16_observed_orders: Vec<E16ObservedOrder> = Vec::new();
 
     // E8 (FV-3 gate step 1): create WITH and WITHOUT processing_instruction.
@@ -1691,207 +2237,38 @@ async fn run_paypal_probes_with_env_ttl_result(
             if let Some(inst_id) = opts.approved_instructed_order_id.as_deref() {
                 match paypal.retrieve_order(inst_id).await {
                     Ok(order) => {
-                        if order.id != inst_id {
-                            outcomes.push(ProbeOutcome {
-                                claim: "E8",
-                                processor: ProbeProcessor::Paypal,
-                                status: ProbeStatus::Failed,
-                                detail: format!(
-                                    "instructed order read returned wrong id {} (expected {inst_id})",
-                                    order.id
-                                ),
-                            });
-                        } else if order.intent.as_deref() != Some("CAPTURE") {
-                            outcomes.push(ProbeOutcome {
-                                claim: "E8",
-                                processor: ProbeProcessor::Paypal,
-                                status: ProbeStatus::Failed,
-                                detail: format!(
-                                    "order {} has intent={:?} (expected CAPTURE); cannot establish PayPal wallet auto-capture",
-                                    order.id, order.intent
-                                ),
-                            });
-                        } else if !order.is_paypal_wallet_payment_source() {
-                            outcomes.push(ProbeOutcome {
-                                claim: "E8",
-                                processor: ProbeProcessor::Paypal,
-                                status: ProbeStatus::Failed,
-                                detail: format!(
-                                    "order {} payment_source={:?} is not a PayPal wallet payment (expected payment_source.paypal only); cannot establish PayPal wallet auto-capture",
-                                    order.id, order.payment_source
-                                ),
-                            });
-                        } else if order.processing_instruction.as_deref()
-                            != Some(PAYPAL_AUTO_CAPTURE_INSTRUCTION)
-                        {
-                            outcomes.push(ProbeOutcome {
-                                claim: "E8",
-                                processor: ProbeProcessor::Paypal,
-                                status: ProbeStatus::Skipped,
-                                detail: format!(
-                                    "order {} has processing_instruction={:?} (expected {PAYPAL_AUTO_CAPTURE_INSTRUCTION}); cannot confirm E8",
-                                    order.id, order.processing_instruction
-                                ),
-                            });
-                        } else if order.create_time.is_some() && order.created_at().is_none() {
-                            outcomes.push(ProbeOutcome {
-                                claim: "E8",
-                                processor: ProbeProcessor::Paypal,
-                                status: ProbeStatus::Failed,
-                                detail: format!(
-                                    "instructed order {} has unparseable create_time={:?}",
-                                    order.id, order.create_time
-                                ),
-                            });
-                        } else if order.update_time.is_some() && order.updated_at().is_none() {
-                            outcomes.push(ProbeOutcome {
-                                claim: "E8",
-                                processor: ProbeProcessor::Paypal,
-                                status: ProbeStatus::Failed,
-                                detail: format!(
-                                    "instructed order {} has unparseable update_time={:?}",
-                                    order.id, order.update_time
-                                ),
-                            });
-                        } else if order
-                            .created_at()
-                            .zip(opts.approved_instructed_at)
-                            .is_some_and(|(created_at, supplied_at)| supplied_at < created_at)
-                        {
-                            let created_at = order.created_at().unwrap();
-                            let supplied_at = opts.approved_instructed_at.unwrap();
-                            outcomes.push(ProbeOutcome {
-                                claim: "E8",
-                                processor: ProbeProcessor::Paypal,
-                                status: ProbeStatus::Failed,
-                                detail: format!(
-                                    "supplied --paypal-approved-instructed-at ({}) precedes instructed order {} create_time ({})",
-                                    format_rfc3339_instant(supplied_at),
-                                    order.id,
-                                    format_rfc3339_instant(created_at)
-                                ),
-                            });
-                        } else if order
-                            .created_at()
-                            .zip(order.updated_at())
-                            .is_some_and(|(created_at, updated_at)| updated_at < created_at)
-                        {
-                            let created_at = order.created_at().unwrap();
-                            let updated_at = order.updated_at().unwrap();
-                            outcomes.push(ProbeOutcome {
-                                claim: "E8",
-                                processor: ProbeProcessor::Paypal,
-                                status: ProbeStatus::Failed,
-                                detail: format!(
-                                    "instructed order {} update_time ({}) precedes create_time ({})",
-                                    order.id,
-                                    format_rfc3339_instant(updated_at),
-                                    format_rfc3339_instant(created_at)
-                                ),
-                            });
+                        let known_ct = if order.id == inst_id {
+                            record_order_timestamps(
+                                &mut order_times,
+                                "E8 instructed order read",
+                                inst_id,
+                                &order,
+                            )
+                            .ok()
+                            .flatten()
                         } else {
-                            let status = order.status.as_deref();
-                            let has_cap = order.has_any_capture();
-                            if has_cap
-                                && (status == Some("COMPLETED")
-                                    || order.completed_capture().is_some()
-                                    || order.pending_capture().is_some())
-                            {
-                                e8_observed_order = Some((inst_id.to_owned(), true));
-                                outcomes.push(ProbeOutcome {
-                                    claim: "E8",
-                                    processor: ProbeProcessor::Paypal,
-                                    status: ProbeStatus::Passed,
-                                    detail: format!(
-                                        "instructed wallet order {} auto-captured on approval (status={status:?}, captures={}; paypal_auto_capture=true); create with/without accepted ({}, {})",
-                                        order.id,
-                                        order.all_captures().count(),
-                                        w.id,
-                                        wo.id
-                                    ),
-                                });
-                            } else if status == Some("APPROVED") && !has_cap {
-                                // Require order create_time so an approval timestamp
-                                // before creation can never slip past validation, and
-                                // never fall back to create_time alone for the wait.
-                                if order.created_at().is_none() {
-                                    outcomes.push(ProbeOutcome {
-                                        claim: "E8",
-                                        processor: ProbeProcessor::Paypal,
-                                        status: ProbeStatus::Skipped,
-                                        detail: format!(
-                                            "instructed order {} is APPROVED with 0 captures but lacks valid RFC3339 create_time; cannot verify observation window",
-                                            order.id
-                                        ),
-                                    });
-                                } else {
-                                    let observed_since =
-                                        match (opts.approved_instructed_at, order.updated_at()) {
-                                            (Some(a), Some(b)) => Some(a.max(b)),
-                                            (Some(a), None) => Some(a),
-                                            (None, Some(b)) => Some(b),
-                                            (None, None) => None,
-                                        };
-                                    let required_settle =
-                                        time::Duration::try_from(CAPTURE_READ_SETTLE)
-                                            .unwrap_or(time::Duration::MAX);
-                                    match observed_since {
-                                        Some(since) if now - since >= required_settle => {
-                                            let elapsed = now - since;
-                                            e8_observed_order = Some((inst_id.to_owned(), false));
-                                            outcomes.push(ProbeOutcome {
-                                                claim: "E8",
-                                                processor: ProbeProcessor::Paypal,
-                                                status: ProbeStatus::Passed,
-                                                detail: format!(
-                                                    "instructed wallet order {} stayed APPROVED with 0 captures past observation window (elapsed={} >= {}; paypal_auto_capture=false); create with/without accepted ({}, {})",
-                                                    order.id,
-                                                    format_elapsed_duration(elapsed),
-                                                    format_elapsed_duration(required_settle),
-                                                    w.id,
-                                                    wo.id
-                                                ),
-                                            });
-                                        }
-                                        Some(since) => {
-                                            let elapsed = now - since;
-                                            outcomes.push(ProbeOutcome {
-                                                claim: "E8",
-                                                processor: ProbeProcessor::Paypal,
-                                                status: ProbeStatus::Skipped,
-                                                detail: format!(
-                                                    "instructed order {} is APPROVED with 0 captures, but observation window has not elapsed (elapsed={} < required={}); auto-capture result still inconclusive",
-                                                    order.id,
-                                                    format_elapsed_duration(elapsed),
-                                                    format_elapsed_duration(required_settle)
-                                                ),
-                                            });
-                                        }
-                                        None => {
-                                            outcomes.push(ProbeOutcome {
-                                                claim: "E8",
-                                                processor: ProbeProcessor::Paypal,
-                                                status: ProbeStatus::Skipped,
-                                                detail: format!(
-                                                    "instructed order {} is APPROVED with 0 captures but lacks RFC3339 update_time (or --paypal-approved-instructed-at); cannot verify observation window since approval",
-                                                    order.id
-                                                ),
-                                            });
-                                        }
-                                    }
-                                }
-                            } else {
-                                outcomes.push(ProbeOutcome {
-                                    claim: "E8",
-                                    processor: ProbeProcessor::Paypal,
-                                    status: ProbeStatus::Skipped,
-                                    detail: format!(
-                                        "instructed order {} has status={status:?} captures={} (post-approval outcome not yet observed)",
-                                        order.id,
-                                        order.all_captures().count()
-                                    ),
-                                });
-                            }
+                            None
+                        };
+                        let eval = evaluate_e8_order(
+                            &order,
+                            inst_id,
+                            opts.approved_instructed_at,
+                            known_ct,
+                            now,
+                            (&w.id, &wo.id),
+                        );
+                        outcomes.push(ProbeOutcome {
+                            claim: "E8",
+                            processor: ProbeProcessor::Paypal,
+                            status: eval.status,
+                            detail: eval.detail.clone(),
+                        });
+                        if order.id == inst_id {
+                            e8_observed_order = Some(E8ObservedOrder {
+                                order_id: inst_id.to_owned(),
+                                first_eval: eval,
+                                create_ids: (w.id.clone(), wo.id.clone()),
+                            });
                         }
                     }
                     Err(err) => {
@@ -2118,6 +2495,7 @@ async fn run_paypal_probes_with_env_ttl_result(
     // newly requested capture; verify exact capture-id replay +
     // ORDER_ALREADY_CAPTURED + 6 h PayPal-Request-Id retention for E16.
     if let Some(approved_id) = opts.approved_order_id.as_deref() {
+        let mut imm_ts_anomalies: Vec<String> = Vec::new();
         let prior_state: Option<(HashSet<String>, CaptureSnapshot)> =
             match paypal.retrieve_order(approved_id).await {
                 Ok(before) if before.id != approved_id => {
@@ -2136,6 +2514,14 @@ async fn run_paypal_probes_with_env_ttl_result(
                     None
                 }
                 Ok(before) => {
+                    if let Err(err) = record_order_timestamps(
+                        &mut order_times,
+                        "pre-capture read",
+                        approved_id,
+                        &before,
+                    ) {
+                        imm_ts_anomalies.push(err);
+                    }
                     let ids = before.all_captures().map(|c| c.id.clone()).collect();
                     let snap = capture_snapshot(&before);
                     Some((ids, snap))
@@ -2161,6 +2547,16 @@ async fn run_paypal_probes_with_env_ttl_result(
             let started = Instant::now();
             match paypal.capture_order(approved_id, &req0).await {
                 Ok(captured) => {
+                    if captured.id == approved_id {
+                        if let Err(err) = record_order_timestamps(
+                            &mut order_times,
+                            "initial capture response",
+                            approved_id,
+                            &captured,
+                        ) {
+                            imm_ts_anomalies.push(err);
+                        }
+                    }
                     let new_captures: Vec<String> = captured
                         .all_captures()
                         .filter(|c| !prior_capture_ids.contains(&c.id))
@@ -2168,6 +2564,22 @@ async fn run_paypal_probes_with_env_ttl_result(
                         .collect();
                     if new_captures.len() == 1 {
                         let expected_cap_id = new_captures.into_iter().next().unwrap();
+                        let mut imm_cap_times = ObservedCaptureTimes::default();
+                        if captured.id == approved_id {
+                            let known_order_ct = order_times
+                                .get(approved_id.trim())
+                                .and_then(|t| t.create_time);
+                            if let Err(err) = record_capture_timestamps(
+                                &mut imm_cap_times,
+                                "initial capture response",
+                                approved_id,
+                                &expected_cap_id,
+                                &captured,
+                                known_order_ct,
+                            ) {
+                                imm_ts_anomalies.push(err);
+                            }
+                        }
                         let captured_expected_status = captured
                             .capture_by_id(&expected_cap_id)
                             .and_then(|c| c.status.as_deref());
@@ -2191,6 +2603,29 @@ async fn run_paypal_probes_with_env_ttl_result(
                                         &mut saw_expected_completed,
                                     ) {
                                         intervening_anomalies.push(anomaly);
+                                    }
+                                    if read.id == approved_id {
+                                        if let Err(err) = record_order_timestamps(
+                                            &mut order_times,
+                                            &format!("intervening read #{attempt}"),
+                                            approved_id,
+                                            &read,
+                                        ) {
+                                            intervening_anomalies.push(err);
+                                        }
+                                        let known_order_ct = order_times
+                                            .get(approved_id.trim())
+                                            .and_then(|t| t.create_time);
+                                        if let Err(err) = record_capture_timestamps(
+                                            &mut imm_cap_times,
+                                            &format!("intervening read #{attempt}"),
+                                            approved_id,
+                                            &expected_cap_id,
+                                            &read,
+                                            known_order_ct,
+                                        ) {
+                                            intervening_anomalies.push(err);
+                                        }
                                     }
                                     if read.id == approved_id
                                         && read.capture_by_id(&expected_cap_id).is_some()
@@ -2249,6 +2684,29 @@ async fn run_paypal_probes_with_env_ttl_result(
                         let mut replayed_snap_opt: Option<CaptureSnapshot> = None;
                         let (replay_ok, replay_detail) = match &replay {
                             Ok(replayed) => {
+                                if replayed.id == approved_id {
+                                    if let Err(err) = record_order_timestamps(
+                                        &mut order_times,
+                                        "immediate replay response",
+                                        approved_id,
+                                        replayed,
+                                    ) {
+                                        imm_ts_anomalies.push(err);
+                                    }
+                                    let known_order_ct = order_times
+                                        .get(approved_id.trim())
+                                        .and_then(|t| t.create_time);
+                                    if let Err(err) = record_capture_timestamps(
+                                        &mut imm_cap_times,
+                                        "immediate replay response",
+                                        approved_id,
+                                        &expected_cap_id,
+                                        replayed,
+                                        known_order_ct,
+                                    ) {
+                                        imm_ts_anomalies.push(err);
+                                    }
+                                }
                                 let replayed_snap = capture_snapshot(replayed);
                                 let same_order =
                                     captured.id == approved_id && replayed.id == approved_id;
@@ -2263,14 +2721,16 @@ async fn run_paypal_probes_with_env_ttl_result(
                                     &replayed_snap,
                                     &expected_cap_id,
                                 );
+                                let timestamps_clean = imm_ts_anomalies.is_empty();
                                 let ok = same_order
                                     && matches_id
                                     && prior_clean
                                     && intervening_reads_clean
                                     && no_completed_regression
-                                    && captures_match;
+                                    && captures_match
+                                    && timestamps_clean;
                                 let detail = format!(
-                                    "same_order={same_order} matched_capture_id={matches_id} prior_clean={prior_clean} intervening_reads_clean={intervening_reads_clean} no_completed_regression={no_completed_regression} captures_match={captures_match} captures={:?}/{:?} completed_ids={:?}/{:?} pending_ids={:?}/{:?}{}{}",
+                                    "same_order={same_order} matched_capture_id={matches_id} prior_clean={prior_clean} intervening_reads_clean={intervening_reads_clean} no_completed_regression={no_completed_regression} captures_match={captures_match} captures={:?}/{:?} completed_ids={:?}/{:?} pending_ids={:?}/{:?}{}{}{}",
                                     replayed_snap.all_captures,
                                     captured_snap.all_captures,
                                     replayed_snap.completed_ids,
@@ -2288,6 +2748,14 @@ async fn run_paypal_probes_with_env_ttl_result(
                                         format!(
                                             " intervening_anomalies={}",
                                             intervening_anomalies.join(" | ")
+                                        )
+                                    },
+                                    if imm_ts_anomalies.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!(
+                                            " timestamp_anomalies={}",
+                                            imm_ts_anomalies.join(" | ")
                                         )
                                     }
                                 );
@@ -2320,7 +2788,26 @@ async fn run_paypal_probes_with_env_ttl_result(
                                             &expected_cap_id,
                                         )
                                     {
-                                        (true, String::new(), Some(after_imm_snap))
+                                        let order_ts_res = record_order_timestamps(
+                                            &mut order_times,
+                                            "post-replay immediate read",
+                                            approved_id,
+                                            &after_imm,
+                                        );
+                                        let cap_ts_res = order_ts_res.and_then(|known_order_ct| {
+                                            record_capture_timestamps(
+                                                &mut imm_cap_times,
+                                                "post-replay immediate read",
+                                                approved_id,
+                                                &expected_cap_id,
+                                                &after_imm,
+                                                known_order_ct,
+                                            )
+                                        });
+                                        match cap_ts_res {
+                                            Ok(()) => (true, String::new(), Some(after_imm_snap)),
+                                            Err(ts_err) => (false, format!("; {ts_err}"), None),
+                                        }
                                     } else {
                                         (
                                             false,
@@ -2368,8 +2855,9 @@ async fn run_paypal_probes_with_env_ttl_result(
                                     order_id: approved_id.to_owned(),
                                     expected_cap_id: expected_cap_id.clone(),
                                     snapshot: after_imm_snap,
+                                    cap_times: imm_cap_times,
                                     is_retention: false,
-                                    retention_timestamps: None,
+                                    retention_age_floor: None,
                                 });
                             }
                             if let (Some(ret_order), Some(ret_req), Some(ret_cap), Some(ret_at)) = (
@@ -2384,6 +2872,17 @@ async fn run_paypal_probes_with_env_ttl_result(
                                 let expected_completed = vec![ret_cap.to_owned()];
                                 match paypal.retrieve_order(ret_order).await {
                                     Ok(before_ret) => {
+                                        let before_order_ts_err = if before_ret.id == ret_order {
+                                            record_order_timestamps(
+                                                &mut order_times,
+                                                "pre-replay retention read",
+                                                ret_order,
+                                                &before_ret,
+                                            )
+                                            .err()
+                                        } else {
+                                            None
+                                        };
                                         let before_snap = capture_snapshot(&before_ret);
                                         let before_disallowed =
                                             before_snap.disallowed_other_captures(Some(ret_cap));
@@ -2410,15 +2909,38 @@ async fn run_paypal_probes_with_env_ttl_result(
                                                 ),
                                             });
                                         } else {
+                                            let mut ret_cap_times = ObservedCaptureTimes::default();
+                                            let known_ret_ct = order_times
+                                                .get(ret_order.trim())
+                                                .and_then(|t| t.create_time);
+                                            let before_cap_ts_err = record_capture_timestamps(
+                                                &mut ret_cap_times,
+                                                "pre-replay retention read",
+                                                ret_order,
+                                                ret_cap,
+                                                &before_ret,
+                                                known_ret_ct,
+                                            )
+                                            .err();
                                             let ret_obs_idx = e16_observed_orders.len();
                                             e16_observed_orders.push(E16ObservedOrder {
                                                 order_id: ret_order.to_owned(),
                                                 expected_cap_id: ret_cap.to_owned(),
                                                 snapshot: before_snap.clone(),
+                                                cap_times: ret_cap_times,
                                                 is_retention: true,
-                                                retention_timestamps: None,
+                                                retention_age_floor: None,
                                             });
-                                            if before_ret.create_time.is_some()
+                                            if let Some(ts_err) =
+                                                before_order_ts_err.or(before_cap_ts_err)
+                                            {
+                                                outcomes.push(ProbeOutcome {
+                                                    claim: "E16",
+                                                    processor: ProbeProcessor::Paypal,
+                                                    status: ProbeStatus::Failed,
+                                                    detail: format!("{immediate_detail}; {ts_err}"),
+                                                });
+                                            } else if before_ret.create_time.is_some()
                                                 && before_ret.created_at().is_none()
                                             {
                                                 outcomes.push(ProbeOutcome {
@@ -2470,6 +2992,31 @@ async fn run_paypal_probes_with_env_ttl_result(
                                                                 .await
                                                             {
                                                                 Ok(ret_replayed) => {
+                                                                    let replayed_ts_err =
+                                                                        if ret_replayed.id
+                                                                            == ret_order
+                                                                        {
+                                                                            record_order_timestamps(
+                                                                            &mut order_times,
+                                                                            "retention replay",
+                                                                            ret_order,
+                                                                            &ret_replayed,
+                                                                        )
+                                                                        .err()
+                                                                        .or_else(|| {
+                                                                            record_capture_timestamps(
+                                                                                &mut e16_observed_orders[ret_obs_idx].cap_times,
+                                                                                "retention replay",
+                                                                                ret_order,
+                                                                                ret_cap,
+                                                                                &ret_replayed,
+                                                                                Some(order_ct),
+                                                                            )
+                                                                            .err()
+                                                                        })
+                                                                        } else {
+                                                                            None
+                                                                        };
                                                                     let replayed_snap =
                                                                         capture_snapshot(
                                                                             &ret_replayed,
@@ -2510,6 +3057,31 @@ async fn run_paypal_probes_with_env_ttl_result(
                                                                             .await
                                                                         {
                                                                             Ok(after_ret) => {
+                                                                                let after_ts_err =
+                                                                                    if after_ret.id
+                                                                                        == ret_order
+                                                                                    {
+                                                                                        record_order_timestamps(
+                                                                                        &mut order_times,
+                                                                                        "post-replay retention read",
+                                                                                        ret_order,
+                                                                                        &after_ret,
+                                                                                    )
+                                                                                    .err()
+                                                                                    .or_else(|| {
+                                                                                        record_capture_timestamps(
+                                                                                            &mut e16_observed_orders[ret_obs_idx].cap_times,
+                                                                                            "post-replay retention read",
+                                                                                            ret_order,
+                                                                                            ret_cap,
+                                                                                            &after_ret,
+                                                                                            Some(order_ct),
+                                                                                        )
+                                                                                        .err()
+                                                                                    })
+                                                                                    } else {
+                                                                                        None
+                                                                                    };
                                                                                 let after_snap =
                                                                                     capture_snapshot(
                                                                                         &after_ret,
@@ -2546,6 +3118,17 @@ async fn run_paypal_probes_with_env_ttl_result(
                                                                                             after_snap.completed_ids,
                                                                                             after_snap.pending_ids
                                                                                         ),
+                                                                                    });
+                                                                                } else if let Some(ts_err) =
+                                                                                    replayed_ts_err.or(after_ts_err)
+                                                                                {
+                                                                                    e16_observed_orders[ret_obs_idx].snapshot =
+                                                                                        after_snap.clone();
+                                                                                    outcomes.push(ProbeOutcome {
+                                                                                        claim: "E16",
+                                                                                        processor: ProbeProcessor::Paypal,
+                                                                                        status: ProbeStatus::Failed,
+                                                                                        detail: format!("{immediate_detail}; {ts_err}"),
                                                                                     });
                                                                                 } else {
                                                                                     e16_observed_orders[ret_obs_idx].snapshot =
@@ -2672,10 +3255,9 @@ async fn run_paypal_probes_with_env_ttl_result(
                                                                                                     });
                                                                                                 } else {
                                                                                                     e16_observed_orders[ret_obs_idx]
-                                                                                                        .retention_timestamps = Some((
+                                                                                                        .retention_age_floor = Some((
                                                                                                         order_ct,
                                                                                                         ret_at,
-                                                                                                        observed_cap_ct,
                                                                                                         required_retention,
                                                                                                     ));
                                                                                                     outcomes.push(ProbeOutcome {
@@ -2871,6 +3453,10 @@ async fn run_paypal_probes_with_env_ttl_result(
             };
             if let Some(completed_id) = opts.completed_order_id.as_deref() {
                 let e14_read = paypal.retrieve_order(completed_id).await;
+                let mut e14_ts_err: Option<String> = None;
+                let mut e14_known_order_ct: Option<OffsetDateTime> = order_times
+                    .get(completed_id.trim())
+                    .and_then(|t| t.create_time);
                 match &e14_read {
                     Ok(order) => {
                         let has_completed_or_pending = order.completed_capture().is_some()
@@ -2885,58 +3471,79 @@ async fn run_paypal_probes_with_env_ttl_result(
                                     order.id
                                 ),
                             });
-                        } else if !has_completed_or_pending {
-                            outcomes.push(ProbeOutcome {
-                                claim: "E14",
-                                processor: ProbeProcessor::Paypal,
-                                status: ProbeStatus::Skipped,
-                                detail: format!(
-                                    "order {} has no COMPLETED or PENDING capture (status={:?}, captures={}); cannot confirm E14",
-                                    order.id,
-                                    order.status,
-                                    order.all_captures().count()
-                                ),
-                            });
-                        } else if let Some(created_at) = order.created_at() {
-                            let required_window = time::Duration::seconds(window_secs);
-                            let age = now - created_at;
-                            if age >= required_window {
-                                outcomes.push(ProbeOutcome {
-                                    claim: "E14",
-                                    processor: ProbeProcessor::Paypal,
-                                    status: ProbeStatus::Passed,
-                                    detail: format!(
-                                        "order {} with COMPLETED/PENDING capture stayed readable past window (age={} >= {}, status={:?}, captures={})",
-                                        order.id,
-                                        format_elapsed_duration(age),
-                                        format_elapsed_duration(required_window),
-                                        order.status,
-                                        order.all_captures().count()
-                                    ),
-                                });
-                            } else {
-                                outcomes.push(ProbeOutcome {
-                                    claim: "E14",
-                                    processor: ProbeProcessor::Paypal,
-                                    status: ProbeStatus::Skipped,
-                                    detail: format!(
-                                        "order {} approval window has not elapsed yet (age={} < required={}); cannot confirm E14",
-                                        order.id,
-                                        format_elapsed_duration(age),
-                                        format_elapsed_duration(required_window)
-                                    ),
-                                });
-                            }
                         } else {
-                            outcomes.push(ProbeOutcome {
-                                claim: "E14",
-                                processor: ProbeProcessor::Paypal,
-                                status: ProbeStatus::Skipped,
-                                detail: format!(
-                                    "order {} missing valid RFC3339 create_time; cannot verify elapsed window for E14",
-                                    order.id
-                                ),
-                            });
+                            match record_order_timestamps(
+                                &mut order_times,
+                                "E14 completed order read",
+                                completed_id,
+                                order,
+                            ) {
+                                Err(ts_err) => {
+                                    e14_ts_err = Some(ts_err.clone());
+                                    outcomes.push(ProbeOutcome {
+                                        claim: "E14",
+                                        processor: ProbeProcessor::Paypal,
+                                        status: ProbeStatus::Failed,
+                                        detail: ts_err,
+                                    });
+                                }
+                                Ok(effective_created_at) => {
+                                    e14_known_order_ct = effective_created_at;
+                                    if !has_completed_or_pending {
+                                        outcomes.push(ProbeOutcome {
+                                            claim: "E14",
+                                            processor: ProbeProcessor::Paypal,
+                                            status: ProbeStatus::Skipped,
+                                            detail: format!(
+                                                "order {} has no COMPLETED or PENDING capture (status={:?}, captures={}); cannot confirm E14",
+                                                order.id,
+                                                order.status,
+                                                order.all_captures().count()
+                                            ),
+                                        });
+                                    } else if let Some(created_at) = effective_created_at {
+                                        let required_window = time::Duration::seconds(window_secs);
+                                        let age = now - created_at;
+                                        if age >= required_window {
+                                            outcomes.push(ProbeOutcome {
+                                                claim: "E14",
+                                                processor: ProbeProcessor::Paypal,
+                                                status: ProbeStatus::Passed,
+                                                detail: format!(
+                                                    "order {} with COMPLETED/PENDING capture stayed readable past window (age={} >= {}, status={:?}, captures={})",
+                                                    order.id,
+                                                    format_elapsed_duration(age),
+                                                    format_elapsed_duration(required_window),
+                                                    order.status,
+                                                    order.all_captures().count()
+                                                ),
+                                            });
+                                        } else {
+                                            outcomes.push(ProbeOutcome {
+                                                claim: "E14",
+                                                processor: ProbeProcessor::Paypal,
+                                                status: ProbeStatus::Skipped,
+                                                detail: format!(
+                                                    "order {} approval window has not elapsed yet (age={} < required={}); cannot confirm E14",
+                                                    order.id,
+                                                    format_elapsed_duration(age),
+                                                    format_elapsed_duration(required_window)
+                                                ),
+                                            });
+                                        }
+                                    } else {
+                                        outcomes.push(ProbeOutcome {
+                                            claim: "E14",
+                                            processor: ProbeProcessor::Paypal,
+                                            status: ProbeStatus::Skipped,
+                                            detail: format!(
+                                                "order {} missing valid RFC3339 create_time; cannot verify elapsed window for E14",
+                                                order.id
+                                            ),
+                                        });
+                                    }
+                                }
+                            }
                         }
                     }
                     Err(err) => outcomes.push(ProbeOutcome {
@@ -2951,12 +3558,17 @@ async fn run_paypal_probes_with_env_ttl_result(
                 }
                 // Cross-check E14's read against any earlier E16 or E8
                 // observation on the same order ID so a later read cannot
-                // silently contradict an earlier single-capture or auto-capture
-                // result in the same run.
+                // silently contradict an earlier single-capture, timestamp, or
+                // auto-capture result in the same run.
                 for obs in &e16_observed_orders {
                     if obs.order_id.trim() == completed_id.trim() {
-                        if let Err(violation) = check_shared_order_against_e16(obs, &e14_read, now)
-                        {
+                        if let Err(violation) = check_shared_order_against_e16(
+                            obs,
+                            &e14_read,
+                            e14_ts_err.as_deref(),
+                            e14_known_order_ct,
+                            now,
+                        ) {
                             if let Some(e16) = outcomes
                                 .iter_mut()
                                 .find(|o| o.claim == "E16" && o.processor == ProbeProcessor::Paypal)
@@ -2967,41 +3579,28 @@ async fn run_paypal_probes_with_env_ttl_result(
                         }
                     }
                 }
-                if let Some((e8_order_id, auto_captured)) = &e8_observed_order {
-                    if e8_order_id.trim() == completed_id.trim() {
-                        let e8_violation = match &e14_read {
-                            Err(err) => Some(format!(
-                                "later E14 read of shared instructed order {e8_order_id} failed: {}",
-                                format_paypal_err_shape(err)
-                            )),
-                            Ok(order) if order.id != *e8_order_id => Some(format!(
-                                "later E14 read of shared instructed order {e8_order_id} returned wrong order id {}",
-                                order.id
-                            )),
-                            Ok(order) if !auto_captured && order.has_any_capture() => Some(format!(
-                                "later E14 read of shared instructed order {e8_order_id} observed {} capture(s) after E8 reported 0 captures",
-                                order.all_captures().count()
-                            )),
-                            Ok(order)
-                                if *auto_captured
-                                    && order.completed_capture().is_none()
-                                    && order.pending_capture().is_none() =>
-                            {
-                                Some(format!(
-                                    "later E14 read of shared instructed order {e8_order_id} lost its COMPLETED/PENDING capture (status={:?}, captures={})",
-                                    order.status,
-                                    order.all_captures().count()
-                                ))
-                            }
-                            Ok(_) => None,
-                        };
-                        if let Some(violation) = e8_violation {
+                if let Some(e8_obs) = &e8_observed_order {
+                    if e8_obs.order_id.trim() == completed_id.trim() {
+                        if let Some((new_status, new_detail, replace_detail)) =
+                            reconcile_e8_second_read(
+                                e8_obs,
+                                &e14_read,
+                                e14_ts_err.as_deref(),
+                                e14_known_order_ct,
+                                opts.approved_instructed_at,
+                                now,
+                            )
+                        {
                             if let Some(e8) = outcomes
                                 .iter_mut()
                                 .find(|o| o.claim == "E8" && o.processor == ProbeProcessor::Paypal)
                             {
-                                e8.status = ProbeStatus::Failed;
-                                e8.detail.push_str(&format!("; {violation}"));
+                                e8.status = new_status;
+                                if replace_detail {
+                                    e8.detail = new_detail;
+                                } else {
+                                    e8.detail.push_str(&format!("; {new_detail}"));
+                                }
                             }
                         }
                     }
