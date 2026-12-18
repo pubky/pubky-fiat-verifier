@@ -1356,7 +1356,7 @@ enum CaptureUpdateTimeMonotonicity<'a> {
     },
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct ObservedOrderTimes {
     create_time: Option<OffsetDateTime>,
     earliest_update_time: Option<OffsetDateTime>,
@@ -1365,11 +1365,13 @@ struct ObservedOrderTimes {
 }
 
 /// Records `order.create_time` and `order.update_time` bounds per order ID
-/// across all reads in a single probe run. Validates all invariants atomically
-/// before mutating `tracker`, failing closed on unparseable timestamps,
-/// conflicting `create_time` values, backwards `update_time` according to
-/// `monotonicity`, or any `update_time` preceding `create_time` (including an
-/// earlier read's `update_time` preceding a later read's `create_time`).
+/// across all reads in a single probe run. Validates `create_time` and
+/// `update_time` independently so a valid `create_time` or `update_time`
+/// baseline is preserved even when the sibling field is unparseable or out of
+/// bounds, while failing closed on unparseable timestamps, conflicting
+/// `create_time` values, backwards `update_time` according to `monotonicity`,
+/// or any `update_time` preceding `create_time` (including an earlier read's
+/// `update_time` preceding a later read's `create_time`).
 /// Returns the known `create_time` for the order ID.
 fn record_order_timestamps(
     tracker: &mut HashMap<String, ObservedOrderTimes>,
@@ -1379,31 +1381,36 @@ fn record_order_timestamps(
     monotonicity: UpdateTimeMonotonicity,
     observed_at: OffsetDateTime,
 ) -> Result<Option<OffsetDateTime>, String> {
-    if order.create_time.is_some() && order.created_at().is_none() {
-        return Err(format!(
-            "{phase} of order {expected_id} has unparseable create_time={:?}",
-            order.create_time
-        ));
-    }
-    if order.update_time.is_some() && order.updated_at().is_none() {
-        return Err(format!(
-            "{phase} of order {expected_id} has unparseable update_time={:?}",
-            order.update_time
-        ));
-    }
+    let unparseable_ct_err =
+        (order.create_time.is_some() && order.created_at().is_none()).then(|| {
+            format!(
+                "{phase} of order {expected_id} has unparseable create_time={:?}",
+                order.create_time
+            )
+        });
+    let unparseable_ut_err =
+        (order.update_time.is_some() && order.updated_at().is_none()).then(|| {
+            format!(
+                "{phase} of order {expected_id} has unparseable update_time={:?}",
+                order.update_time
+            )
+        });
     let key = expected_id.trim().to_owned();
-    let mut next = tracker.get(&key).cloned().unwrap_or_default();
+    let initial = tracker.get(&key).cloned().unwrap_or_default();
+    let mut next = initial.clone();
+    let mut ct_err: Option<String> = None;
     if let Some(ct) = order.created_at() {
-        check_processor_timestamp_not_future(
+        if let Err(err) = check_processor_timestamp_not_future(
             phase,
             &format!("order {expected_id}"),
             "create_time",
             ct,
             observed_at,
-        )?;
-        if let Some(prev_ct) = next.create_time {
+        ) {
+            ct_err = Some(err);
+        } else if let Some(prev_ct) = next.create_time {
             if ct != prev_ct {
-                return Err(format!(
+                ct_err = Some(format!(
                     "{phase} of order {expected_id} returned contradictory create_time ({}) != earlier create_time ({})",
                     format_rfc3339_instant(ct),
                     format_rfc3339_instant(prev_ct),
@@ -1412,82 +1419,97 @@ fn record_order_timestamps(
         } else {
             if let Some(prev_ut) = next.earliest_update_time {
                 if prev_ut < ct {
-                    return Err(format!(
+                    ct_err = Some(format!(
                         "{phase} of order {expected_id} returned create_time ({}) after earlier update_time ({})",
                         format_rfc3339_instant(ct),
                         format_rfc3339_instant(prev_ut),
                     ));
                 }
             }
-            next.create_time = Some(ct);
+            if ct_err.is_none() {
+                next.create_time = Some(ct);
+            }
         }
     }
+    let mut ut_err: Option<String> = None;
     if let Some(ut) = order.updated_at() {
-        check_processor_timestamp_not_future(
+        if let Err(err) = check_processor_timestamp_not_future(
             phase,
             &format!("order {expected_id}"),
             "update_time",
             ut,
             observed_at,
-        )?;
-        if let Some(known_ct) = next.create_time {
-            if ut < known_ct {
-                return Err(format!(
-                    "{phase} of order {expected_id} returned update_time ({}) preceding create_time ({})",
-                    format_rfc3339_instant(ut),
-                    format_rfc3339_instant(known_ct),
-                ));
-            }
-        }
-        match monotonicity {
-            UpdateTimeMonotonicity::Enforce => {
-                if let Some(prev_latest) = next.latest_update_time {
-                    if ut < prev_latest {
-                        return Err(format!(
-                            "{phase} of order {expected_id} returned update_time ({}) preceding earlier update_time ({})",
-                            format_rfc3339_instant(ut),
-                            format_rfc3339_instant(prev_latest),
-                        ));
-                    }
-                }
-            }
-            UpdateTimeMonotonicity::AllowHistorical { floor } => {
-                if let Some(floor_ut) = floor {
-                    if ut < floor_ut {
-                        return Err(format!(
-                            "{phase} of order {expected_id} returned update_time ({}) preceding earlier pre-capture/capture update_time ({})",
-                            format_rfc3339_instant(ut),
-                            format_rfc3339_instant(floor_ut),
-                        ));
-                    }
-                }
-            }
-            UpdateTimeMonotonicity::AllowExactCachedOrEnforce { cached } => {
-                if ut != cached {
+        ) {
+            ut_err = Some(err);
+        } else if let Some(known_ct) = next.create_time.filter(|&known_ct| ut < known_ct) {
+            ut_err = Some(format!(
+                "{phase} of order {expected_id} returned update_time ({}) preceding create_time ({})",
+                format_rfc3339_instant(ut),
+                format_rfc3339_instant(known_ct),
+            ));
+        } else {
+            match monotonicity {
+                UpdateTimeMonotonicity::Enforce => {
                     if let Some(prev_latest) = next.latest_update_time {
                         if ut < prev_latest {
-                            return Err(format!(
-                                "{phase} of order {expected_id} returned update_time ({}) neither matching cached capture update_time ({}) nor >= earlier update_time ({})",
+                            ut_err = Some(format!(
+                                "{phase} of order {expected_id} returned update_time ({}) preceding earlier update_time ({})",
                                 format_rfc3339_instant(ut),
-                                format_rfc3339_instant(cached),
                                 format_rfc3339_instant(prev_latest),
                             ));
                         }
                     }
                 }
+                UpdateTimeMonotonicity::AllowHistorical { floor } => {
+                    if let Some(floor_ut) = floor {
+                        if ut < floor_ut {
+                            ut_err = Some(format!(
+                                "{phase} of order {expected_id} returned update_time ({}) preceding earlier pre-capture/capture update_time ({})",
+                                format_rfc3339_instant(ut),
+                                format_rfc3339_instant(floor_ut),
+                            ));
+                        }
+                    }
+                }
+                UpdateTimeMonotonicity::AllowExactCachedOrEnforce { cached } => {
+                    if ut != cached {
+                        if let Some(prev_latest) = next.latest_update_time {
+                            if ut < prev_latest {
+                                ut_err = Some(format!(
+                                    "{phase} of order {expected_id} returned update_time ({}) neither matching cached capture update_time ({}) nor >= earlier update_time ({})",
+                                    format_rfc3339_instant(ut),
+                                    format_rfc3339_instant(cached),
+                                    format_rfc3339_instant(prev_latest),
+                                ));
+                            }
+                        }
+                    }
+                }
             }
         }
-        next.earliest_update_time = Some(next.earliest_update_time.map_or(ut, |prev| prev.min(ut)));
-        next.latest_update_time = Some(next.latest_update_time.map_or(ut, |prev| prev.max(ut)));
-        if order.status.as_deref() == Some("COMPLETED") {
-            next.earliest_completed_order_ut = Some(
-                next.earliest_completed_order_ut
-                    .map_or(ut, |prev| prev.min(ut)),
-            );
+        if ut_err.is_none() {
+            next.earliest_update_time =
+                Some(next.earliest_update_time.map_or(ut, |prev| prev.min(ut)));
+            next.latest_update_time = Some(next.latest_update_time.map_or(ut, |prev| prev.max(ut)));
+            if order.status.as_deref() == Some("COMPLETED") {
+                next.earliest_completed_order_ut = Some(
+                    next.earliest_completed_order_ut
+                        .map_or(ut, |prev| prev.min(ut)),
+                );
+            }
         }
     }
+    let first_err = unparseable_ct_err
+        .or(unparseable_ut_err)
+        .or(ct_err)
+        .or(ut_err);
     let known_ct = next.create_time;
-    tracker.insert(key, next);
+    if first_err.is_none() || next != initial {
+        tracker.insert(key, next);
+    }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
     Ok(known_ct)
 }
 
@@ -1525,10 +1547,12 @@ struct CaptureGroupObservation<'a> {
     any_status_order_ut: Option<OffsetDateTime>,
 }
 
-/// Validates and atomically updates `times` for a single capture observation
-/// (an order-independent group of entries for `cap_id` from one response, or
+/// Validates and updates `times` for a single capture observation (an
+/// order-independent group of entries for `cap_id` from one response, or
 /// `None` when re-checking a previously observed capture against a newly
-/// learned `known_order_ct`).
+/// learned `known_order_ct`). Valid capture timestamps and `order.update_time`
+/// floors are always committed even when another timestamp check fails so
+/// subsequent reads cannot bypass established floors.
 #[allow(clippy::too_many_arguments)]
 fn record_single_capture_timestamps(
     times: &mut ObservedCaptureTimes,
@@ -1543,27 +1567,29 @@ fn record_single_capture_timestamps(
     let mut next = times.clone();
     let cap_ct = obs.as_ref().and_then(|o| o.create_time);
     let cap_ut = obs.as_ref().and_then(|o| o.update_time);
-    let is_active = obs.as_ref().is_some_and(|o| o.is_active);
+    let is_active_or_post_capture = obs
+        .as_ref()
+        .is_some_and(|o| o.is_active || o.post_capture_status.is_some());
+
+    let mut ct_err: Option<String> = None;
     if let Some(ct) = cap_ct {
-        check_processor_timestamp_not_future(
+        if let Err(err) = check_processor_timestamp_not_future(
             phase,
             &format!("capture {cap_id} on order {order_id}"),
             "create_time",
             ct,
             observed_at,
-        )?;
-        if let Some(order_ct) = known_order_ct {
-            if ct < order_ct {
-                return Err(format!(
-                    "{phase} of capture {cap_id} on order {order_id} create_time ({}) precedes order create_time ({})",
-                    format_rfc3339_instant(ct),
-                    format_rfc3339_instant(order_ct),
-                ));
-            }
-        }
-        if let Some(prev_ct) = next.create_time {
+        ) {
+            ct_err = Some(err);
+        } else if let Some(order_ct) = known_order_ct.filter(|&order_ct| ct < order_ct) {
+            ct_err = Some(format!(
+                "{phase} of capture {cap_id} on order {order_id} create_time ({}) precedes order create_time ({})",
+                format_rfc3339_instant(ct),
+                format_rfc3339_instant(order_ct),
+            ));
+        } else if let Some(prev_ct) = next.create_time {
             if ct != prev_ct {
-                return Err(format!(
+                ct_err = Some(format!(
                     "{phase} of capture {cap_id} on order {order_id} returned contradictory create_time ({}) != earlier create_time ({})",
                     format_rfc3339_instant(ct),
                     format_rfc3339_instant(prev_ct),
@@ -1572,35 +1598,39 @@ fn record_single_capture_timestamps(
         } else {
             if let Some(prev_ut) = next.earliest_update_time {
                 if prev_ut < ct {
-                    return Err(format!(
+                    ct_err = Some(format!(
                         "{phase} of capture {cap_id} on order {order_id} returned create_time ({}) after earlier capture update_time ({})",
                         format_rfc3339_instant(ct),
                         format_rfc3339_instant(prev_ut),
                     ));
                 }
             }
-            if let Some(prev_order_ut) = next.earliest_active_order_ut {
-                if prev_order_ut < ct {
-                    return Err(format!(
-                        "{phase} of capture {cap_id} on order {order_id} returned create_time ({}) after earlier COMPLETED/PENDING order update_time ({})",
-                        format_rfc3339_instant(ct),
-                        format_rfc3339_instant(prev_order_ut),
-                    ));
+            if ct_err.is_none() {
+                if let Some(prev_order_ut) = next.earliest_active_order_ut {
+                    if prev_order_ut < ct {
+                        ct_err = Some(format!(
+                            "{phase} of capture {cap_id} on order {order_id} returned create_time ({}) after earlier COMPLETED/PENDING order update_time ({})",
+                            format_rfc3339_instant(ct),
+                            format_rfc3339_instant(prev_order_ut),
+                        ));
+                    }
                 }
             }
-            if let Some(prev_order_ut) = next.earliest_post_capture_order_ut {
-                if prev_order_ut < ct {
-                    return Err(format!(
-                        "{phase} of capture {cap_id} on order {order_id} returned create_time ({}) after earlier REFUNDED/PARTIALLY_REFUNDED/REVERSED order update_time ({})",
-                        format_rfc3339_instant(ct),
-                        format_rfc3339_instant(prev_order_ut),
-                    ));
+            if ct_err.is_none() {
+                if let Some(prev_order_ut) = next.earliest_post_capture_order_ut {
+                    if prev_order_ut < ct {
+                        ct_err = Some(format!(
+                            "{phase} of capture {cap_id} on order {order_id} returned create_time ({}) after earlier REFUNDED/PARTIALLY_REFUNDED/REVERSED order update_time ({})",
+                            format_rfc3339_instant(ct),
+                            format_rfc3339_instant(prev_order_ut),
+                        ));
+                    }
                 }
             }
-            if is_active {
+            if ct_err.is_none() && is_active_or_post_capture {
                 if let Some(prev_order_ut) = next.earliest_any_status_order_ut {
                     if prev_order_ut < ct {
-                        return Err(format!(
+                        ct_err = Some(format!(
                             "{phase} of capture {cap_id} on order {order_id} returned create_time ({}) after earlier order update_time ({}) that already contained capture {cap_id}",
                             format_rfc3339_instant(ct),
                             format_rfc3339_instant(prev_order_ut),
@@ -1608,9 +1638,12 @@ fn record_single_capture_timestamps(
                     }
                 }
             }
-            next.create_time = Some(ct);
+            if ct_err.is_none() {
+                next.create_time = Some(ct);
+            }
         }
     }
+
     let mut order_ut_ct_err: Option<String> = None;
     if let Some(ref obs) = obs {
         if let Some(order_ut) = obs.active_order_ut {
@@ -1673,7 +1706,7 @@ fn record_single_capture_timestamps(
                         }
                     }
                 }
-                if is_active && order_ut_ct_err.is_none() {
+                if is_active_or_post_capture && order_ut_ct_err.is_none() {
                     if let Some(prev_order_ut) = next.earliest_any_status_order_ut {
                         if prev_order_ut < known_ct {
                             order_ut_ct_err = Some(format!(
@@ -1687,20 +1720,91 @@ fn record_single_capture_timestamps(
             }
         }
     }
-    if let Some(err) = order_ut_ct_err {
-        if let Some(order_ct) = known_order_ct {
-            if let Some(known_ct) = next.create_time {
-                if known_ct < order_ct {
-                    return Err(format!(
-                        "{phase} of capture {cap_id} on order {order_id} earlier create_time ({}) precedes order create_time ({})",
-                        format_rfc3339_instant(known_ct),
-                        format_rfc3339_instant(order_ct),
-                    ));
+
+    let mut ut_err: Option<String> = None;
+    if let Some(ut) = cap_ut {
+        if let Err(err) = check_processor_timestamp_not_future(
+            phase,
+            &format!("capture {cap_id} on order {order_id}"),
+            "update_time",
+            ut,
+            observed_at,
+        ) {
+            ut_err = Some(err);
+        } else if let Some(order_ct) = known_order_ct.filter(|&order_ct| ut < order_ct) {
+            ut_err = Some(format!(
+                "{phase} of capture {cap_id} on order {order_id} update_time ({}) precedes order create_time ({})",
+                format_rfc3339_instant(ut),
+                format_rfc3339_instant(order_ct),
+            ));
+        } else if let Some(known_ct) = next.create_time.filter(|&known_ct| ut < known_ct) {
+            ut_err = Some(format!(
+                "{phase} of capture {cap_id} on order {order_id} update_time ({}) precedes capture create_time ({})",
+                format_rfc3339_instant(ut),
+                format_rfc3339_instant(known_ct),
+            ));
+        } else {
+            match monotonicity {
+                UpdateTimeMonotonicity::Enforce => {
+                    if let Some(prev_latest) = next.latest_update_time {
+                        if ut < prev_latest {
+                            ut_err = Some(format!(
+                                "{phase} of capture {cap_id} on order {order_id} returned update_time ({}) preceding earlier capture update_time ({})",
+                                format_rfc3339_instant(ut),
+                                format_rfc3339_instant(prev_latest),
+                            ));
+                        }
+                    }
+                }
+                UpdateTimeMonotonicity::AllowHistorical { floor } => {
+                    if let Some(floor_ut) = floor {
+                        if ut < floor_ut {
+                            ut_err = Some(format!(
+                                "{phase} of capture {cap_id} on order {order_id} returned update_time ({}) preceding earlier pre-capture/capture update_time ({})",
+                                format_rfc3339_instant(ut),
+                                format_rfc3339_instant(floor_ut),
+                            ));
+                        }
+                    }
+                }
+                UpdateTimeMonotonicity::AllowExactCachedOrEnforce { cached } => {
+                    if ut != cached {
+                        if let Some(prev_latest) = next.latest_update_time {
+                            if ut < prev_latest {
+                                ut_err = Some(format!(
+                                    "{phase} of capture {cap_id} on order {order_id} returned update_time ({}) neither matching cached capture update_time ({}) nor >= earlier capture update_time ({})",
+                                    format_rfc3339_instant(ut),
+                                    format_rfc3339_instant(cached),
+                                    format_rfc3339_instant(prev_latest),
+                                ));
+                            }
+                        }
+                    }
                 }
             }
+        }
+        if ut_err.is_none() {
+            next.earliest_update_time =
+                Some(next.earliest_update_time.map_or(ut, |prev| prev.min(ut)));
+            next.latest_update_time = Some(next.latest_update_time.map_or(ut, |prev| prev.max(ut)));
+        }
+    }
+
+    let mut order_ct_recheck_err: Option<String> = None;
+    if let Some(order_ct) = known_order_ct {
+        if let Some(known_ct) = next.create_time {
+            if known_ct < order_ct {
+                order_ct_recheck_err = Some(format!(
+                    "{phase} of capture {cap_id} on order {order_id} earlier create_time ({}) precedes order create_time ({})",
+                    format_rfc3339_instant(known_ct),
+                    format_rfc3339_instant(order_ct),
+                ));
+            }
+        }
+        if order_ct_recheck_err.is_none() {
             if let Some(earliest_ut) = next.earliest_update_time {
                 if earliest_ut < order_ct {
-                    return Err(format!(
+                    order_ct_recheck_err = Some(format!(
                         "{phase} of capture {cap_id} on order {order_id} earlier update_time ({}) precedes order create_time ({})",
                         format_rfc3339_instant(earliest_ut),
                         format_rfc3339_instant(order_ct),
@@ -1708,97 +1812,21 @@ fn record_single_capture_timestamps(
                 }
             }
         }
-        *times = next;
+    }
+
+    *times = next;
+    if let Some(err) = ct_err {
         return Err(err);
     }
-    if let Some(ut) = cap_ut {
-        check_processor_timestamp_not_future(
-            phase,
-            &format!("capture {cap_id} on order {order_id}"),
-            "update_time",
-            ut,
-            observed_at,
-        )?;
-        if let Some(order_ct) = known_order_ct {
-            if ut < order_ct {
-                return Err(format!(
-                    "{phase} of capture {cap_id} on order {order_id} update_time ({}) precedes order create_time ({})",
-                    format_rfc3339_instant(ut),
-                    format_rfc3339_instant(order_ct),
-                ));
-            }
-        }
-        if let Some(known_ct) = next.create_time {
-            if ut < known_ct {
-                return Err(format!(
-                    "{phase} of capture {cap_id} on order {order_id} update_time ({}) precedes capture create_time ({})",
-                    format_rfc3339_instant(ut),
-                    format_rfc3339_instant(known_ct),
-                ));
-            }
-        }
-        match monotonicity {
-            UpdateTimeMonotonicity::Enforce => {
-                if let Some(prev_latest) = next.latest_update_time {
-                    if ut < prev_latest {
-                        return Err(format!(
-                            "{phase} of capture {cap_id} on order {order_id} returned update_time ({}) preceding earlier capture update_time ({})",
-                            format_rfc3339_instant(ut),
-                            format_rfc3339_instant(prev_latest),
-                        ));
-                    }
-                }
-            }
-            UpdateTimeMonotonicity::AllowHistorical { floor } => {
-                if let Some(floor_ut) = floor {
-                    if ut < floor_ut {
-                        return Err(format!(
-                            "{phase} of capture {cap_id} on order {order_id} returned update_time ({}) preceding earlier pre-capture/capture update_time ({})",
-                            format_rfc3339_instant(ut),
-                            format_rfc3339_instant(floor_ut),
-                        ));
-                    }
-                }
-            }
-            UpdateTimeMonotonicity::AllowExactCachedOrEnforce { cached } => {
-                if ut != cached {
-                    if let Some(prev_latest) = next.latest_update_time {
-                        if ut < prev_latest {
-                            return Err(format!(
-                                "{phase} of capture {cap_id} on order {order_id} returned update_time ({}) neither matching cached capture update_time ({}) nor >= earlier capture update_time ({})",
-                                format_rfc3339_instant(ut),
-                                format_rfc3339_instant(cached),
-                                format_rfc3339_instant(prev_latest),
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-        next.earliest_update_time = Some(next.earliest_update_time.map_or(ut, |prev| prev.min(ut)));
-        next.latest_update_time = Some(next.latest_update_time.map_or(ut, |prev| prev.max(ut)));
+    if let Some(err) = order_ut_ct_err {
+        return Err(order_ct_recheck_err.unwrap_or(err));
     }
-    if let Some(order_ct) = known_order_ct {
-        if let Some(known_ct) = next.create_time {
-            if known_ct < order_ct {
-                return Err(format!(
-                    "{phase} of capture {cap_id} on order {order_id} earlier create_time ({}) precedes order create_time ({})",
-                    format_rfc3339_instant(known_ct),
-                    format_rfc3339_instant(order_ct),
-                ));
-            }
-        }
-        if let Some(earliest_ut) = next.earliest_update_time {
-            if earliest_ut < order_ct {
-                return Err(format!(
-                    "{phase} of capture {cap_id} on order {order_id} earlier update_time ({}) precedes order create_time ({})",
-                    format_rfc3339_instant(earliest_ut),
-                    format_rfc3339_instant(order_ct),
-                ));
-            }
-        }
+    if let Some(err) = ut_err {
+        return Err(err);
     }
-    *times = next;
+    if let Some(err) = order_ct_recheck_err {
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -1966,86 +1994,110 @@ fn record_all_order_capture_timestamps(
             }
         };
 
-        let cap_err: Option<String> = if let Some(raw_ct) = unparseable_ct {
+        let mut group_err: Option<String> = None;
+        let mut new_intra_conflict: Option<String> = None;
+
+        if let Some(raw_ct) = unparseable_ct {
             let err = format!(
                 "{phase} of capture {cap_id} on order {order_id} has unparseable create_time={:?}",
                 Some(raw_ct)
             );
             if caps.len() > 1 {
-                if candidate.intra_response_conflict_err.is_none() {
-                    candidate.intra_response_conflict_err = Some(err.clone());
-                }
-                record_group_order_uts(&mut candidate);
+                new_intra_conflict = Some(err.clone());
             }
-            Some(err)
-        } else if let Some(raw_ut) = unparseable_ut {
+            group_err = Some(err);
+        }
+        if let Some(raw_ut) = unparseable_ut {
             let err = format!(
                 "{phase} of capture {cap_id} on order {order_id} has unparseable update_time={:?}",
                 Some(raw_ut)
             );
-            if caps.len() > 1 {
-                if candidate.intra_response_conflict_err.is_none() {
-                    candidate.intra_response_conflict_err = Some(err.clone());
-                }
-                record_group_order_uts(&mut candidate);
+            if caps.len() > 1 && new_intra_conflict.is_none() {
+                new_intra_conflict = Some(err.clone());
             }
-            Some(err)
-        } else if distinct_ct_opts.len() > 1 {
+            if group_err.is_none() {
+                group_err = Some(err);
+            }
+        }
+        if unparseable_ct.is_none() && distinct_ct_opts.len() > 1 {
             let vals: Vec<String> = distinct_ct_opts.iter().map(format_opt_ts).collect();
             let err = format!(
                 "{phase} of capture {cap_id} on order {order_id} returned conflicting create_time values within one response ({})",
                 vals.join(", ")
             );
-            if candidate.intra_response_conflict_err.is_none() {
-                candidate.intra_response_conflict_err = Some(err.clone());
+            if new_intra_conflict.is_none() {
+                new_intra_conflict = Some(err.clone());
             }
-            record_group_order_uts(&mut candidate);
-            Some(err)
-        } else if distinct_ut_opts.len() > 1 {
+            if group_err.is_none() {
+                group_err = Some(err);
+            }
+        }
+        if unparseable_ut.is_none() && distinct_ut_opts.len() > 1 {
             let vals: Vec<String> = distinct_ut_opts.iter().map(format_opt_ts).collect();
             let err = format!(
                 "{phase} of capture {cap_id} on order {order_id} returned conflicting update_time values within one response ({})",
                 vals.join(", ")
             );
+            if new_intra_conflict.is_none() {
+                new_intra_conflict = Some(err.clone());
+            }
+            if group_err.is_none() {
+                group_err = Some(err);
+            }
+        }
+
+        if let Some(conflict) = new_intra_conflict {
             if candidate.intra_response_conflict_err.is_none() {
-                candidate.intra_response_conflict_err = Some(err.clone());
+                candidate.intra_response_conflict_err = Some(conflict);
             }
-            record_group_order_uts(&mut candidate);
-            Some(err)
-        } else {
-            let group_ct = distinct_ct_opts.into_iter().next().flatten();
-            let group_ut = distinct_ut_opts.into_iter().next().flatten();
-            let obs = CaptureGroupObservation {
-                create_time: group_ct,
-                update_time: group_ut,
-                is_active: active_status.is_some(),
-                active_status,
-                active_order_ut,
-                post_capture_status,
-                post_capture_order_ut,
-                any_status_order_ut: order_ut,
-            };
-            let direct_err = record_single_capture_timestamps(
-                &mut candidate,
-                phase,
-                order_id,
-                cap_id,
-                Some(obs),
-                known_order_ct,
-                cap_monotonicity,
-                observed_at,
-            )
-            .err();
-            if let Some(prev_conflict) = initial_entry.intra_response_conflict_err.clone() {
-                candidate.create_time = initial_entry.create_time;
-                candidate.earliest_update_time = initial_entry.earliest_update_time;
-                candidate.latest_update_time = initial_entry.latest_update_time;
-                candidate.intra_response_conflict_err = Some(prev_conflict.clone());
-                direct_err.or(Some(prev_conflict))
+        }
+
+        let cap_err: Option<String> =
+            if candidate.intra_response_conflict_err.is_some() && group_err.is_some() {
+                record_group_order_uts(&mut candidate);
+                group_err
             } else {
-                direct_err
-            }
-        };
+                let group_ct = if unparseable_ct.is_none() && distinct_ct_opts.len() == 1 {
+                    distinct_ct_opts.into_iter().next().flatten()
+                } else {
+                    None
+                };
+                let group_ut = if unparseable_ut.is_none() && distinct_ut_opts.len() == 1 {
+                    distinct_ut_opts.into_iter().next().flatten()
+                } else {
+                    None
+                };
+                let obs = CaptureGroupObservation {
+                    create_time: group_ct,
+                    update_time: group_ut,
+                    is_active: active_status.is_some(),
+                    active_status,
+                    active_order_ut,
+                    post_capture_status,
+                    post_capture_order_ut,
+                    any_status_order_ut: order_ut,
+                };
+                let direct_err = record_single_capture_timestamps(
+                    &mut candidate,
+                    phase,
+                    order_id,
+                    cap_id,
+                    Some(obs),
+                    known_order_ct,
+                    cap_monotonicity,
+                    observed_at,
+                )
+                .err();
+                if let Some(prev_conflict) = initial_entry.intra_response_conflict_err.clone() {
+                    candidate.create_time = initial_entry.create_time;
+                    candidate.earliest_update_time = initial_entry.earliest_update_time;
+                    candidate.latest_update_time = initial_entry.latest_update_time;
+                    candidate.intra_response_conflict_err = Some(prev_conflict.clone());
+                    group_err.or(direct_err).or(Some(prev_conflict))
+                } else {
+                    group_err.or(direct_err)
+                }
+            };
 
         if cap_err.is_none() || candidate != initial_entry {
             cap_times.insert(cap_id.to_owned(), candidate);
