@@ -940,12 +940,26 @@ struct ObservedSettlementTime {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PendingFloorKind {
-    /// Timestamp observed while `expected_cap_id` was `PENDING` (or on a
-    /// capture present alongside `PENDING` `expected_cap_id`).
+    /// Timestamp observed directly on a response where `expected_cap_id`
+    /// appeared as `PENDING` (for `expected_cap_id`'s own `create_time`, only
+    /// on entries whose status was `PENDING`).
     Pending,
-    /// `create_time` of `expected_cap_id` observed only in a post-completion
-    /// (`COMPLETED`, `REFUNDED`, `PARTIALLY_REFUNDED`, or `REVERSED`) response.
-    ExpectedCreateTime,
+    /// `create_time` of a capture (`expected_cap_id` or a capture seen
+    /// alongside `PENDING` `expected_cap_id`) that was observed only on
+    /// non-`PENDING` responses.
+    NonPendingCreateTime,
+    /// Pre-capture baseline timestamp from `"pre-capture read"`.
+    PreCapture,
+}
+
+impl PendingFloorKind {
+    fn tie_break_rank(self) -> u8 {
+        match self {
+            Self::Pending => 0,
+            Self::NonPendingCreateTime => 1,
+            Self::PreCapture => 2,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -963,6 +977,11 @@ struct PendingClockCaptureState {
     /// Parseable, non-future `create_time` candidates observed for this capture
     /// across all reads, mapping `ts -> (earliest_seq, source_phase)`.
     create_time_candidates: BTreeMap<OffsetDateTime, (u64, String)>,
+    /// Parseable, non-future `create_time` candidates observed for this capture
+    /// on responses where `expected_cap_id` appeared as `PENDING` (and for
+    /// `expected_cap_id` itself, only on entries whose status was `PENDING`),
+    /// mapping `ts -> (earliest_seq, source_phase)`.
+    pending_ct_candidates: BTreeMap<OffsetDateTime, (u64, String)>,
     /// Parseable, non-future `update_time` candidates observed for this capture
     /// across all reads (used to enforce `create_time <= update_time`
     /// symmetrically across arrival orders).
@@ -1027,11 +1046,6 @@ struct PendingSettlementClock {
     /// in any post-completion status (`COMPLETED`, `REFUNDED`,
     /// `PARTIALLY_REFUNDED`, `REVERSED`), mapping `ts -> (earliest_seq, phase)`.
     expected_post_completion_cts: BTreeMap<OffsetDateTime, (u64, String)>,
-    /// Non-future `create_time` values observed directly on `expected_cap_id`
-    /// while `expected_cap_id` appeared as `PENDING` (used to distinguish a
-    /// genuinely `PENDING`-observed `create_time` from one observed only after
-    /// completion).
-    expected_pending_cts: BTreeSet<OffsetDateTime>,
     saw_expected_post_completion: bool,
 }
 
@@ -1048,7 +1062,10 @@ impl PendingSettlementClock {
         let replace = match slot {
             None => true,
             Some(prev) => {
-                candidate.ts > prev.ts || (candidate.ts == prev.ts && candidate.seq < prev.seq)
+                candidate.ts > prev.ts
+                    || (candidate.ts == prev.ts
+                        && (candidate.kind.tie_break_rank(), candidate.seq)
+                            < (prev.kind.tie_break_rank(), prev.seq))
             }
         };
         if replace {
@@ -1060,9 +1077,10 @@ impl PendingSettlementClock {
         &mut self,
         phase: &str,
         order: &PaypalOrder,
+        expected_cap_id: Option<&str>,
         validated_order_ct: Option<OffsetDateTime>,
         cap_report: &CaptureTimestampReport,
-        record_pending_uts: bool,
+        record_pending_snapshot: bool,
     ) {
         if let Some(oct) = validated_order_ct {
             self.known_order_ct = Some(self.known_order_ct.map_or(oct, |prev| prev.max(oct)));
@@ -1101,17 +1119,25 @@ impl PendingSettlementClock {
         };
         for (cap_id, cts) in &cap_report.non_future_create_times_by_id {
             let state = self.captures.entry(cap_id.clone()).or_default();
+            let record_sibling_pending_ct =
+                record_pending_snapshot && expected_cap_id != Some(cap_id.as_str());
             for &ct in cts {
                 state
                     .create_time_candidates
                     .entry(ct)
                     .or_insert_with(|| (alloc_seq(), phase.to_owned()));
+                if record_sibling_pending_ct {
+                    state
+                        .pending_ct_candidates
+                        .entry(ct)
+                        .or_insert_with(|| (alloc_seq(), phase.to_owned()));
+                }
             }
         }
         for (cap_id, uts) in &cap_report.non_future_update_times_by_id {
             let state = self.captures.entry(cap_id.clone()).or_default();
             state.update_time_candidates.extend(uts.iter().copied());
-            if record_pending_uts {
+            if record_pending_snapshot {
                 for &ut in uts {
                     state
                         .pending_ut_candidates
@@ -1131,6 +1157,7 @@ impl PendingSettlementClock {
         clock.record_capture_metadata(
             "pre-capture read",
             order,
+            None,
             validated_order_ct,
             cap_report,
             false,
@@ -1169,13 +1196,26 @@ impl PendingSettlementClock {
                 self.known_order_ct.is_none_or(|oct| ct >= oct)
                     && upper_bound.is_none_or(|ub| ct <= ub)
             })
-            .map(|(&ts, (seq, source_phase))| ObservedPendingTime {
-                ts,
-                source_phase: source_phase.clone(),
-                seq: *seq,
-                trigger_seq: *seq,
-                trigger_phase: source_phase.clone(),
-                kind: PendingFloorKind::Pending,
+            .map(|(&ts, (seq, source_phase))| {
+                if let Some((pending_seq, pending_phase)) = state.pending_ct_candidates.get(&ts) {
+                    ObservedPendingTime {
+                        ts,
+                        source_phase: pending_phase.clone(),
+                        seq: *pending_seq,
+                        trigger_seq: *pending_seq,
+                        trigger_phase: pending_phase.clone(),
+                        kind: PendingFloorKind::Pending,
+                    }
+                } else {
+                    ObservedPendingTime {
+                        ts,
+                        source_phase: source_phase.clone(),
+                        seq: *seq,
+                        trigger_seq: *seq,
+                        trigger_phase: source_phase.clone(),
+                        kind: PendingFloorKind::NonPendingCreateTime,
+                    }
+                }
             })
     }
 
@@ -1197,6 +1237,7 @@ impl PendingSettlementClock {
         self.record_capture_metadata(
             phase,
             order,
+            Some(expected_cap_id),
             validated_order_ct,
             cap_report,
             expected_has_pending,
@@ -1216,7 +1257,13 @@ impl PendingSettlementClock {
                 if cap.id == expected_cap_id && cap.status.as_deref() == Some("PENDING") {
                     if let Some(ct) = cap.created_at() {
                         if non_future_expected_cts.is_some_and(|set| set.contains(&ct)) {
-                            self.expected_pending_cts.insert(ct);
+                            let seq = self.alloc_seq();
+                            self.captures
+                                .entry(expected_cap_id.to_owned())
+                                .or_default()
+                                .pending_ct_candidates
+                                .entry(ct)
+                                .or_insert_with(|| (seq, phase.to_owned()));
                         }
                     }
                 }
@@ -1237,7 +1284,7 @@ impl PendingSettlementClock {
                         seq: 0,
                         trigger_seq,
                         trigger_phase: phase.to_owned(),
-                        kind: PendingFloorKind::Pending,
+                        kind: PendingFloorKind::PreCapture,
                     },
                 );
             }
@@ -1403,6 +1450,13 @@ impl PendingSettlementClock {
             if let Some(pending_cap_ts) = &pending_cap_floor {
                 if settled.ts < pending_cap_ts.ts {
                     let phase = trigger_phase_for(settled, pending_cap_ts);
+                    let floor_label = match pending_cap_ts.kind {
+                        PendingFloorKind::Pending => {
+                            "PENDING snapshot capture update_time/create_time"
+                        }
+                        PendingFloorKind::NonPendingCreateTime => "capture create_time",
+                        PendingFloorKind::PreCapture => "pre-capture update_time/create_time",
+                    };
                     return if settled.source_phase == phase {
                         let suffix = if pending_cap_ts.source_phase != phase {
                             format!(" from {}", pending_cap_ts.source_phase)
@@ -1410,14 +1464,14 @@ impl PendingSettlementClock {
                             String::new()
                         };
                         Err(format!(
-                            "{phase} of capture {expected_cap_id} on order {order_id} reported {} with update_time ({}) preceding PENDING snapshot capture update_time/create_time ({}){suffix}",
+                            "{phase} of capture {expected_cap_id} on order {order_id} reported {} with update_time ({}) preceding {floor_label} ({}){suffix}",
                             settled.status,
                             format_rfc3339_instant(settled.ts),
                             format_rfc3339_instant(pending_cap_ts.ts),
                         ))
                     } else {
                         Err(format!(
-                            "{phase}: earlier {} reported {} capture {expected_cap_id} on order {order_id} with update_time ({}) preceding PENDING snapshot capture update_time/create_time ({}) from {}",
+                            "{phase}: earlier {} reported {} capture {expected_cap_id} on order {order_id} with update_time ({}) preceding {floor_label} ({}) from {}",
                             settled.source_phase,
                             settled.status,
                             format_rfc3339_instant(settled.ts),
@@ -1433,34 +1487,36 @@ impl PendingSettlementClock {
             && self.pending_seen_capture_ids.contains_key(expected_cap_id)
         {
             let mut best = pending_cap_floor;
-            if let Some(mut expected_ct) = self.max_valid_create_time(expected_cap_id) {
-                if !self.expected_pending_cts.contains(&expected_ct.ts) {
-                    expected_ct.kind = PendingFloorKind::ExpectedCreateTime;
-                }
-                Self::update_latest_pending(&mut best, expected_ct);
-            }
-            if let Some((&ts, (seq, source_phase))) = self
+            if let Some((&ts, (post_seq, post_phase))) = self
                 .expected_post_completion_cts
                 .iter()
                 .rev()
                 .find(|&(&ct, _)| self.known_order_ct.is_none_or(|oct| ct >= oct))
             {
-                let kind = if self.expected_pending_cts.contains(&ts) {
-                    PendingFloorKind::Pending
-                } else {
-                    PendingFloorKind::ExpectedCreateTime
-                };
-                Self::update_latest_pending(
-                    &mut best,
+                let candidate = if let Some((pending_seq, pending_phase)) = self
+                    .captures
+                    .get(expected_cap_id)
+                    .and_then(|s| s.pending_ct_candidates.get(&ts))
+                {
                     ObservedPendingTime {
                         ts,
-                        source_phase: source_phase.clone(),
-                        seq: u64::MAX,
-                        trigger_seq: *seq,
-                        trigger_phase: source_phase.clone(),
-                        kind,
-                    },
-                );
+                        source_phase: pending_phase.clone(),
+                        seq: *pending_seq,
+                        trigger_seq: *pending_seq,
+                        trigger_phase: pending_phase.clone(),
+                        kind: PendingFloorKind::Pending,
+                    }
+                } else {
+                    ObservedPendingTime {
+                        ts,
+                        source_phase: post_phase.clone(),
+                        seq: *post_seq,
+                        trigger_seq: *post_seq,
+                        trigger_phase: post_phase.clone(),
+                        kind: PendingFloorKind::NonPendingCreateTime,
+                    }
+                };
+                Self::update_latest_pending(&mut best, candidate);
             }
             best
         } else {
@@ -1500,7 +1556,8 @@ impl PendingSettlementClock {
                     let phase = trigger_phase_for(settled, pending_cap_ts);
                     let floor_label = match pending_cap_ts.kind {
                         PendingFloorKind::Pending => "PENDING capture update_time/create_time",
-                        PendingFloorKind::ExpectedCreateTime => "capture create_time",
+                        PendingFloorKind::NonPendingCreateTime => "capture create_time",
+                        PendingFloorKind::PreCapture => "pre-capture update_time/create_time",
                     };
                     return if settled.source_phase == phase {
                         let suffix = if pending_cap_ts.source_phase != phase {
