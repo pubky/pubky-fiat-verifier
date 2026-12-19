@@ -938,6 +938,16 @@ struct ObservedSettlementTime {
     seq: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingFloorKind {
+    /// Timestamp observed while `expected_cap_id` was `PENDING` (or on a
+    /// capture present alongside `PENDING` `expected_cap_id`).
+    Pending,
+    /// `create_time` of `expected_cap_id` observed only in a post-completion
+    /// (`COMPLETED`, `REFUNDED`, `PARTIALLY_REFUNDED`, or `REVERSED`) response.
+    ExpectedCreateTime,
+}
+
 #[derive(Clone, Debug)]
 struct ObservedPendingTime {
     ts: OffsetDateTime,
@@ -945,6 +955,7 @@ struct ObservedPendingTime {
     seq: u64,
     trigger_seq: u64,
     trigger_phase: String,
+    kind: PendingFloorKind,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1016,6 +1027,11 @@ struct PendingSettlementClock {
     /// in any post-completion status (`COMPLETED`, `REFUNDED`,
     /// `PARTIALLY_REFUNDED`, `REVERSED`), mapping `ts -> (earliest_seq, phase)`.
     expected_post_completion_cts: BTreeMap<OffsetDateTime, (u64, String)>,
+    /// Non-future `create_time` values observed directly on `expected_cap_id`
+    /// while `expected_cap_id` appeared as `PENDING` (used to distinguish a
+    /// genuinely `PENDING`-observed `create_time` from one observed only after
+    /// completion).
+    expected_pending_cts: BTreeSet<OffsetDateTime>,
     saw_expected_post_completion: bool,
 }
 
@@ -1159,6 +1175,7 @@ impl PendingSettlementClock {
                 seq: *seq,
                 trigger_seq: *seq,
                 trigger_phase: source_phase.clone(),
+                kind: PendingFloorKind::Pending,
             })
     }
 
@@ -1187,11 +1204,21 @@ impl PendingSettlementClock {
 
         if expected_has_pending {
             let pending_seen_seq = self.alloc_seq();
+            let non_future_expected_cts = cap_report
+                .non_future_create_times_by_id
+                .get(expected_cap_id);
             for cap in order.all_captures() {
                 if !cap.id.trim().is_empty() {
                     self.pending_seen_capture_ids
                         .entry(cap.id.clone())
                         .or_insert_with(|| (pending_seen_seq, phase.to_owned()));
+                }
+                if cap.id == expected_cap_id && cap.status.as_deref() == Some("PENDING") {
+                    if let Some(ct) = cap.created_at() {
+                        if non_future_expected_cts.is_some_and(|set| set.contains(&ct)) {
+                            self.expected_pending_cts.insert(ct);
+                        }
+                    }
                 }
             }
             if let Some(ut) = validated_order_ut {
@@ -1210,6 +1237,7 @@ impl PendingSettlementClock {
                         seq: 0,
                         trigger_seq,
                         trigger_phase: phase.to_owned(),
+                        kind: PendingFloorKind::Pending,
                     },
                 );
             }
@@ -1223,6 +1251,7 @@ impl PendingSettlementClock {
                         seq,
                         trigger_seq: seq,
                         trigger_phase: phase.to_owned(),
+                        kind: PendingFloorKind::Pending,
                     },
                 );
             }
@@ -1295,6 +1324,7 @@ impl PendingSettlementClock {
                 seq: *seq,
                 trigger_seq: *seq,
                 trigger_phase: source_phase.clone(),
+                kind: PendingFloorKind::Pending,
             });
 
         let mut pending_cap_floor: Option<ObservedPendingTime> = self
@@ -1316,6 +1346,7 @@ impl PendingSettlementClock {
                         seq: *seq,
                         trigger_seq: *seq,
                         trigger_phase: source_phase.clone(),
+                        kind: PendingFloorKind::Pending,
                     },
                 );
             }
@@ -1398,9 +1429,14 @@ impl PendingSettlementClock {
             }
         }
 
-        let effective_pending_cap_ts = if self.saw_expected_post_completion {
+        let effective_pending_cap_ts = if self.saw_expected_post_completion
+            && self.pending_seen_capture_ids.contains_key(expected_cap_id)
+        {
             let mut best = pending_cap_floor;
-            if let Some(expected_ct) = self.max_valid_create_time(expected_cap_id) {
+            if let Some(mut expected_ct) = self.max_valid_create_time(expected_cap_id) {
+                if !self.expected_pending_cts.contains(&expected_ct.ts) {
+                    expected_ct.kind = PendingFloorKind::ExpectedCreateTime;
+                }
                 Self::update_latest_pending(&mut best, expected_ct);
             }
             if let Some((&ts, (seq, source_phase))) = self
@@ -1409,6 +1445,11 @@ impl PendingSettlementClock {
                 .rev()
                 .find(|&(&ct, _)| self.known_order_ct.is_none_or(|oct| ct >= oct))
             {
+                let kind = if self.expected_pending_cts.contains(&ts) {
+                    PendingFloorKind::Pending
+                } else {
+                    PendingFloorKind::ExpectedCreateTime
+                };
                 Self::update_latest_pending(
                     &mut best,
                     ObservedPendingTime {
@@ -1417,6 +1458,7 @@ impl PendingSettlementClock {
                         seq: u64::MAX,
                         trigger_seq: *seq,
                         trigger_phase: source_phase.clone(),
+                        kind,
                     },
                 );
             }
@@ -1456,6 +1498,10 @@ impl PendingSettlementClock {
             if let Some(pending_cap_ts) = &effective_pending_cap_ts {
                 if settled.ts < pending_cap_ts.ts {
                     let phase = trigger_phase_for(settled, pending_cap_ts);
+                    let floor_label = match pending_cap_ts.kind {
+                        PendingFloorKind::Pending => "PENDING capture update_time/create_time",
+                        PendingFloorKind::ExpectedCreateTime => "capture create_time",
+                    };
                     return if settled.source_phase == phase {
                         let suffix = if pending_cap_ts.source_phase != phase {
                             format!(" from {}", pending_cap_ts.source_phase)
@@ -1463,14 +1509,14 @@ impl PendingSettlementClock {
                             String::new()
                         };
                         Err(format!(
-                            "{phase} of order {order_id} reported {} capture {expected_cap_id} with order update_time ({}) preceding PENDING capture update_time/create_time ({}){suffix}",
+                            "{phase} of order {order_id} reported {} capture {expected_cap_id} with order update_time ({}) preceding {floor_label} ({}){suffix}",
                             settled.status,
                             format_rfc3339_instant(settled.ts),
                             format_rfc3339_instant(pending_cap_ts.ts),
                         ))
                     } else {
                         Err(format!(
-                            "{phase}: earlier {} reported {} capture {expected_cap_id} on order {order_id} with order update_time ({}) preceding PENDING capture update_time/create_time ({}) from {}",
+                            "{phase}: earlier {} reported {} capture {expected_cap_id} on order {order_id} with order update_time ({}) preceding {floor_label} ({}) from {}",
                             settled.source_phase,
                             settled.status,
                             format_rfc3339_instant(settled.ts),
@@ -1858,6 +1904,48 @@ fn reconcile_e17_outcome(outcomes: &mut [ProbeOutcome], obs: &E17ObservedOrder) 
     }
     e17.status = status;
     e17.detail = detail;
+}
+
+/// Captures the non-clock immediate-capture failure detail for `E16` so that
+/// if a later shared `E14` read updates `E17`'s `PendingSettlementClock`
+/// (either pruning an impossible sibling `create_time` or narrowing partial
+/// candidates), `E16` keeps its replay/new-id/post-replay failure reason while
+/// re-rendering any clock-derived timing detail from the exact same accumulated
+/// clock as `E17`.
+struct E16FailedImmediateOrder {
+    order_id: String,
+    expected_cap_id: String,
+    base_detail: String,
+    has_non_clock_failure: bool,
+}
+
+fn reconcile_e16_failed_immediate(
+    outcomes: &mut [ProbeOutcome],
+    failed_imm: &E16FailedImmediateOrder,
+    pending_clock: &PendingSettlementClock,
+    extra_shared_err: Option<&str>,
+) {
+    let Some(e16) = outcomes
+        .iter_mut()
+        .find(|o| o.claim == "E16" && o.processor == ProbeProcessor::Paypal)
+    else {
+        return;
+    };
+    let mut detail = failed_imm.base_detail.clone();
+    if let Some(shared_err) = extra_shared_err {
+        if !detail.contains(shared_err) {
+            detail.push_str(&format!("; {shared_err}"));
+        }
+    }
+    if let Err(clock_err) =
+        pending_clock.evaluate(&failed_imm.order_id, &failed_imm.expected_cap_id)
+    {
+        if !detail.contains(clock_err.as_str()) {
+            detail.push_str(&format!("; {clock_err}"));
+        }
+    }
+    e16.status = ProbeStatus::Failed;
+    e16.detail = detail;
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -4888,6 +4976,7 @@ async fn run_paypal_probes_with_env_ttl_result(
         HashMap::new();
     let mut e8_observed_order: Option<E8ObservedOrder> = None;
     let mut e16_observed_orders: Vec<E16ObservedOrder> = Vec::new();
+    let mut e16_failed_immediate_order: Option<E16FailedImmediateOrder> = None;
     let mut e17_observed_order: Option<E17ObservedOrder> = None;
 
     // E8 (FV-3 gate step 1): create WITH and WITHOUT processing_instruction.
@@ -5697,7 +5786,7 @@ async fn run_paypal_probes_with_env_ttl_result(
                         let intervening_reads_clean = intervening_anomalies.is_empty();
                         let replay = paypal.capture_order(approved_id, &req0).await;
                         let mut replayed_snap_opt: Option<CaptureSnapshot> = None;
-                        let (replay_ok, replay_detail) = match &replay {
+                        let (replay_ok, replay_non_clock_ok, replay_detail) = match &replay {
                             Ok(replayed) => {
                                 let replayed_snap = capture_snapshot(replayed);
                                 if replayed.id == approved_id {
@@ -5854,15 +5943,14 @@ async fn run_paypal_probes_with_env_ttl_result(
                                 let replay_clock_ok = pending_clock
                                     .evaluate(approved_id, &expected_cap_id)
                                     .is_ok();
-                                let timestamps_clean =
-                                    imm_ts_anomalies.is_empty() && replay_clock_ok;
-                                let ok = same_order
+                                let non_clock_ok = same_order
                                     && matches_id
                                     && prior_clean
                                     && intervening_reads_clean
                                     && no_completed_regression
                                     && captures_match
-                                    && timestamps_clean;
+                                    && imm_ts_anomalies.is_empty();
+                                let ok = non_clock_ok && replay_clock_ok;
                                 let detail = format!(
                                     "same_order={same_order} matched_capture_id={matches_id} prior_clean={prior_clean} intervening_reads_clean={intervening_reads_clean} no_completed_regression={no_completed_regression} captures_match={captures_match} captures={:?}/{:?} completed_ids={:?}/{:?} pending_ids={:?}/{:?}{}{}{}",
                                     replayed_snap.all_captures,
@@ -5894,9 +5982,9 @@ async fn run_paypal_probes_with_env_ttl_result(
                                     }
                                 );
                                 replayed_snap_opt = Some(replayed_snap);
-                                (ok, detail)
+                                (ok, non_clock_ok, detail)
                             }
-                            Err(err) => (false, format_paypal_err_shape(err)),
+                            Err(err) => (false, false, format_paypal_err_shape(err)),
                         };
                         let second = paypal
                             .capture_order(approved_id, &format!("cap-{approved_id}-1"))
@@ -6068,13 +6156,6 @@ async fn run_paypal_probes_with_env_ttl_result(
                                             }
                                         }
                                         if let Err(err) =
-                                            pending_clock.evaluate(approved_id, &expected_cap_id)
-                                        {
-                                            if after_timing_err.is_none() {
-                                                after_timing_err = Some(err);
-                                            }
-                                        }
-                                        if let Err(err) =
                                             check_prior_capture_create_times_precede_expected(
                                                 "post-replay immediate read",
                                                 approved_id,
@@ -6176,18 +6257,13 @@ async fn run_paypal_probes_with_env_ttl_result(
                         } else {
                             None
                         };
-                        let mut immediate_detail = format!(
+                        let immediate_detail = format!(
                             "same-id replay ({replay_detail}); new-id reply={}{post_imm_note}",
                             match &second {
                                 Ok(_) => "unexpected 2xx".to_owned(),
                                 Err(e) => format_paypal_err_shape(e),
                             }
                         );
-                        if let Some(ref clock_err) = final_imm_clock_err {
-                            if !immediate_detail.contains(clock_err.as_str()) {
-                                immediate_detail.push_str(&format!("; {clock_err}"));
-                            }
-                        }
                         if captured.id == approved_id {
                             let obs = E17ObservedOrder {
                                 order_id: approved_id.to_owned(),
@@ -6216,8 +6292,25 @@ async fn run_paypal_probes_with_env_ttl_result(
                                 claim: "E16",
                                 processor: ProbeProcessor::Paypal,
                                 status: ProbeStatus::Failed,
-                                detail: immediate_detail,
+                                detail: immediate_detail.clone(),
                             });
+                            if captured.id == approved_id {
+                                let failed_imm = E16FailedImmediateOrder {
+                                    order_id: approved_id.to_owned(),
+                                    expected_cap_id: expected_cap_id.clone(),
+                                    base_detail: immediate_detail,
+                                    has_non_clock_failure: !(replay_non_clock_ok
+                                        && already_captured
+                                        && post_imm_ok),
+                                };
+                                reconcile_e16_failed_immediate(
+                                    &mut outcomes,
+                                    &failed_imm,
+                                    &pending_clock,
+                                    None,
+                                );
+                                e16_failed_immediate_order = Some(failed_imm);
+                            }
                         } else {
                             if let Some(after_imm_snap) = after_imm_snap_opt {
                                 order_capture_times
@@ -7226,6 +7319,22 @@ async fn run_paypal_probes_with_env_ttl_result(
                             e14_now,
                         );
                         reconcile_e17_outcome(&mut outcomes, e17_obs);
+                        if let Some(failed_imm) = &e16_failed_immediate_order {
+                            if failed_imm.order_id.trim() == completed_id.trim() {
+                                let extra_shared_err = (!failed_imm.has_non_clock_failure)
+                                    .then(|| {
+                                        e14_shared_errs
+                                            .format_for("shared order", &failed_imm.order_id)
+                                    })
+                                    .flatten();
+                                reconcile_e16_failed_immediate(
+                                    &mut outcomes,
+                                    failed_imm,
+                                    &e17_obs.pending_clock,
+                                    extra_shared_err.as_deref(),
+                                );
+                            }
+                        }
                     }
                 }
                 if let Some(e8_obs) = &e8_observed_order {
