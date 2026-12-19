@@ -27447,7 +27447,7 @@ async fn claim_probes_round22_r19_m1_duplicated_and_partial_retroactive_pruning(
             Some(&t_8h),
             Some(&t_30s),
             vec![
-                make_cap("cap_a", "PENDING", None, None),
+                make_cap("cap_a", "COMPLETED", None, Some(&t_20s)),
                 make_cap("cap_b", "PENDING", None, None),
             ],
         );
@@ -27455,7 +27455,7 @@ async fn claim_probes_round22_r19_m1_duplicated_and_partial_retroactive_pruning(
             &ord_id,
             "COMPLETED",
             Some(&t_8h),
-            Some(&t_20s),
+            None,
             vec![
                 make_cap("cap_a", "COMPLETED", None, Some(&t_20s)),
                 make_cap("cap_b", "PENDING", None, None),
@@ -27975,6 +27975,642 @@ async fn claim_probes_round22_r19_l1_deterministic_sibling_tie_attribution() {
                 "{tag} E17 must deterministically attribute earliest-observed phase (immediate replay response), got: {}",
                 e17.detail
             );
+        }
+    }
+}
+
+/// Round 23 regression tests for Finding 1 (`src/probes.rs` recomputed
+/// `PendingSettlementClock::evaluate` + `reconcile_e17_outcome`):
+/// - Part A: Replay `B.ct = T-10s` + new-id `order.ut = T-30s` (and `PENDING ->
+///   DECLINED` with `order.ut = T-30s`), both forward and swapped, after poll #1
+///   settled `A` at `T-20s` -> `E14 = Failed, E16 = Failed, E17 = Passed`.
+/// - Part B: Same with invalidation via `B.update_time = T-30s` (forward and
+///   swapped) -> `E14 = Failed, E16 = Failed, E17 = Passed`.
+/// - Part C: Same with invalidation arriving on shared `E14` (after `replayed`,
+///   and after `after_imm`), both forward and swapped -> `E17 = Passed`.
+/// - Part D: Control — keeping `B.ct = T-10s` WITHOUT a conflicting earlier
+///   update STILL fails `E17` (with no stale `observed_lag_ms=`).
+/// - Part E: Control — when BOTH a non-clock E17 error (pre-request capture
+///   timestamp or backwards `order.update_time`) AND an invalidated clock error
+///   exist, `E17` STILL fails on the non-clock error (and does NOT cite `T-10s`).
+/// - Part F: Control — partial pruning after settlement on poll #1: `B` has
+///   `[T-15s, T-10s]` and `order.ut = T-12s` rules out `T-10s`; `E17` passes
+///   for `A` at `T-14s` and STILL fails for `A` at `T-20s` citing `T-15s`
+///   (never `T-10s`), in both arrival orders and via both `second` and `E14`.
+#[tokio::test]
+async fn claim_probes_round23_recomputed_clock_clears_ruled_out_e17_failure() {
+    use crate::probes::{run_paypal_probes, PaypalProbeOptions, ProbeProcessor, ProbeStatus};
+    use time::format_description::well_known::Rfc3339;
+    use time::{Duration as TimeDuration, OffsetDateTime};
+
+    let now = OffsetDateTime::now_utc()
+        .replace_nanosecond(0)
+        .expect("zero nanos");
+    let fmt = |d: TimeDuration| (now - d).format(&Rfc3339).expect("rfc3339");
+    let t_8h = fmt(TimeDuration::hours(8));
+    let t_5m = fmt(TimeDuration::minutes(5));
+    let t_30s = fmt(TimeDuration::seconds(30));
+    let t_25s = fmt(TimeDuration::seconds(25));
+    let t_20s = fmt(TimeDuration::seconds(20));
+    let t_15s = fmt(TimeDuration::seconds(15));
+    let t_14s = fmt(TimeDuration::seconds(14));
+    let t_12s = fmt(TimeDuration::seconds(12));
+    let t_10s = fmt(TimeDuration::seconds(10));
+
+    let make_cap = |id: &str, status: &str, ct: Option<&str>, ut: Option<&str>| {
+        let mut c = serde_json::json!({
+            "id": id,
+            "status": status,
+            "amount": { "currency_code": "USD", "value": "19.99" },
+        });
+        if let Some(v) = ct {
+            c["create_time"] = serde_json::Value::String(v.to_owned());
+        }
+        if let Some(v) = ut {
+            c["update_time"] = serde_json::Value::String(v.to_owned());
+        }
+        c
+    };
+    let make_ord = |id: &str,
+                    status: &str,
+                    ct: Option<&str>,
+                    ut: Option<&str>,
+                    caps: Vec<serde_json::Value>| {
+        let mut o = serde_json::json!({
+            "id": id,
+            "intent": "CAPTURE",
+            "status": status,
+            "purchase_units": [{ "payments": { "captures": caps } }]
+        });
+        if let Some(v) = ct {
+            o["create_time"] = serde_json::Value::String(v.to_owned());
+        }
+        if let Some(v) = ut {
+            o["update_time"] = serde_json::Value::String(v.to_owned());
+        }
+        o
+    };
+    let ok_cap = |body: serde_json::Value| PaypalCaptureScript::Error { status: 201, body };
+    let already_captured_422 = || PaypalCaptureScript::Error {
+        status: 422,
+        body: serde_json::json!({
+            "name": "UNPROCESSABLE_ENTITY",
+            "details": [{ "issue": "ORDER_ALREADY_CAPTURED" }]
+        }),
+    };
+    let find = |out: &[crate::probes::ProbeOutcome], claim: &str| {
+        out.iter()
+            .find(|o| o.claim == claim && o.processor == ProbeProcessor::Paypal)
+            .unwrap_or_else(|| panic!("missing PayPal {claim}: {out:?}"))
+            .clone()
+    };
+
+    // Parts A & B: Poll #1 settles A at T-20s; replay/second supply B.ct=T-10s
+    // and invalidating earlier update (order.ut=T-30s, order.ut=T-30s with
+    // B=DECLINED, or B.ut=T-30s) in BOTH arrival orders.
+    for (variant, inv_ord_ut, inv_b_status, inv_b_ut) in [
+        ("order_ut", Some(t_30s.as_str()), "PENDING", None),
+        ("order_ut_declined", Some(t_30s.as_str()), "DECLINED", None),
+        ("cap_b_ut", None, "PENDING", Some(t_30s.as_str())),
+    ] {
+        for swapped in [false, true] {
+            let h = dual_harness(NO_AUTO_CAPTURE).await;
+            let tag = format!(
+                "r23_f1_replay_second_{variant}_{}",
+                if swapped { "swapped" } else { "fwd" }
+            );
+            let ord_id = format!("pp_{tag}");
+            let before = make_ord(&ord_id, "APPROVED", Some(&t_8h), None, vec![]);
+            let captured = make_ord(
+                &ord_id,
+                "COMPLETED",
+                Some(&t_8h),
+                None,
+                vec![make_cap("cap_a", "PENDING", None, None)],
+            );
+            let poll1 = make_ord(
+                &ord_id,
+                "COMPLETED",
+                Some(&t_8h),
+                None,
+                vec![make_cap("cap_a", "COMPLETED", None, Some(&t_20s))],
+            );
+            let b_ct_body = make_ord(
+                &ord_id,
+                "COMPLETED",
+                Some(&t_8h),
+                None,
+                vec![
+                    make_cap("cap_a", "PENDING", None, None),
+                    make_cap("cap_b", "PENDING", Some(&t_10s), None),
+                ],
+            );
+            let inv_body = make_ord(
+                &ord_id,
+                "COMPLETED",
+                Some(&t_8h),
+                inv_ord_ut,
+                vec![
+                    make_cap("cap_a", "PENDING", None, None),
+                    make_cap("cap_b", inv_b_status, None, inv_b_ut),
+                ],
+            );
+            let (replayed, second_body) = if swapped {
+                (inv_body, b_ct_body)
+            } else {
+                (b_ct_body, inv_body)
+            };
+            let e14_body = make_ord(
+                &ord_id,
+                "COMPLETED",
+                Some(&t_8h),
+                None,
+                vec![
+                    make_cap("cap_a", "COMPLETED", None, Some(&t_20s)),
+                    make_cap("cap_b", inv_b_status, None, None),
+                ],
+            );
+            {
+                let mut scripts = h.paypal_mock.order_get_scripts.lock().unwrap();
+                let q = scripts.entry(ord_id.clone()).or_default();
+                q.push_back((200, before));
+                q.push_back((200, poll1));
+                q.push_back((200, e14_body));
+            }
+            {
+                let mut by_req = h.paypal_mock.capture_scripts_by_request_id.lock().unwrap();
+                let req0 = by_req.entry(format!("cap-{ord_id}-0")).or_default();
+                req0.push_back(ok_cap(captured));
+                req0.push_back(ok_cap(replayed));
+                by_req
+                    .entry(format!("cap-{ord_id}-1"))
+                    .or_default()
+                    .push_back(ok_cap(second_body));
+            }
+            let out = run_paypal_probes(
+                h.processors.paypal.as_deref().unwrap(),
+                &tag,
+                &PaypalProbeOptions {
+                    approved_order_id: Some(ord_id.clone()),
+                    completed_order_id: Some(ord_id),
+                    order_ttl_seconds: Some(3 * 3600),
+                    now: Some(now),
+                    ..PaypalProbeOptions::default()
+                },
+            )
+            .await;
+            let e14 = find(&out, "E14");
+            let e16 = find(&out, "E16");
+            let e17 = find(&out, "E17");
+            assert_eq!(e14.status, ProbeStatus::Failed, "{tag} E14: {}", e14.detail);
+            assert_eq!(e16.status, ProbeStatus::Failed, "{tag} E16: {}", e16.detail);
+            assert_eq!(e17.status, ProbeStatus::Passed, "{tag} E17: {}", e17.detail);
+            assert!(
+                e17.detail.contains("observed_lag_ms=") && !e17.detail.contains(&t_10s),
+                "{tag} E17 must restore clean lag detail without pruned T-10s, got: {}",
+                e17.detail
+            );
+            assert!(
+                !e16.detail.contains(&t_10s),
+                "{tag} E16 must fail on replay/new-id errors without citing pruned T-10s, got: {}",
+                e16.detail
+            );
+        }
+    }
+
+    // Part C: Invalidation arriving on shared E14 after either `replayed` or
+    // `after_imm` (both forward and swapped, via both `order.ut` and `B.ut`).
+    for via_after_imm in [false, true] {
+        for (variant, inv_ord_ut, inv_b_ut) in [
+            ("order_ut", Some(t_30s.as_str()), None),
+            ("cap_b_ut", None, Some(t_30s.as_str())),
+        ] {
+            for swapped in [false, true] {
+                let h = dual_harness(NO_AUTO_CAPTURE).await;
+                let tag = format!(
+                    "r23_f1_{}_{variant}_{}",
+                    if via_after_imm {
+                        "after_imm_e14"
+                    } else {
+                        "replay_e14"
+                    },
+                    if swapped { "swapped" } else { "fwd" }
+                );
+                let ord_id = format!("pp_{tag}");
+                let before = make_ord(&ord_id, "APPROVED", Some(&t_8h), None, vec![]);
+                let captured = make_ord(
+                    &ord_id,
+                    "COMPLETED",
+                    Some(&t_8h),
+                    None,
+                    vec![make_cap("cap_a", "PENDING", None, None)],
+                );
+                let poll1 = make_ord(
+                    &ord_id,
+                    "COMPLETED",
+                    Some(&t_8h),
+                    None,
+                    vec![make_cap("cap_a", "COMPLETED", None, Some(&t_20s))],
+                );
+                let b_ct_body = make_ord(
+                    &ord_id,
+                    "COMPLETED",
+                    Some(&t_8h),
+                    None,
+                    vec![
+                        make_cap("cap_a", "PENDING", None, None),
+                        make_cap("cap_b", "PENDING", Some(&t_10s), None),
+                    ],
+                );
+                let inv_body = make_ord(
+                    &ord_id,
+                    "COMPLETED",
+                    Some(&t_8h),
+                    inv_ord_ut,
+                    vec![
+                        make_cap("cap_a", "PENDING", None, None),
+                        make_cap("cap_b", "PENDING", None, inv_b_ut),
+                    ],
+                );
+                let (earlier_body, e14_body) = if swapped {
+                    (inv_body, b_ct_body)
+                } else {
+                    (b_ct_body, inv_body)
+                };
+                {
+                    let mut scripts = h.paypal_mock.order_get_scripts.lock().unwrap();
+                    let q = scripts.entry(ord_id.clone()).or_default();
+                    q.push_back((200, before));
+                    q.push_back((200, poll1.clone()));
+                    if via_after_imm {
+                        q.push_back((200, earlier_body.clone()));
+                    }
+                    q.push_back((200, e14_body));
+                }
+                {
+                    let mut by_req = h.paypal_mock.capture_scripts_by_request_id.lock().unwrap();
+                    let req0 = by_req.entry(format!("cap-{ord_id}-0")).or_default();
+                    req0.push_back(ok_cap(captured));
+                    if via_after_imm {
+                        req0.push_back(ok_cap(poll1));
+                    } else {
+                        req0.push_back(ok_cap(earlier_body));
+                    }
+                    by_req
+                        .entry(format!("cap-{ord_id}-1"))
+                        .or_default()
+                        .push_back(already_captured_422());
+                }
+                let out = run_paypal_probes(
+                    h.processors.paypal.as_deref().unwrap(),
+                    &tag,
+                    &PaypalProbeOptions {
+                        approved_order_id: Some(ord_id.clone()),
+                        completed_order_id: Some(ord_id),
+                        order_ttl_seconds: Some(3 * 3600),
+                        now: Some(now),
+                        ..PaypalProbeOptions::default()
+                    },
+                )
+                .await;
+                let e14 = find(&out, "E14");
+                let e16 = find(&out, "E16");
+                let e17 = find(&out, "E17");
+                assert_eq!(e14.status, ProbeStatus::Failed, "{tag} E14: {}", e14.detail);
+                assert_eq!(e16.status, ProbeStatus::Failed, "{tag} E16: {}", e16.detail);
+                assert_eq!(e17.status, ProbeStatus::Passed, "{tag} E17: {}", e17.detail);
+                assert!(
+                    e17.detail.contains("observed_lag_ms=") && !e17.detail.contains(&t_10s),
+                    "{tag} E17 must clear ruled-out clock failure after shared E14, got: {}",
+                    e17.detail
+                );
+            }
+        }
+    }
+
+    // Part D: Control — keeping B.ct = T-10s WITHOUT a conflicting earlier
+    // update STILL fails E17 (with exact phase attribution and no stale lag).
+    {
+        let h = dual_harness(NO_AUTO_CAPTURE).await;
+        let tag = "r23_f1_control_unpruned_b_ct_still_fails_e17";
+        let ord_id = format!("pp_{tag}");
+        let before = make_ord(&ord_id, "APPROVED", Some(&t_8h), None, vec![]);
+        let captured = make_ord(
+            &ord_id,
+            "COMPLETED",
+            Some(&t_8h),
+            None,
+            vec![make_cap("cap_a", "PENDING", None, None)],
+        );
+        let poll1 = make_ord(
+            &ord_id,
+            "COMPLETED",
+            Some(&t_8h),
+            None,
+            vec![make_cap("cap_a", "COMPLETED", None, Some(&t_20s))],
+        );
+        let replayed = make_ord(
+            &ord_id,
+            "COMPLETED",
+            Some(&t_8h),
+            None,
+            vec![
+                make_cap("cap_a", "PENDING", None, None),
+                make_cap("cap_b", "PENDING", Some(&t_10s), None),
+            ],
+        );
+        let second_clean = make_ord(
+            &ord_id,
+            "COMPLETED",
+            Some(&t_8h),
+            None,
+            vec![
+                make_cap("cap_a", "PENDING", None, None),
+                make_cap("cap_b", "PENDING", None, None),
+            ],
+        );
+        let e14_body = make_ord(
+            &ord_id,
+            "COMPLETED",
+            Some(&t_8h),
+            None,
+            vec![
+                make_cap("cap_a", "COMPLETED", None, Some(&t_20s)),
+                make_cap("cap_b", "PENDING", None, None),
+            ],
+        );
+        {
+            let mut scripts = h.paypal_mock.order_get_scripts.lock().unwrap();
+            let q = scripts.entry(ord_id.clone()).or_default();
+            q.push_back((200, before));
+            q.push_back((200, poll1));
+            q.push_back((200, e14_body));
+        }
+        {
+            let mut by_req = h.paypal_mock.capture_scripts_by_request_id.lock().unwrap();
+            let req0 = by_req.entry(format!("cap-{ord_id}-0")).or_default();
+            req0.push_back(ok_cap(captured));
+            req0.push_back(ok_cap(replayed));
+            by_req
+                .entry(format!("cap-{ord_id}-1"))
+                .or_default()
+                .push_back(ok_cap(second_clean));
+        }
+        let out = run_paypal_probes(
+            h.processors.paypal.as_deref().unwrap(),
+            tag,
+            &PaypalProbeOptions {
+                approved_order_id: Some(ord_id.clone()),
+                completed_order_id: Some(ord_id),
+                order_ttl_seconds: Some(3 * 3600),
+                now: Some(now),
+                ..PaypalProbeOptions::default()
+            },
+        )
+        .await;
+        let e17 = find(&out, "E17");
+        assert_eq!(e17.status, ProbeStatus::Failed, "{tag} E17: {}", e17.detail);
+        assert!(
+            e17.detail.contains("immediate replay response")
+                && e17.detail.contains(&t_10s)
+                && !e17.detail.contains("observed_lag_ms="),
+            "{tag} E17 must fail on unpruned T-10s with no stale lag detail, got: {}",
+            e17.detail
+        );
+    }
+
+    // Part E: Control — when BOTH a non-clock E17 error AND an invalidated
+    // clock error exist, E17 MUST keep failing on the non-clock error (and NOT
+    // cite pruned T-10s).
+    for (tag, captured_ord_ut, poll1_cap_a_ct, expected_substr) in [
+        (
+            "r23_f1_control_non_clock_predate_preserved",
+            None,
+            Some(t_5m.as_str()),
+            "predating immediate capture request start",
+        ),
+        (
+            "r23_f1_control_non_clock_backwards_order_ut_preserved",
+            Some(t_25s.as_str()),
+            None,
+            "preceding earlier update_time",
+        ),
+    ] {
+        let h = dual_harness(NO_AUTO_CAPTURE).await;
+        let ord_id = format!("pp_{tag}");
+        let before = make_ord(&ord_id, "APPROVED", Some(&t_8h), None, vec![]);
+        let captured = make_ord(
+            &ord_id,
+            "COMPLETED",
+            Some(&t_8h),
+            captured_ord_ut,
+            vec![make_cap("cap_a", "PENDING", None, None)],
+        );
+        let poll1 = make_ord(
+            &ord_id,
+            "COMPLETED",
+            Some(&t_8h),
+            None,
+            vec![make_cap("cap_a", "COMPLETED", poll1_cap_a_ct, Some(&t_20s))],
+        );
+        let replayed = make_ord(
+            &ord_id,
+            "COMPLETED",
+            Some(&t_8h),
+            None,
+            vec![
+                make_cap("cap_a", "PENDING", None, None),
+                make_cap("cap_b", "PENDING", Some(&t_10s), None),
+            ],
+        );
+        let second_inv = make_ord(
+            &ord_id,
+            "COMPLETED",
+            Some(&t_8h),
+            Some(&t_30s),
+            vec![
+                make_cap("cap_a", "PENDING", None, None),
+                make_cap("cap_b", "PENDING", None, None),
+            ],
+        );
+        let e14_body = make_ord(
+            &ord_id,
+            "COMPLETED",
+            Some(&t_8h),
+            None,
+            vec![
+                make_cap("cap_a", "COMPLETED", poll1_cap_a_ct, Some(&t_20s)),
+                make_cap("cap_b", "PENDING", None, None),
+            ],
+        );
+        {
+            let mut scripts = h.paypal_mock.order_get_scripts.lock().unwrap();
+            let q = scripts.entry(ord_id.clone()).or_default();
+            q.push_back((200, before));
+            q.push_back((200, poll1));
+            q.push_back((200, e14_body));
+        }
+        {
+            let mut by_req = h.paypal_mock.capture_scripts_by_request_id.lock().unwrap();
+            let req0 = by_req.entry(format!("cap-{ord_id}-0")).or_default();
+            req0.push_back(ok_cap(captured));
+            req0.push_back(ok_cap(replayed));
+            by_req
+                .entry(format!("cap-{ord_id}-1"))
+                .or_default()
+                .push_back(ok_cap(second_inv));
+        }
+        let out = run_paypal_probes(
+            h.processors.paypal.as_deref().unwrap(),
+            tag,
+            &PaypalProbeOptions {
+                approved_order_id: Some(ord_id.clone()),
+                completed_order_id: Some(ord_id),
+                order_ttl_seconds: Some(3 * 3600),
+                now: Some(now),
+                ..PaypalProbeOptions::default()
+            },
+        )
+        .await;
+        let e17 = find(&out, "E17");
+        assert_eq!(e17.status, ProbeStatus::Failed, "{tag} E17: {}", e17.detail);
+        assert!(
+            e17.detail.contains(expected_substr) && !e17.detail.contains(&t_10s),
+            "{tag} E17 must preserve non-clock error `{expected_substr}` without pruned T-10s, got: {}",
+            e17.detail
+        );
+    }
+
+    // Part F: Partial pruning control after poll #1 already settled A:
+    // B has [T-15s, T-10s] and order.ut = T-12s rules out T-10s while keeping
+    // T-15s. E17 passes when A settled at T-14s and STILL fails when A settled
+    // at T-20s (citing surviving T-15s, never pruned T-10s), in both arrival
+    // orders and whether invalidation arrives on `second` or shared `E14`.
+    for via_e14 in [false, true] {
+        for (a_label, a_ut, expect_e17_pass) in [
+            ("a_t14s_pass", t_14s.as_str(), true),
+            ("a_t20s_fail", t_20s.as_str(), false),
+        ] {
+            for swapped in [false, true] {
+                let h = dual_harness(NO_AUTO_CAPTURE).await;
+                let tag = format!(
+                    "r23_f1_partial_{}_{a_label}_{}",
+                    if via_e14 { "e14" } else { "second" },
+                    if swapped { "swapped" } else { "fwd" }
+                );
+                let ord_id = format!("pp_{tag}");
+                let before = make_ord(&ord_id, "APPROVED", Some(&t_8h), None, vec![]);
+                let captured = make_ord(
+                    &ord_id,
+                    "COMPLETED",
+                    Some(&t_8h),
+                    None,
+                    vec![make_cap("cap_a", "PENDING", None, None)],
+                );
+                let poll1 = make_ord(
+                    &ord_id,
+                    "COMPLETED",
+                    Some(&t_8h),
+                    None,
+                    vec![make_cap("cap_a", "COMPLETED", None, Some(a_ut))],
+                );
+                let dup_b_body = make_ord(
+                    &ord_id,
+                    "COMPLETED",
+                    Some(&t_8h),
+                    None,
+                    vec![
+                        make_cap("cap_a", "PENDING", None, None),
+                        make_cap("cap_b", "PENDING", Some(&t_15s), None),
+                        make_cap("cap_b", "PENDING", Some(&t_10s), None),
+                    ],
+                );
+                let bound_body = make_ord(
+                    &ord_id,
+                    "COMPLETED",
+                    Some(&t_8h),
+                    Some(&t_12s),
+                    vec![
+                        make_cap("cap_a", "COMPLETED", None, Some(a_ut)),
+                        make_cap("cap_b", "PENDING", None, None),
+                    ],
+                );
+                let (replayed, later_body) = if swapped {
+                    (bound_body, dup_b_body)
+                } else {
+                    (dup_b_body, bound_body)
+                };
+                let e14_clean = make_ord(
+                    &ord_id,
+                    "COMPLETED",
+                    Some(&t_8h),
+                    None,
+                    vec![
+                        make_cap("cap_a", "COMPLETED", None, Some(a_ut)),
+                        make_cap("cap_b", "PENDING", None, None),
+                    ],
+                );
+                {
+                    let mut scripts = h.paypal_mock.order_get_scripts.lock().unwrap();
+                    let q = scripts.entry(ord_id.clone()).or_default();
+                    q.push_back((200, before));
+                    q.push_back((200, poll1));
+                    q.push_back((
+                        200,
+                        if via_e14 {
+                            later_body.clone()
+                        } else {
+                            e14_clean
+                        },
+                    ));
+                }
+                {
+                    let mut by_req = h.paypal_mock.capture_scripts_by_request_id.lock().unwrap();
+                    let req0 = by_req.entry(format!("cap-{ord_id}-0")).or_default();
+                    req0.push_back(ok_cap(captured));
+                    req0.push_back(ok_cap(replayed));
+                    by_req
+                        .entry(format!("cap-{ord_id}-1"))
+                        .or_default()
+                        .push_back(if via_e14 {
+                            already_captured_422()
+                        } else {
+                            ok_cap(later_body)
+                        });
+                }
+                let out = run_paypal_probes(
+                    h.processors.paypal.as_deref().unwrap(),
+                    &tag,
+                    &PaypalProbeOptions {
+                        approved_order_id: Some(ord_id.clone()),
+                        completed_order_id: Some(ord_id),
+                        order_ttl_seconds: Some(3 * 3600),
+                        now: Some(now),
+                        ..PaypalProbeOptions::default()
+                    },
+                )
+                .await;
+                let e14 = find(&out, "E14");
+                let e17 = find(&out, "E17");
+                assert_eq!(e14.status, ProbeStatus::Failed, "{tag} E14: {}", e14.detail);
+                if expect_e17_pass {
+                    assert_eq!(e17.status, ProbeStatus::Passed, "{tag} E17: {}", e17.detail);
+                    assert!(
+                        e17.detail.contains("observed_lag_ms=") && !e17.detail.contains(&t_10s),
+                        "{tag} E17 must pass cleanly after pruning T-10s, got: {}",
+                        e17.detail
+                    );
+                } else {
+                    assert_eq!(e17.status, ProbeStatus::Failed, "{tag} E17: {}", e17.detail);
+                    assert!(
+                        e17.detail.contains(&t_15s)
+                            && !e17.detail.contains(&t_10s)
+                            && !e17.detail.contains("observed_lag_ms="),
+                        "{tag} E17 must fail citing surviving T-15s (never pruned T-10s or stale lag), got: {}",
+                        e17.detail
+                    );
+                }
+            }
         }
     }
 }
