@@ -940,16 +940,24 @@ struct ObservedSettlementTime {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PendingFloorKind {
-    /// Timestamp observed directly on a response where `expected_cap_id`
-    /// appeared as `PENDING` (for `expected_cap_id`'s own `create_time`, only
-    /// on entries whose status was `PENDING`).
+    /// Capture timestamp (`update_time` or `create_time`) observed directly on
+    /// a response where `expected_cap_id` appeared as `PENDING` (for
+    /// `expected_cap_id`'s own `create_time`, only on entries whose status was
+    /// `PENDING`).
     Pending,
     /// `create_time` of a capture (`expected_cap_id` or a capture seen
     /// alongside `PENDING` `expected_cap_id`) that was observed only on
     /// non-`PENDING` responses.
     NonPendingCreateTime,
-    /// Pre-capture baseline timestamp from `"pre-capture read"`.
-    PreCapture,
+    /// `order.create_time` observed on a response where `expected_cap_id`
+    /// appeared as `PENDING`.
+    OrderCreateTime,
+    /// Prior capture `update_time` from `"pre-capture read"`.
+    PreCaptureCapture,
+    /// `order.update_time` from `"pre-capture read"`.
+    PreCaptureOrderUpdateTime,
+    /// `order.create_time` from `"pre-capture read"`.
+    PreCaptureOrderCreateTime,
 }
 
 impl PendingFloorKind {
@@ -957,7 +965,10 @@ impl PendingFloorKind {
         match self {
             Self::Pending => 0,
             Self::NonPendingCreateTime => 1,
-            Self::PreCapture => 2,
+            Self::OrderCreateTime => 2,
+            Self::PreCaptureCapture => 3,
+            Self::PreCaptureOrderUpdateTime => 4,
+            Self::PreCaptureOrderCreateTime => 5,
         }
     }
 }
@@ -1029,8 +1040,18 @@ struct PendingClockCaptureState {
 struct PendingSettlementClock {
     next_seq: u64,
     known_order_ct: Option<OffsetDateTime>,
+    /// Earliest `(seq, phase)` where `expected_cap_id` appeared as `PENDING`.
+    first_pending_trigger: Option<(u64, String)>,
+    /// Pre-capture prior capture `update_time` baseline and source phase.
+    pre_capture_cap_ut: Option<(OffsetDateTime, &'static str)>,
+    /// Pre-capture `order.update_time` baseline and source phase.
+    pre_capture_order_ut: Option<(OffsetDateTime, &'static str)>,
+    /// Pre-capture `order.create_time` baseline and source phase.
+    pre_capture_order_ct: Option<(OffsetDateTime, &'static str)>,
+    /// Validated `order.create_time` values observed on responses where
+    /// `expected_cap_id` appeared as `PENDING`, mapping `ts -> (earliest_seq, phase)`.
+    pending_order_cts: BTreeMap<OffsetDateTime, (u64, String)>,
     pending_order_uts: BTreeMap<OffsetDateTime, (u64, String)>,
-    latest_pending_non_cap_ts: Option<ObservedPendingTime>,
     /// Capture IDs seen alongside `PENDING` `expected_cap_id`, mapping
     /// `cap_id -> (first_pending_seq, first_pending_phase)` in sorted ID order.
     pending_seen_capture_ids: BTreeMap<String, (u64, String)>,
@@ -1150,15 +1171,22 @@ impl PendingSettlementClock {
 
     fn from_pre_capture(
         order: &PaypalOrder,
-        validated_order_ct: Option<OffsetDateTime>,
+        validated_order_ct: Option<(OffsetDateTime, &'static str)>,
+        validated_order_ut: Option<(OffsetDateTime, &'static str)>,
+        prior_cap_ut: Option<(OffsetDateTime, &'static str)>,
         cap_report: &CaptureTimestampReport,
     ) -> Self {
-        let mut clock = Self::default();
+        let mut clock = Self {
+            pre_capture_cap_ut: prior_cap_ut,
+            pre_capture_order_ut: validated_order_ut,
+            pre_capture_order_ct: validated_order_ct,
+            ..Self::default()
+        };
         clock.record_capture_metadata(
             "pre-capture read",
             order,
             None,
-            validated_order_ct,
+            validated_order_ct.map(|(ts, _)| ts),
             cap_report,
             false,
         );
@@ -1225,7 +1253,6 @@ impl PendingSettlementClock {
         phase: &str,
         order: &PaypalOrder,
         expected_cap_id: &str,
-        before_max_prior_ts: Option<OffsetDateTime>,
         validated_order_ct: Option<OffsetDateTime>,
         validated_order_ut: Option<OffsetDateTime>,
         cap_report: &CaptureTimestampReport,
@@ -1245,6 +1272,8 @@ impl PendingSettlementClock {
 
         if expected_has_pending {
             let pending_seen_seq = self.alloc_seq();
+            self.first_pending_trigger
+                .get_or_insert_with(|| (pending_seen_seq, phase.to_owned()));
             let non_future_expected_cts = cap_report
                 .non_future_create_times_by_id
                 .get(expected_cap_id);
@@ -1274,33 +1303,11 @@ impl PendingSettlementClock {
                     .entry(ut)
                     .or_insert_with(|| (seq, phase.to_owned()));
             }
-            if let Some(ts) = before_max_prior_ts {
-                let trigger_seq = self.alloc_seq();
-                Self::update_latest_pending(
-                    &mut self.latest_pending_non_cap_ts,
-                    ObservedPendingTime {
-                        ts,
-                        source_phase: "pre-capture read".to_owned(),
-                        seq: 0,
-                        trigger_seq,
-                        trigger_phase: phase.to_owned(),
-                        kind: PendingFloorKind::PreCapture,
-                    },
-                );
-            }
-            if let Some(ts) = validated_order_ct {
+            if let Some(ct) = validated_order_ct {
                 let seq = self.alloc_seq();
-                Self::update_latest_pending(
-                    &mut self.latest_pending_non_cap_ts,
-                    ObservedPendingTime {
-                        ts,
-                        source_phase: phase.to_owned(),
-                        seq,
-                        trigger_seq: seq,
-                        trigger_phase: phase.to_owned(),
-                        kind: PendingFloorKind::Pending,
-                    },
-                );
+                self.pending_order_cts
+                    .entry(ct)
+                    .or_insert_with(|| (seq, phase.to_owned()));
             }
         }
 
@@ -1374,10 +1381,54 @@ impl PendingSettlementClock {
                 kind: PendingFloorKind::Pending,
             });
 
-        let mut pending_cap_floor: Option<ObservedPendingTime> = self
-            .latest_pending_non_cap_ts
-            .clone()
-            .filter(|t| self.known_order_ct.is_none_or(|oct| t.ts >= oct));
+        let mut pending_cap_floor: Option<ObservedPendingTime> = None;
+        if let Some((trigger_seq, trigger_phase)) = &self.first_pending_trigger {
+            for (entry_opt, kind) in [
+                (self.pre_capture_cap_ut, PendingFloorKind::PreCaptureCapture),
+                (
+                    self.pre_capture_order_ut,
+                    PendingFloorKind::PreCaptureOrderUpdateTime,
+                ),
+                (
+                    self.pre_capture_order_ct,
+                    PendingFloorKind::PreCaptureOrderCreateTime,
+                ),
+            ] {
+                if let Some((ts, source_phase)) =
+                    entry_opt.filter(|&(t, _)| self.known_order_ct.is_none_or(|oct| t >= oct))
+                {
+                    Self::update_latest_pending(
+                        &mut pending_cap_floor,
+                        ObservedPendingTime {
+                            ts,
+                            source_phase: source_phase.to_owned(),
+                            seq: 0,
+                            trigger_seq: *trigger_seq,
+                            trigger_phase: trigger_phase.clone(),
+                            kind,
+                        },
+                    );
+                }
+            }
+        }
+        if let Some((&ts, (seq, source_phase))) = self
+            .pending_order_cts
+            .iter()
+            .rev()
+            .find(|&(&ct, _)| self.known_order_ct.is_none_or(|oct| ct >= oct))
+        {
+            Self::update_latest_pending(
+                &mut pending_cap_floor,
+                ObservedPendingTime {
+                    ts,
+                    source_phase: source_phase.clone(),
+                    seq: *seq,
+                    trigger_seq: *seq,
+                    trigger_phase: source_phase.clone(),
+                    kind: PendingFloorKind::OrderCreateTime,
+                },
+            );
+        }
         for state in self.captures.values() {
             if let Some((&ts, (seq, source_phase))) = state
                 .pending_ut_candidates
@@ -1455,7 +1506,14 @@ impl PendingSettlementClock {
                             "PENDING snapshot capture update_time/create_time"
                         }
                         PendingFloorKind::NonPendingCreateTime => "capture create_time",
-                        PendingFloorKind::PreCapture => "pre-capture update_time/create_time",
+                        PendingFloorKind::OrderCreateTime => "order.create_time",
+                        PendingFloorKind::PreCaptureCapture => "pre-capture capture update_time",
+                        PendingFloorKind::PreCaptureOrderUpdateTime => {
+                            "pre-capture order.update_time"
+                        }
+                        PendingFloorKind::PreCaptureOrderCreateTime => {
+                            "pre-capture order.create_time"
+                        }
                     };
                     return if settled.source_phase == phase {
                         let suffix = if pending_cap_ts.source_phase != phase {
@@ -1493,7 +1551,7 @@ impl PendingSettlementClock {
                 .rev()
                 .find(|&(&ct, _)| self.known_order_ct.is_none_or(|oct| ct >= oct))
             {
-                let candidate = if let Some((pending_seq, pending_phase)) = self
+                let mut candidate = if let Some((pending_seq, pending_phase)) = self
                     .captures
                     .get(expected_cap_id)
                     .and_then(|s| s.pending_ct_candidates.get(&ts))
@@ -1516,6 +1574,14 @@ impl PendingSettlementClock {
                         kind: PendingFloorKind::NonPendingCreateTime,
                     }
                 };
+                if let Some((first_pending_seq, first_pending_phase)) =
+                    self.pending_seen_capture_ids.get(expected_cap_id)
+                {
+                    if *first_pending_seq > candidate.trigger_seq {
+                        candidate.trigger_seq = *first_pending_seq;
+                        candidate.trigger_phase = first_pending_phase.clone();
+                    }
+                }
                 Self::update_latest_pending(&mut best, candidate);
             }
             best
@@ -1557,7 +1623,14 @@ impl PendingSettlementClock {
                     let floor_label = match pending_cap_ts.kind {
                         PendingFloorKind::Pending => "PENDING capture update_time/create_time",
                         PendingFloorKind::NonPendingCreateTime => "capture create_time",
-                        PendingFloorKind::PreCapture => "pre-capture update_time/create_time",
+                        PendingFloorKind::OrderCreateTime => "order.create_time",
+                        PendingFloorKind::PreCaptureCapture => "pre-capture capture update_time",
+                        PendingFloorKind::PreCaptureOrderUpdateTime => {
+                            "pre-capture order.update_time"
+                        }
+                        PendingFloorKind::PreCaptureOrderCreateTime => {
+                            "pre-capture order.create_time"
+                        }
                     };
                     return if settled.source_phase == phase {
                         let suffix = if pending_cap_ts.source_phase != phase {
@@ -3170,7 +3243,6 @@ fn update_shared_order_timing_against_e17(
         "later E14 read",
         order,
         &obs.expected_cap_id,
-        obs.before_max_prior_ts,
         validated_order_ct,
         validated_order_ut,
         &cap_report,
@@ -3319,7 +3391,6 @@ fn check_shared_order_against_e16(
             "later E14 read",
             order,
             &obs.expected_cap_id,
-            obs.before_max_prior_ts,
             validated_order_ct,
             validated_order_ut,
             &cap_report,
@@ -5396,6 +5467,16 @@ async fn run_paypal_probes_with_env_ttl_result(
                     None
                 }
                 Ok(before) => {
+                    let prior_e8_order_ct = order_times
+                        .get(approved_id.trim())
+                        .and_then(|t| t.create_time);
+                    let prior_e8_order_ut = order_times
+                        .get(approved_id.trim())
+                        .and_then(|t| t.latest_update_time);
+                    let prior_e8_cap_ut = imm_cap_times
+                        .values()
+                        .filter_map(|t| t.latest_update_time)
+                        .max();
                     let before_now = observation_now();
                     let before_order_ts = record_order_timestamps(
                         &mut order_times,
@@ -5454,9 +5535,39 @@ async fn run_paypal_probes_with_env_ttl_result(
                         }
                         let ids = before.all_captures().map(|c| c.id.clone()).collect();
                         let snap = capture_snapshot(&before);
+                        let pick_pre_capture =
+                            |direct: Option<OffsetDateTime>,
+                             prior_e8: Option<OffsetDateTime>|
+                             -> Option<(OffsetDateTime, &'static str)> {
+                                match (direct, prior_e8) {
+                                    (Some(d), Some(e)) => {
+                                        if d >= e {
+                                            Some((d, "pre-capture read"))
+                                        } else {
+                                            Some((e, "earlier E8 read"))
+                                        }
+                                    }
+                                    (Some(d), None) => Some((d, "pre-capture read")),
+                                    (None, Some(e)) => Some((e, "earlier E8 read")),
+                                    (None, None) => None,
+                                }
+                            };
+                        let before_cap_ut = before_cap_report
+                            .validated_update_times_by_id
+                            .values()
+                            .copied()
+                            .max();
                         let initial_pending_clock = PendingSettlementClock::from_pre_capture(
                             &before,
-                            before_order_ts.validated_create_time,
+                            pick_pre_capture(
+                                before_order_ts.validated_create_time,
+                                prior_e8_order_ct,
+                            ),
+                            pick_pre_capture(
+                                before_order_ts.validated_update_time,
+                                prior_e8_order_ut,
+                            ),
+                            pick_pre_capture(before_cap_ut, prior_e8_cap_ut),
                             &before_cap_report,
                         );
                         Some((ids, snap, initial_pending_clock))
@@ -5625,7 +5736,6 @@ async fn run_paypal_probes_with_env_ttl_result(
                                 "initial capture response",
                                 &captured,
                                 &expected_cap_id,
-                                before_max_prior_ts,
                                 captured_order_ts.validated_create_time,
                                 captured_order_ts.validated_update_time,
                                 &captured_cap_report,
@@ -5709,7 +5819,6 @@ async fn run_paypal_probes_with_env_ttl_result(
                                             &poll_phase,
                                             &read,
                                             &expected_cap_id,
-                                            before_max_prior_ts,
                                             read_order_ts.validated_create_time,
                                             read_order_ts.validated_update_time,
                                             &read_cap_report,
@@ -5919,7 +6028,6 @@ async fn run_paypal_probes_with_env_ttl_result(
                                         "immediate replay response",
                                         replayed,
                                         &expected_cap_id,
-                                        before_max_prior_ts,
                                         replayed_order_ts.validated_create_time,
                                         replayed_order_ts.validated_update_time,
                                         &replayed_cap_report,
@@ -6087,7 +6195,6 @@ async fn run_paypal_probes_with_env_ttl_result(
                                     "new-id capture response",
                                     second_order,
                                     &expected_cap_id,
-                                    before_max_prior_ts,
                                     second_order_ts.validated_create_time,
                                     second_order_ts.validated_update_time,
                                     &second_cap_report,
@@ -6192,7 +6299,6 @@ async fn run_paypal_probes_with_env_ttl_result(
                                             "post-replay immediate read",
                                             &after_imm,
                                             &expected_cap_id,
-                                            before_max_prior_ts,
                                             after_order_ts.validated_create_time,
                                             after_order_ts.validated_update_time,
                                             &after_cap_report,

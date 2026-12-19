@@ -24096,7 +24096,7 @@ async fn claim_probes_round19_finding3_pending_uses_individually_validated_dates
             "valid_order_ct_bad_ut",
             Some(t_10s.as_str()),
             Some("not-a-date"),
-            "preceding PENDING snapshot capture update_time/create_time",
+            "preceding order.create_time",
         ),
     ] {
         let h = dual_harness(NO_AUTO_CAPTURE).await;
@@ -24155,7 +24155,10 @@ async fn claim_probes_round19_finding3_pending_uses_individually_validated_dates
         );
         assert!(
             e17.detail.contains("new-id capture response")
-                && e17.detail.contains(expected_floor_substr),
+                && e17.detail.contains(expected_floor_substr)
+                && (dir_label != "valid_order_ct_bad_ut"
+                    || (!e17.detail.contains("PENDING snapshot capture")
+                        && !e17.detail.contains("PENDING capture"))),
             "{dir_label}: {}",
             e17.detail
         );
@@ -29819,6 +29822,595 @@ async fn claim_probes_round24_r24_pending_source_attribution_for_expected_and_si
                     "{tag} {name} must report `preceding capture create_time` ({expected_source}) with no PENDING misattribution, got: {detail}"
                 );
             }
+        }
+    }
+}
+
+#[tokio::test]
+async fn claim_probes_round25_r25_order_create_time_and_pre_capture_floor_attribution() {
+    use crate::probes::{
+        run_paypal_probes, PaypalProbeOptions, ProbeOutcome, ProbeProcessor, ProbeStatus,
+    };
+    use time::format_description::well_known::Rfc3339;
+    use time::{Duration as TimeDuration, OffsetDateTime};
+
+    let now = OffsetDateTime::now_utc()
+        .replace_nanosecond(0)
+        .expect("zero nanos");
+    let fmt = |d: TimeDuration| (now - d).format(&Rfc3339).expect("rfc3339");
+    let t_30s = fmt(TimeDuration::seconds(30));
+    let t_20s = fmt(TimeDuration::seconds(20));
+    let t_10s = fmt(TimeDuration::seconds(10));
+
+    let make_cap = |id: &str, status: &str, ct: Option<&str>, ut: Option<&str>| {
+        let mut cap = serde_json::json!({
+            "id": id,
+            "status": status,
+            "amount": { "currency_code": "USD", "value": "19.99" },
+        });
+        if let Some(c) = ct {
+            cap["create_time"] = serde_json::json!(c);
+        }
+        if let Some(u) = ut {
+            cap["update_time"] = serde_json::json!(u);
+        }
+        cap
+    };
+    let make_ord = |id: &str,
+                    status: &str,
+                    ct: Option<&str>,
+                    ut: Option<&str>,
+                    caps: Vec<serde_json::Value>| {
+        let mut ord = serde_json::json!({
+            "id": id,
+            "intent": "CAPTURE",
+            "status": status,
+            "purchase_units": [{
+                "payments": { "captures": caps }
+            }]
+        });
+        if let Some(c) = ct {
+            ord["create_time"] = serde_json::json!(c);
+        }
+        if let Some(u) = ut {
+            ord["update_time"] = serde_json::json!(u);
+        }
+        ord
+    };
+    let ok_cap = |body: serde_json::Value| PaypalCaptureScript::Error { status: 201, body };
+    let already_captured_422 = || PaypalCaptureScript::Error {
+        status: 422,
+        body: serde_json::json!({
+            "name": "UNPROCESSABLE_ENTITY",
+            "details": [{ "issue": "ORDER_ALREADY_CAPTURED" }]
+        }),
+    };
+    let find = |out: &[ProbeOutcome], claim: &str| -> ProbeOutcome {
+        out.iter()
+            .find(|o| o.processor == ProbeProcessor::Paypal && o.claim == claim)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing paypal claim {claim}"))
+    };
+
+    // Case 1 (@ovitrif Repro 1): pre-capture order.create_time = order.update_time = T-10s,
+    // initial capture response shows cap_a PENDING with neither capture timestamp
+    // (order.create_time = T-10s), poll#1 shows cap_a PENDING with cap_a.update_time = T-10s,
+    // replay returns cap_a COMPLETED with update_time = T-20s.
+    // Both E16 and E17 must fail and cite `from intervening read #1` as the PENDING capture
+    // source — never `from initial capture response` or `from pre-capture read`.
+    {
+        let h = dual_harness(NO_AUTO_CAPTURE).await;
+        let ord_id = "pp_r25_repro1_tie_with_poll_cap_ut".to_owned();
+        let before = make_ord(&ord_id, "APPROVED", Some(&t_10s), Some(&t_10s), vec![]);
+        let captured = make_ord(
+            &ord_id,
+            "COMPLETED",
+            Some(&t_10s),
+            None,
+            vec![make_cap("cap_a", "PENDING", None, None)],
+        );
+        let poll1 = make_ord(
+            &ord_id,
+            "COMPLETED",
+            Some(&t_10s),
+            None,
+            vec![make_cap("cap_a", "PENDING", None, Some(&t_10s))],
+        );
+        let replayed = make_ord(
+            &ord_id,
+            "COMPLETED",
+            None,
+            None,
+            vec![make_cap("cap_a", "COMPLETED", None, Some(&t_20s))],
+        );
+        {
+            let mut scripts = h.paypal_mock.order_get_scripts.lock().unwrap();
+            let q = scripts.entry(ord_id.clone()).or_default();
+            q.push_back((200, before));
+            q.push_back((200, poll1));
+        }
+        {
+            let mut by_req = h.paypal_mock.capture_scripts_by_request_id.lock().unwrap();
+            let req0 = by_req.entry(format!("cap-{ord_id}-0")).or_default();
+            req0.push_back(ok_cap(captured));
+            req0.push_back(ok_cap(replayed));
+            by_req
+                .entry(format!("cap-{ord_id}-1"))
+                .or_default()
+                .push_back(already_captured_422());
+        }
+        let out = run_paypal_probes(
+            h.processors.paypal.as_deref().unwrap(),
+            "r25_repro1",
+            &PaypalProbeOptions {
+                approved_order_id: Some(ord_id),
+                order_ttl_seconds: Some(3 * 3600),
+                now: Some(now),
+                ..PaypalProbeOptions::default()
+            },
+        )
+        .await;
+        let e16 = find(&out, "E16");
+        let e17 = find(&out, "E17");
+        assert_eq!(
+            e16.status,
+            ProbeStatus::Failed,
+            "repro1 E16: {}",
+            e16.detail
+        );
+        assert_eq!(
+            e17.status,
+            ProbeStatus::Failed,
+            "repro1 E17: {}",
+            e17.detail
+        );
+        let expected_phrase = format!(
+            "preceding PENDING snapshot capture update_time/create_time ({t_10s}) from intervening read #1"
+        );
+        for (name, detail) in [("E16", &e16.detail), ("E17", &e17.detail)] {
+            assert!(
+                detail.contains(&expected_phrase)
+                    && !detail.contains("from initial capture response")
+                    && !detail.contains("from pre-capture read")
+                    && !detail.contains("preceding order.create_time"),
+                "repro1 {name} must cite poll#1 as the PENDING capture source, got: {detail}"
+            );
+        }
+    }
+
+    // Case 2 (@ovitrif Repro 2): same setup as Repro 1, omitting poll#1's capture timestamp
+    // so only order.create_time = T-10s (and pre-capture order dates = T-10s) exist.
+    // Both E16 and E17 must fail and label the floor accurately as `order.create_time`
+    // (never `PENDING snapshot capture update_time/create_time` or `PENDING capture`).
+    {
+        let h = dual_harness(NO_AUTO_CAPTURE).await;
+        let ord_id = "pp_r25_repro2_order_ct_only".to_owned();
+        let before = make_ord(&ord_id, "APPROVED", Some(&t_10s), Some(&t_10s), vec![]);
+        let captured = make_ord(
+            &ord_id,
+            "COMPLETED",
+            Some(&t_10s),
+            None,
+            vec![make_cap("cap_a", "PENDING", None, None)],
+        );
+        let poll1 = make_ord(
+            &ord_id,
+            "COMPLETED",
+            Some(&t_10s),
+            None,
+            vec![make_cap("cap_a", "PENDING", None, None)],
+        );
+        let replayed = make_ord(
+            &ord_id,
+            "COMPLETED",
+            None,
+            None,
+            vec![make_cap("cap_a", "COMPLETED", None, Some(&t_20s))],
+        );
+        {
+            let mut scripts = h.paypal_mock.order_get_scripts.lock().unwrap();
+            let q = scripts.entry(ord_id.clone()).or_default();
+            q.push_back((200, before));
+            q.push_back((200, poll1));
+        }
+        {
+            let mut by_req = h.paypal_mock.capture_scripts_by_request_id.lock().unwrap();
+            let req0 = by_req.entry(format!("cap-{ord_id}-0")).or_default();
+            req0.push_back(ok_cap(captured));
+            req0.push_back(ok_cap(replayed));
+            by_req
+                .entry(format!("cap-{ord_id}-1"))
+                .or_default()
+                .push_back(already_captured_422());
+        }
+        let out = run_paypal_probes(
+            h.processors.paypal.as_deref().unwrap(),
+            "r25_repro2",
+            &PaypalProbeOptions {
+                approved_order_id: Some(ord_id),
+                order_ttl_seconds: Some(3 * 3600),
+                now: Some(now),
+                ..PaypalProbeOptions::default()
+            },
+        )
+        .await;
+        let e16 = find(&out, "E16");
+        let e17 = find(&out, "E17");
+        assert_eq!(
+            e16.status,
+            ProbeStatus::Failed,
+            "repro2 E16: {}",
+            e16.detail
+        );
+        assert_eq!(
+            e17.status,
+            ProbeStatus::Failed,
+            "repro2 E17: {}",
+            e17.detail
+        );
+        let expected_phrase =
+            format!("preceding order.create_time ({t_10s}) from initial capture response");
+        for (name, detail) in [("E16", &e16.detail), ("E17", &e17.detail)] {
+            assert!(
+                detail.contains(&expected_phrase)
+                    && !detail.contains("PENDING snapshot capture")
+                    && !detail.contains("PENDING capture"),
+                "repro2 {name} must label the floor as order.create_time (never PENDING capture), got: {detail}"
+            );
+        }
+    }
+
+    // Case 3: Pre-capture-only baselines (order.create_time, order.update_time, and prior
+    // capture update_time) when captured/poll#1 are completely undated.
+    for (tag, before, expected_label, settle_with_order_ut) in [
+        (
+            "r25_pre_cap_order_ct_only",
+            make_ord(
+                "pp_r25_pre_cap_order_ct_only",
+                "APPROVED",
+                Some(&t_10s),
+                None,
+                vec![],
+            ),
+            "pre-capture order.create_time",
+            false,
+        ),
+        (
+            "r25_pre_cap_order_ut_only",
+            make_ord(
+                "pp_r25_pre_cap_order_ut_only",
+                "APPROVED",
+                Some(&t_30s),
+                Some(&t_10s),
+                vec![],
+            ),
+            "pre-capture order.update_time",
+            false,
+        ),
+        (
+            "r25_pre_cap_prior_cap_ut_cap_settle",
+            make_ord(
+                "pp_r25_pre_cap_prior_cap_ut_cap_settle",
+                "APPROVED",
+                Some(&t_30s),
+                Some(&t_10s),
+                vec![make_cap("cap_old", "DECLINED", Some(&t_30s), Some(&t_10s))],
+            ),
+            "pre-capture capture update_time",
+            false,
+        ),
+        (
+            "r25_pre_cap_prior_cap_ut_order_settle",
+            make_ord(
+                "pp_r25_pre_cap_prior_cap_ut_order_settle",
+                "APPROVED",
+                Some(&t_30s),
+                None,
+                vec![make_cap("cap_old", "DECLINED", Some(&t_30s), Some(&t_10s))],
+            ),
+            "pre-capture capture update_time",
+            true,
+        ),
+    ] {
+        let h = dual_harness(NO_AUTO_CAPTURE).await;
+        let ord_id = format!("pp_{tag}");
+        let mut caps_pending = vec![make_cap("cap_a", "PENDING", None, None)];
+        let mut caps_completed = vec![make_cap(
+            "cap_a",
+            "COMPLETED",
+            None,
+            (!settle_with_order_ut).then_some(t_20s.as_str()),
+        )];
+        if tag.contains("prior_cap_ut") {
+            caps_pending.insert(0, make_cap("cap_old", "DECLINED", None, None));
+            caps_completed.insert(0, make_cap("cap_old", "DECLINED", None, None));
+        }
+        let captured = make_ord(&ord_id, "COMPLETED", None, None, caps_pending.clone());
+        let poll1 = make_ord(&ord_id, "COMPLETED", None, None, caps_pending);
+        let replayed = make_ord(
+            &ord_id,
+            "COMPLETED",
+            None,
+            settle_with_order_ut.then_some(t_20s.as_str()),
+            caps_completed,
+        );
+        {
+            let mut scripts = h.paypal_mock.order_get_scripts.lock().unwrap();
+            let q = scripts.entry(ord_id.clone()).or_default();
+            q.push_back((200, before));
+            q.push_back((200, poll1));
+        }
+        {
+            let mut by_req = h.paypal_mock.capture_scripts_by_request_id.lock().unwrap();
+            let req0 = by_req.entry(format!("cap-{ord_id}-0")).or_default();
+            req0.push_back(ok_cap(captured));
+            req0.push_back(ok_cap(replayed));
+            by_req
+                .entry(format!("cap-{ord_id}-1"))
+                .or_default()
+                .push_back(already_captured_422());
+        }
+        let out = run_paypal_probes(
+            h.processors.paypal.as_deref().unwrap(),
+            tag,
+            &PaypalProbeOptions {
+                approved_order_id: Some(ord_id),
+                order_ttl_seconds: Some(3 * 3600),
+                now: Some(now),
+                ..PaypalProbeOptions::default()
+            },
+        )
+        .await;
+        let e16 = find(&out, "E16");
+        let e17 = find(&out, "E17");
+        assert_eq!(e16.status, ProbeStatus::Failed, "{tag} E16: {}", e16.detail);
+        assert_eq!(e17.status, ProbeStatus::Failed, "{tag} E17: {}", e17.detail);
+        let expected_phrase = format!("preceding {expected_label} ({t_10s}) from pre-capture read");
+        for (name, detail) in [("E16", &e16.detail), ("E17", &e17.detail)] {
+            assert!(
+                detail.contains(&expected_phrase)
+                    && !detail.contains("PENDING snapshot capture")
+                    && !detail.contains("PENDING capture"),
+                "{tag} {name} must cite `{expected_phrase}` without PENDING capture mislabeling, got: {detail}"
+            );
+        }
+    }
+
+    // Case 4: Tie between order.create_time = T-10s on captured (PENDING, earlier seq) and
+    // cap_a.create_time = T-10s on poll#1 (COMPLETED, later seq) — actual capture create_time
+    // (`NonPendingCreateTime`) must beat `order.create_time` and cite poll#1.
+    {
+        let h = dual_harness(NO_AUTO_CAPTURE).await;
+        let ord_id = "pp_r25_tie_order_ct_vs_non_pending_cap_ct".to_owned();
+        let before = make_ord(&ord_id, "APPROVED", Some(&t_10s), None, vec![]);
+        let captured = make_ord(
+            &ord_id,
+            "COMPLETED",
+            Some(&t_10s),
+            None,
+            vec![make_cap("cap_a", "PENDING", None, None)],
+        );
+        let poll1 = make_ord(
+            &ord_id,
+            "COMPLETED",
+            None,
+            None,
+            vec![make_cap("cap_a", "COMPLETED", Some(&t_10s), None)],
+        );
+        let replayed = make_ord(
+            &ord_id,
+            "COMPLETED",
+            None,
+            None,
+            vec![make_cap("cap_a", "COMPLETED", None, Some(&t_20s))],
+        );
+        {
+            let mut scripts = h.paypal_mock.order_get_scripts.lock().unwrap();
+            let q = scripts.entry(ord_id.clone()).or_default();
+            q.push_back((200, before));
+            q.push_back((200, poll1));
+        }
+        {
+            let mut by_req = h.paypal_mock.capture_scripts_by_request_id.lock().unwrap();
+            let req0 = by_req.entry(format!("cap-{ord_id}-0")).or_default();
+            req0.push_back(ok_cap(captured));
+            req0.push_back(ok_cap(replayed));
+            by_req
+                .entry(format!("cap-{ord_id}-1"))
+                .or_default()
+                .push_back(already_captured_422());
+        }
+        let out = run_paypal_probes(
+            h.processors.paypal.as_deref().unwrap(),
+            "r25_tie_order_ct_vs_non_pending_cap_ct",
+            &PaypalProbeOptions {
+                approved_order_id: Some(ord_id),
+                order_ttl_seconds: Some(3 * 3600),
+                now: Some(now),
+                ..PaypalProbeOptions::default()
+            },
+        )
+        .await;
+        let e16 = find(&out, "E16");
+        let e17 = find(&out, "E17");
+        assert_eq!(
+            e16.status,
+            ProbeStatus::Failed,
+            "tie_ct E16: {}",
+            e16.detail
+        );
+        assert_eq!(
+            e17.status,
+            ProbeStatus::Failed,
+            "tie_ct E17: {}",
+            e17.detail
+        );
+        let expected_phrase =
+            format!("preceding capture create_time ({t_10s}) from intervening read #1");
+        for (name, detail) in [("E16", &e16.detail), ("E17", &e17.detail)] {
+            assert!(
+                detail.contains(&expected_phrase)
+                    && !detail.contains("preceding order.create_time")
+                    && !detail.contains("from initial capture response")
+                    && !detail.contains("PENDING snapshot capture")
+                    && !detail.contains("PENDING capture"),
+                "tie_ct {name} must prefer actual capture create_time from poll#1, got: {detail}"
+            );
+        }
+    }
+
+    // Case 5: Cross-phase (earlier COMPLETED settlement, later PENDING observation) with
+    // OrderCreateTime and with PreCaptureOrderCreateTime.
+    for (tag, before_ct, poll1_ct, expected_floor) in [
+        (
+            "r25_cross_phase_order_ct",
+            None,
+            Some(t_10s.as_str()),
+            format!("preceding order.create_time ({t_10s}) from intervening read #1"),
+        ),
+        (
+            "r25_cross_phase_pre_capture_order_ct",
+            Some(t_10s.as_str()),
+            None,
+            format!("preceding pre-capture order.create_time ({t_10s}) from pre-capture read"),
+        ),
+    ] {
+        let h = dual_harness(NO_AUTO_CAPTURE).await;
+        let ord_id = format!("pp_{tag}");
+        let before = make_ord(&ord_id, "APPROVED", before_ct, None, vec![]);
+        let captured = make_ord(
+            &ord_id,
+            "COMPLETED",
+            None,
+            None,
+            vec![make_cap("cap_a", "COMPLETED", None, Some(&t_20s))],
+        );
+        let poll1 = make_ord(
+            &ord_id,
+            "COMPLETED",
+            poll1_ct,
+            None,
+            vec![make_cap("cap_a", "PENDING", None, None)],
+        );
+        let replayed = make_ord(
+            &ord_id,
+            "COMPLETED",
+            None,
+            None,
+            vec![make_cap("cap_a", "COMPLETED", None, None)],
+        );
+        {
+            let mut scripts = h.paypal_mock.order_get_scripts.lock().unwrap();
+            let q = scripts.entry(ord_id.clone()).or_default();
+            q.push_back((200, before));
+            q.push_back((200, poll1));
+        }
+        {
+            let mut by_req = h.paypal_mock.capture_scripts_by_request_id.lock().unwrap();
+            let req0 = by_req.entry(format!("cap-{ord_id}-0")).or_default();
+            req0.push_back(ok_cap(captured));
+            req0.push_back(ok_cap(replayed));
+            by_req
+                .entry(format!("cap-{ord_id}-1"))
+                .or_default()
+                .push_back(already_captured_422());
+        }
+        let out = run_paypal_probes(
+            h.processors.paypal.as_deref().unwrap(),
+            tag,
+            &PaypalProbeOptions {
+                approved_order_id: Some(ord_id),
+                order_ttl_seconds: Some(3 * 3600),
+                now: Some(now),
+                ..PaypalProbeOptions::default()
+            },
+        )
+        .await;
+        let e16 = find(&out, "E16");
+        let e17 = find(&out, "E17");
+        assert_eq!(e16.status, ProbeStatus::Failed, "{tag} E16: {}", e16.detail);
+        assert_eq!(e17.status, ProbeStatus::Failed, "{tag} E17: {}", e17.detail);
+        for (name, detail) in [("E16", &e16.detail), ("E17", &e17.detail)] {
+            assert!(
+                detail.contains("intervening read #1: earlier initial capture response reported COMPLETED capture cap_a")
+                    && detail.contains(&expected_floor)
+                    && !detail.contains("PENDING snapshot capture")
+                    && !detail.contains("PENDING capture"),
+                "{tag} {name} must attribute cross-phase floor accurately (`{expected_floor}`), got: {detail}"
+            );
+        }
+    }
+
+    // Case 6: Cross-phase `effective_pending_cap_ts` when `captured` has COMPLETED
+    // `cap_a.create_time = T-10s` and `order.update_time = T-20s`, then `poll#1` reveals
+    // `cap_a` as `PENDING` (undated) — trigger phase must be `intervening read #1` and
+    // floor must be labeled `capture create_time` from `initial capture response`.
+    {
+        let h = dual_harness(NO_AUTO_CAPTURE).await;
+        let ord_id = "pp_r25_cross_phase_effective_post_completion_ct".to_owned();
+        let before = make_ord(&ord_id, "APPROVED", Some(&t_30s), None, vec![]);
+        let captured = make_ord(
+            &ord_id,
+            "COMPLETED",
+            Some(&t_30s),
+            Some(&t_20s),
+            vec![make_cap("cap_a", "COMPLETED", Some(&t_10s), None)],
+        );
+        let poll1 = make_ord(
+            &ord_id,
+            "COMPLETED",
+            Some(&t_30s),
+            None,
+            vec![make_cap("cap_a", "PENDING", None, None)],
+        );
+        let replayed = make_ord(
+            &ord_id,
+            "COMPLETED",
+            Some(&t_30s),
+            None,
+            vec![make_cap("cap_a", "COMPLETED", None, None)],
+        );
+        {
+            let mut scripts = h.paypal_mock.order_get_scripts.lock().unwrap();
+            let q = scripts.entry(ord_id.clone()).or_default();
+            q.push_back((200, before));
+            q.push_back((200, poll1));
+        }
+        {
+            let mut by_req = h.paypal_mock.capture_scripts_by_request_id.lock().unwrap();
+            let req0 = by_req.entry(format!("cap-{ord_id}-0")).or_default();
+            req0.push_back(ok_cap(captured));
+            req0.push_back(ok_cap(replayed));
+            by_req
+                .entry(format!("cap-{ord_id}-1"))
+                .or_default()
+                .push_back(already_captured_422());
+        }
+        let out = run_paypal_probes(
+            h.processors.paypal.as_deref().unwrap(),
+            "r25_cross_phase_effective_post_completion_ct",
+            &PaypalProbeOptions {
+                approved_order_id: Some(ord_id),
+                order_ttl_seconds: Some(3 * 3600),
+                now: Some(now),
+                ..PaypalProbeOptions::default()
+            },
+        )
+        .await;
+        let e16 = find(&out, "E16");
+        let e17 = find(&out, "E17");
+        assert_eq!(e16.status, ProbeStatus::Failed, "case6 E16: {}", e16.detail);
+        assert_eq!(e17.status, ProbeStatus::Failed, "case6 E17: {}", e17.detail);
+        let expected_floor =
+            format!("preceding capture create_time ({t_10s}) from initial capture response");
+        for (name, detail) in [("E16", &e16.detail), ("E17", &e17.detail)] {
+            assert!(
+                detail.contains("intervening read #1: earlier initial capture response reported COMPLETED capture cap_a")
+                    && detail.contains(&expected_floor)
+                    && !detail.contains("PENDING snapshot capture")
+                    && !detail.contains("PENDING capture"),
+                "case6 {name} must cite poll#1 trigger and non-PENDING capture create_time from initial capture response, got: {detail}"
+            );
         }
     }
 }
