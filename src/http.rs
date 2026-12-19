@@ -27,18 +27,23 @@ use time::OffsetDateTime;
 
 use crate::auth::{parse_canonical_strict, verify_signature, SIGNATURE_HEADER};
 use crate::error::ApiError;
+use crate::gate::Clock;
 use crate::lock_fetch::{CriterionSource, LockFetchError};
-use crate::paypal::WebhookHeaders;
+use crate::paypal::{
+    is_declined_or_failed_capture_status, is_reversed_capture_status, WebhookHeaders,
+};
 use crate::proxy::PaykitProxy;
 use crate::rate_limit::TokenBucket;
 use crate::state::{report, Report};
 use crate::store::{
-    Correlation, CorrelationState, CorrelationStore, InsertOutcome, NewCorrelation, StoreError,
+    CaptureTrigger, Correlation, CorrelationState, CorrelationStore, InsertOutcome, NewCorrelation,
+    ReversalOutcome, SessionStatus, StoreError,
 };
 use crate::stripe::{client_reference, idempotency_key, StripeProcessor};
 use crate::verification::{
-    apply_reversal, bound_processor, promote_if_still_paid, pull_and_apply, ProcessorKind,
-    Processors, PullOutcome,
+    apply_session_pull, apply_session_reversal, bound_processor, promote_if_still_paid,
+    pull_and_apply_session, pull_and_apply_session_with_trigger, pull_session, ProcessorKind,
+    Processors, PullContext, PullOutcome,
 };
 use crate::wire::{
     parse_lock_resource, validate_id, CheckoutSessionRequest, CheckoutSessionResponse,
@@ -49,13 +54,6 @@ const MAX_BODY_BYTES: usize = 65_536;
 const WEBHOOK_TOLERANCE: Duration = Duration::from_secs(300);
 /// A checkout session this close to expiry is replaced rather than returned.
 const SESSION_EXPIRY_SLACK_SECONDS: i64 = 60;
-/// PayPal's create-order response carries no expiry; orders are approvable
-/// for roughly three hours, so the recorded expiry mirrors that default,
-/// counted from the order's `create_time`, or from our clock when
-/// `create_time` is ahead of it (`min(create_time, now)`). A
-/// `PayPal-Request-Id` replay is assumed to keep `create_time`; that has not
-/// yet been confirmed against the PayPal sandbox.
-const PAYPAL_ORDER_TTL_SECONDS: i64 = 3 * 3600;
 const MAX_STATUS_PULL_CACHE_ENTRIES: usize = 10_000;
 
 type StatusPullKey = (String, String, String);
@@ -67,19 +65,25 @@ pub struct StatusPullCache {
 }
 
 impl StatusPullCache {
-    fn key(correlation: &Correlation) -> Option<StatusPullKey> {
-        Some((
-            correlation.creator.clone(),
-            correlation.bundle_id.clone(),
-            correlation.session_id.clone()?,
-        ))
+    fn key(creator: &str, bundle_id: &str, session_id: &str) -> StatusPullKey {
+        (
+            creator.to_owned(),
+            bundle_id.to_owned(),
+            session_id.to_owned(),
+        )
     }
 
-    fn get(&self, correlation: &Correlation, freshness: Duration) -> Option<PullOutcome> {
+    fn get(
+        &self,
+        creator: &str,
+        bundle_id: &str,
+        session_id: &str,
+        freshness: Duration,
+    ) -> Option<PullOutcome> {
         if freshness.is_zero() {
             return None;
         }
-        let key = Self::key(correlation)?;
+        let key = Self::key(creator, bundle_id, session_id);
         let mut entries = self.entries.lock().expect("status pull cache mutex");
         let (outcome, pulled_at) = entries.get(&key).copied()?;
         if Instant::now().saturating_duration_since(pulled_at) < freshness {
@@ -94,7 +98,9 @@ impl StatusPullCache {
     /// outlives the window by the pull's own duration.
     fn insert(
         &self,
-        correlation: &Correlation,
+        creator: &str,
+        bundle_id: &str,
+        session_id: &str,
         outcome: PullOutcome,
         pulled_at: Instant,
         freshness: Duration,
@@ -103,9 +109,7 @@ impl StatusPullCache {
         {
             return;
         }
-        let Some(key) = Self::key(correlation) else {
-            return;
-        };
+        let key = Self::key(creator, bundle_id, session_id);
         let now = Instant::now();
         let mut entries = self.entries.lock().expect("status pull cache mutex");
         entries.retain(|_, (_, at)| now.saturating_duration_since(*at) < freshness);
@@ -169,6 +173,10 @@ pub struct AppState {
     /// draw from it, so open unpaid sessions cannot starve settlement.
     pub settlement_pull_limiter: TokenBucket,
     pub pull_budget_refusals: RefusalLog,
+    pub clock: Arc<dyn Clock>,
+    pub pull_ctx: PullContext,
+    /// Boot-validated PayPal redirect window (`FIAT_PAYPAL_ORDER_TTL_SECONDS`, E6).
+    pub paypal_order_ttl_seconds: i64,
 }
 
 /// Admission for the store calls of /checkout-sessions: each call holds one
@@ -482,6 +490,7 @@ async fn create_invoice(
                 &criterion.asset,
                 amount_minor,
                 existing.session_attempt + 1,
+                existing.mint_nonce,
                 None,
             )
             .await
@@ -510,6 +519,7 @@ async fn create_invoice(
                 &criterion.asset,
                 amount_minor,
                 1,
+                0,
                 None,
             )
             .await
@@ -563,6 +573,22 @@ struct MintedSession {
 /// back. A replay of such an attempt that is already expired was never
 /// served: it is skipped (the skip is persisted) and the next attempt is
 /// minted once. A second expired session answers 503 busy.
+/// Whether a correlation's current session is safe to serve directly (C3).
+fn is_reusable_session(correlation: &Correlation, now_unix: i64) -> bool {
+    let paypal_exhausted = bound_processor(correlation) == Some(ProcessorKind::Paypal)
+        && correlation
+            .session_capture_attempt
+            .is_some_and(|attempts| attempts >= crate::gate::MAX_DEFINITIVE_CAPTURE_ATTEMPTS);
+    correlation.state == CorrelationState::Created
+        && correlation.session_status == Some(SessionStatus::Open)
+        && correlation.retiring_at.is_none()
+        && !paypal_exhausted
+        && correlation.checkout_url.is_some()
+        && correlation
+            .checkout_expires_at
+            .is_some_and(|exp| exp > now_unix + SESSION_EXPIRY_SLACK_SECONDS)
+}
+
 #[allow(clippy::too_many_arguments, clippy::result_large_err)]
 async fn mint_session(
     state: &Arc<AppState>,
@@ -573,24 +599,54 @@ async fn mint_session(
     asset: &str,
     amount_minor: i64,
     first_attempt: i32,
+    mint_nonce: i32,
     return_origin: Option<&str>,
 ) -> Result<CheckoutSessionResponse, Response> {
     let (success_url, cancel_url) = return_urls(state, return_origin);
     let mut attempt = first_attempt;
     let minted = loop {
-        let minted = create_processor_session(
+        let key = idempotency_key(
+            creator,
+            bundle_id,
+            attempt,
+            mint_nonce,
+            return_origin,
+            &success_url,
+            &cancel_url,
+        );
+        let minted = match create_processor_session(
             state,
             kind,
             creator,
             bundle_id,
             asset,
             amount_minor,
-            &idempotency_key(creator, bundle_id, attempt, &success_url, &cancel_url),
+            &key,
             &success_url,
             &cancel_url,
         )
-        .await?;
-        let now_unix = OffsetDateTime::now_utc().unix_timestamp();
+        .await
+        {
+            Ok(minted) => minted,
+            Err(CreateSessionError::Transient) => {
+                // C8 / claim E9: rotate the mint nonce after a 5xx or transport
+                // create error so Stripe does not replay a saved 500 for 24 h.
+                if let Ok(Err(error)) = mint_store_call(state, route, |store| {
+                    store.bump_mint_nonce(creator, bundle_id)
+                })
+                .await
+                {
+                    tracing::error!(%error, creator, bundle_id, "failed to bump mint nonce");
+                }
+                return Err(ApiError::Unavailable.into_response());
+            }
+            Err(CreateSessionError::NonTransient) => {
+                // 4xx (including 409 concurrent idempotency conflict) or shape error:
+                // keep the nonce so the concurrent owner's key is undisturbed (C8).
+                return Err(ApiError::Unavailable.into_response());
+            }
+        };
+        let now_unix = state.clock.now().unix_timestamp();
         if minted.expires_at > now_unix + SESSION_EXPIRY_SLACK_SECONDS {
             break minted;
         }
@@ -616,8 +672,9 @@ async fn mint_session(
         })?;
         attempt += 1;
     };
+    let now = state.clock.now();
     let persisted = mint_store_call(state, route, |store| {
-        store.set_session(
+        store.record_session(
             creator,
             bundle_id,
             minted.kind.as_str(),
@@ -626,6 +683,7 @@ async fn mint_session(
             minted.expires_at,
             attempt,
             return_origin,
+            now,
         )
     })
     .await?
@@ -634,7 +692,8 @@ async fn mint_session(
         ApiError::Unavailable.into_response()
     })?;
     if !persisted {
-        return persisted_session_after_lost_race(state, route, creator, bundle_id).await;
+        return persisted_session_after_lost_race(state, route, creator, bundle_id, return_origin)
+            .await;
     }
     Ok(CheckoutSessionResponse {
         checkout_url: minted.checkout_url,
@@ -643,10 +702,14 @@ async fn mint_session(
     })
 }
 
-/// One create call. A reused idempotency key (Stripe) or request id
-/// (PayPal) returns the session or order of that earlier call, with its
-/// original expiry.
-#[allow(clippy::too_many_arguments, clippy::result_large_err)]
+enum CreateSessionError {
+    /// 5xx or transport failure: bump `mint_nonce` before answering 503 (C8).
+    Transient,
+    /// 4xx (e.g. 409 concurrent conflict) or unconfigured/shape error: keep nonce.
+    NonTransient,
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn create_processor_session(
     state: &AppState,
     kind: ProcessorKind,
@@ -657,11 +720,11 @@ async fn create_processor_session(
     idempotency_key: &str,
     success_url: &str,
     cancel_url: &str,
-) -> Result<MintedSession, Response> {
+) -> Result<MintedSession, CreateSessionError> {
     match kind {
         ProcessorKind::Stripe => {
             let Some(stripe) = state.processors.stripe.as_ref() else {
-                return Err(ApiError::Unavailable.into_response());
+                return Err(CreateSessionError::NonTransient);
             };
             let session = stripe
                 .create_checkout_session(
@@ -676,12 +739,16 @@ async fn create_processor_session(
                 .await
                 .map_err(|error| {
                     tracing::error!(%error, creator, bundle_id, "stripe checkout session creation failed");
-                    ApiError::Unavailable.into_response()
+                    if error.is_transient_create_error() {
+                        CreateSessionError::Transient
+                    } else {
+                        CreateSessionError::NonTransient
+                    }
                 })?;
             let (Some(checkout_url), Some(expires_at)) = (session.url.clone(), session.expires_at)
             else {
                 tracing::error!(session_id = %session.id, "created checkout session has no url or expiry");
-                return Err(ApiError::Unavailable.into_response());
+                return Err(CreateSessionError::NonTransient);
             };
             Ok(MintedSession {
                 kind,
@@ -692,10 +759,10 @@ async fn create_processor_session(
         }
         ProcessorKind::Paypal => {
             let Some(paypal) = state.processors.paypal.as_ref() else {
-                return Err(ApiError::Unavailable.into_response());
+                return Err(CreateSessionError::NonTransient);
             };
             let order = paypal
-                .create_order(
+                .create_order_with_instruction(
                     &client_reference(creator, bundle_id),
                     idempotency_key,
                     amount_minor,
@@ -703,48 +770,46 @@ async fn create_processor_session(
                     "Marketplace listing (Locks entitlement)",
                     success_url,
                     cancel_url,
+                    state.pull_ctx.gate.paypal_auto_capture,
                 )
                 .await
                 .map_err(|error| {
                     tracing::error!(%error, creator, bundle_id, "paypal order creation failed");
-                    ApiError::Unavailable.into_response()
+                    if error.is_transient_create_error() {
+                        CreateSessionError::Transient
+                    } else {
+                        CreateSessionError::NonTransient
+                    }
                 })?;
             let approval_url = order.approval_url().map(str::to_owned).ok_or_else(|| {
                 tracing::error!(order_id = %order.id, "created paypal order has no approval link");
-                ApiError::Unavailable.into_response()
+                CreateSessionError::NonTransient
             })?;
-            // Without its creation time the order's expiry is unknown, and a
-            // replayed order would be advertised past its window.
             let created_at = order.created_at_unix().ok_or_else(|| {
                 tracing::error!(order_id = %order.id, "created paypal order has no readable create_time");
-                ApiError::Unavailable.into_response()
+                CreateSessionError::NonTransient
             })?;
-            let now_unix = OffsetDateTime::now_utc().unix_timestamp();
+            let now_unix = state.clock.now().unix_timestamp();
             Ok(MintedSession {
                 kind,
                 session_id: order.id,
                 checkout_url: approval_url,
-                expires_at: created_at.min(now_unix) + PAYPAL_ORDER_TTL_SECONDS,
+                expires_at: created_at.min(now_unix) + state.paypal_order_ttl_seconds,
             })
         }
     }
 }
 
-/// The conditional persist of a just-minted session lost the race: between
-/// the pre-mint read and the UPDATE, a concurrent mint bound the correlation
-/// to a different return origin or processor, persisted a newer attempt or
-/// another session at the same attempt, or the row left `created`.
-/// The session we minted is never served over that persisted state; re-read
-/// the winner instead. When the winning session is still live it is served,
-/// because the store guards keep its processor and derived redirect URLs
-/// consistent with the row. Only a missing, expired, or no-longer-created
-/// row falls through to a 409 `invoice_conflict`.
+/// The conditional persist of a just-minted session lost the race (C3). Serves
+/// the winning session only if it is reusable (`open`, not `retiring`, live)
+/// AND its `return_origin` equals the request's effective origin; otherwise 409.
 #[allow(clippy::result_large_err)]
 async fn persisted_session_after_lost_race(
     state: &Arc<AppState>,
     route: MintRoute,
     creator: &str,
     bundle_id: &str,
+    effective_origin: Option<&str>,
 ) -> Result<CheckoutSessionResponse, Response> {
     let correlation =
         match mint_store_call(state, route, |store| store.get(creator, bundle_id)).await? {
@@ -755,20 +820,21 @@ async fn persisted_session_after_lost_race(
                 return Err(ApiError::Unavailable.into_response());
             }
         };
-    let now_unix = OffsetDateTime::now_utc().unix_timestamp();
-    if correlation.state == CorrelationState::Created {
+    let now_unix = state.clock.now().unix_timestamp();
+    if correlation.reversal_seen_at.is_none()
+        && is_reusable_session(&correlation, now_unix)
+        && correlation.return_origin.as_deref() == effective_origin
+    {
         if let (Some(bound), Some(url), Some(expires_at)) = (
             bound_processor(&correlation),
             correlation.checkout_url.clone(),
             correlation.checkout_expires_at,
         ) {
-            if expires_at > now_unix + SESSION_EXPIRY_SLACK_SECONDS {
-                return Ok(CheckoutSessionResponse {
-                    checkout_url: url,
-                    processor: bound.as_str(),
-                    expires_at,
-                });
-            }
+            return Ok(CheckoutSessionResponse {
+                checkout_url: url,
+                processor: bound.as_str(),
+                expires_at,
+            });
         }
     }
     Err(ApiError::InvoiceConflict.into_response())
@@ -781,32 +847,57 @@ fn pull_reaches_processor(state: &AppState, correlation: &Correlation) -> bool {
     bound_processor(correlation).is_some_and(|kind| state.processors.is_configured(kind))
 }
 
-/// Returns a fresh cached observation, or spends the outbound budget on a
-/// real pull. `None` means no pull happened: the row's processor is not
-/// configured, or the budget prevented the pull.
+/// Returns a fresh cached observation for `target_session_id`, or spends the
+/// outbound budget on a real pull. `None` means no pull happened: the row's
+/// processor is not configured, the session is missing from the ledger, or
+/// the budget prevented the pull.
 async fn pull_for_status(
     state: &Arc<AppState>,
     correlation: &Correlation,
+    target_session_id: &str,
     purpose: StatusPullPurpose,
-    now: OffsetDateTime,
 ) -> Option<PullOutcome> {
     if !pull_reaches_processor(state, correlation) {
         return None;
     }
-    if let Some(outcome) = state
-        .status_pull_cache
-        .get(correlation, state.status_pull_freshness)
-    {
+    if let Some(outcome) = state.status_pull_cache.get(
+        &correlation.creator,
+        &correlation.bundle_id,
+        target_session_id,
+        state.status_pull_freshness,
+    ) {
         return Some(outcome);
     }
+    let kind = bound_processor(correlation)?;
+    let session = match state
+        .store
+        .find_session(kind.as_str(), target_session_id)
+        .await
+    {
+        Ok(Some((_, session))) => session,
+        _ => return None,
+    };
     if !take_status_pull(state, purpose) {
         return None;
     }
     let pulled_at = Instant::now();
-    let outcome = pull_and_apply(&state.store, &state.processors, correlation, now).await;
-    state
-        .status_pull_cache
-        .insert(correlation, outcome, pulled_at, state.status_pull_freshness);
+    let outcome = pull_and_apply_session(
+        &state.store,
+        &state.processors,
+        state.pull_ctx,
+        correlation,
+        &session,
+        state.clock.as_ref(),
+    )
+    .await;
+    state.status_pull_cache.insert(
+        &correlation.creator,
+        &correlation.bundle_id,
+        target_session_id,
+        outcome,
+        pulled_at,
+        state.status_pull_freshness,
+    );
     Some(outcome)
 }
 
@@ -835,10 +926,6 @@ async fn transaction_status(
     };
 
     let correlation = match correlation {
-        // Unknown here => not a fiat correlation this gateway minted. All
-        // BTC invoices (including every pre-cutover one) live in the real
-        // Paykit Server, so forward and mirror its answer (404 included —
-        // upstream treats it as retryable VerificationPending).
         None => {
             let signature = match signature_string(&headers) {
                 Ok(signature) => signature,
@@ -862,17 +949,38 @@ async fn transaction_status(
         Some(correlation) => correlation,
     };
 
-    let now = OffsetDateTime::now_utc();
+    let now = state.clock.now();
 
-    // Opportunistic pull while awaiting payment: the Lock Server polls this
-    // endpoint ~every 30s, which doubles as the payment observation loop, so
-    // fiat detection does not depend on webhook delivery at all. A recent
-    // observation or an empty outbound budget skips the pull.
-    let correlation =
-        if correlation.state == CorrelationState::Created && correlation.session_id.is_some() {
-            if pull_for_status(&state, &correlation, StatusPullPurpose::Detection, now)
-                .await
-                .is_some()
+    // Adopt a ledgerless current session before status pulls if needed.
+    let correlation = if correlation.session_id.is_some() && correlation.session_status.is_none() {
+        let _ = state
+            .store
+            .adopt_current_session(&correlation.creator, &correlation.bundle_id, now)
+            .await;
+        match state.store.get(&request.creator, &request.bundle_id).await {
+            Ok(Some(refreshed)) => refreshed,
+            _ => correlation,
+        }
+    } else {
+        correlation
+    };
+
+    // Opportunistic detection pull on `created` rows only while the current
+    // session is `open` or `unresolved`. A `closed`, `paid`, or `reversed`
+    // current session skips the pull and spends no budget token (§4.5, P3-4).
+    let correlation = if correlation.state == CorrelationState::Created {
+        if let (Some(current_sid), Some(SessionStatus::Open | SessionStatus::Unresolved)) = (
+            correlation.session_id.as_deref(),
+            correlation.session_status,
+        ) {
+            if pull_for_status(
+                &state,
+                &correlation,
+                current_sid,
+                StatusPullPurpose::Detection,
+            )
+            .await
+            .is_some()
             {
                 match state.store.get(&request.creator, &request.bundle_id).await {
                     Ok(Some(refreshed)) => refreshed,
@@ -883,7 +991,10 @@ async fn transaction_status(
             }
         } else {
             correlation
-        };
+        }
+    } else {
+        correlation
+    };
 
     let confirmed = crate::wire::TransactionStatus {
         status: crate::wire::StatusKind::Confirmed,
@@ -896,16 +1007,30 @@ async fn transaction_status(
         amount_matched: false,
     };
     let status = if correlation.state == CorrelationState::Confirmed {
-        // `confirmed` is what releases the good, so it is only ever served
-        // on a pull no older than the freshness window that still shows the
-        // payment unrefunded and undisputed. An unreadable processor or an
-        // empty outbound budget holds at `detected`.
-        match pull_for_status(&state, &correlation, StatusPullPurpose::Settlement, now).await {
+        // Re-check the paying session (`paid_session_id`, falling back to
+        // `session_id` on an unrepaired legacy row, §4.5).
+        let target_sid = correlation
+            .paid_session_id
+            .as_deref()
+            .or(correlation.session_id.as_deref());
+        let recheck = match target_sid {
+            Some(sid) => {
+                pull_for_status(&state, &correlation, sid, StatusPullPurpose::Settlement).await
+            }
+            None => None,
+        };
+        match recheck {
             Some(PullOutcome::Paid {
                 amount_matched: true,
             }) => confirmed,
             Some(PullOutcome::Reversed) => undetected,
-            Some(PullOutcome::Paid { .. } | PullOutcome::Unpaid | PullOutcome::Unavailable)
+            Some(
+                PullOutcome::Paid { .. }
+                | PullOutcome::Duplicate
+                | PullOutcome::Unpaid
+                | PullOutcome::Unavailable
+                | PullOutcome::StoreError,
+            )
             | None => crate::wire::TransactionStatus {
                 status: crate::wire::StatusKind::Detected,
                 confirmations: 0,
@@ -921,12 +1046,17 @@ async fn transaction_status(
         ) {
             Report::Immediate(status) => status,
             Report::PromotionDue { fallback } => {
-                // Promotion advances state and therefore always needs a real
-                // pull; it never reads the status cache.
                 let promoted = if pull_reaches_processor(&state, &correlation)
                     && take_status_pull(&state, StatusPullPurpose::Settlement)
                 {
-                    promote_if_still_paid(&state.store, &state.processors, &correlation, now).await
+                    promote_if_still_paid(
+                        &state.store,
+                        &state.processors,
+                        state.pull_ctx,
+                        &correlation,
+                        state.clock.as_ref(),
+                    )
+                    .await
                 } else {
                     false
                 };
@@ -946,6 +1076,229 @@ async fn transaction_status(
     Json(status).into_response()
 }
 
+/// Retires an open Stripe Checkout Session before minting its replacement
+/// (FV-1 a, §4.4 steps 1–6, C1, C2, C7a). Processor calls hold no DB gate permit.
+#[allow(clippy::result_large_err)]
+async fn retire_stripe_session(
+    state: &Arc<AppState>,
+    correlation: &Correlation,
+    session_id: &str,
+    now: OffsetDateTime,
+) -> Result<(), Response> {
+    let Some(stripe) = state.processors.stripe.as_ref() else {
+        return Err(ApiError::Unavailable.into_response());
+    };
+    // Step 1: mark retiring_at before calling Stripe so a lost response or crash
+    // cannot lead to reusing this URL.
+    let marked = state
+        .checkout_db_gate
+        .run(|| {
+            state.checkout_store.begin_retire(
+                &correlation.creator,
+                &correlation.bundle_id,
+                ProcessorKind::Stripe.as_str(),
+                session_id,
+                now,
+            )
+        })
+        .await?
+        .map_err(|error| {
+            tracing::error!(%error, session_id, "failed to mark stripe session retiring");
+            ApiError::Unavailable.into_response()
+        })?;
+    if !marked {
+        // Re-read under checkout_db_gate: proceed only if the row is still
+        // created with no reversal seen and this session is already closed;
+        // otherwise refuse replacement with 409 (FV-4 b / FV-1 a).
+        let fresh = state
+            .checkout_db_gate
+            .run(|| {
+                state
+                    .checkout_store
+                    .find_session(ProcessorKind::Stripe.as_str(), session_id)
+            })
+            .await?
+            .map_err(|error| {
+                tracing::error!(%error, session_id, "failed to re-read stripe session after begin_retire");
+                ApiError::Unavailable.into_response()
+            })?;
+        match fresh {
+            Some((corr, sess))
+                if corr.state == CorrelationState::Created
+                    && corr.reversal_seen_at.is_none()
+                    && sess.status == SessionStatus::Closed =>
+            {
+                return Ok(());
+            }
+            _ => return Err(ApiError::InvoiceConflict.into_response()),
+        }
+    }
+
+    // Step 2 & 3: call Stripe expire_session.
+    let inspect_session = match stripe.expire_session(session_id).await {
+        Ok(expired) if expired.status.as_deref() == Some("expired") => {
+            let close_now = state.clock.now();
+            state
+                .checkout_db_gate
+                .run(|| {
+                    state.checkout_store.close_session(
+                        &correlation.creator,
+                        &correlation.bundle_id,
+                        ProcessorKind::Stripe.as_str(),
+                        session_id,
+                        close_now,
+                    )
+                })
+                .await?
+                .map_err(|error| {
+                    tracing::error!(%error, session_id, "failed to close expired stripe session");
+                    ApiError::Unavailable.into_response()
+                })?;
+            return Ok(());
+        }
+        Ok(other) => other,
+        Err(error) if error.is_client_error() => {
+            // Step 4: 4xx API refusal — read the session to decide.
+            tracing::info!(%error, session_id, "stripe expire refused (4xx); reading session");
+            match stripe.retrieve_session(session_id).await {
+                Ok(session) => session,
+                Err(read_err) => {
+                    tracing::warn!(%read_err, session_id, "stripe read after refused expire failed");
+                    return Err(ApiError::Unavailable.into_response());
+                }
+            }
+        }
+        Err(error) => {
+            // Step 5: transport or 5xx — answer 503 and keep retiring_at set.
+            tracing::warn!(%error, session_id, "stripe expire failed transiently");
+            return Err(ApiError::Unavailable.into_response());
+        }
+    };
+
+    match inspect_session.status.as_deref() {
+        Some("expired") => {
+            state
+                .checkout_db_gate
+                .run(|| {
+                    state.checkout_store.close_session(
+                        &correlation.creator,
+                        &correlation.bundle_id,
+                        ProcessorKind::Stripe.as_str(),
+                        session_id,
+                        now,
+                    )
+                })
+                .await?
+                .map_err(|error| {
+                    tracing::error!(%error, session_id, "failed to close expired stripe session");
+                    ApiError::Unavailable.into_response()
+                })?;
+            Ok(())
+        }
+        Some("complete") => {
+            // Unpaid complete session: read PaymentIntent to distinguish failed
+            // async payment (close & mint) from processing/initial (C2, E12).
+            if inspect_session.payment_status.as_deref() != Some("paid") {
+                if let Some(pi_id) = inspect_session.payment_intent.as_deref() {
+                    let intent = match stripe.retrieve_payment_intent(pi_id).await {
+                        Ok(intent) => intent,
+                        Err(error) => {
+                            tracing::warn!(%error, pi_id, "stripe PI pull failed during retire");
+                            return Err(ApiError::Unavailable.into_response());
+                        }
+                    };
+                    let reversed = intent
+                        .latest_charge
+                        .as_ref()
+                        .is_some_and(|charge| charge.is_reversed());
+                    if !reversed && intent.is_failed_async_payment() {
+                        state
+                            .checkout_db_gate
+                            .run(|| {
+                                state.checkout_store.close_session(
+                                    &correlation.creator,
+                                    &correlation.bundle_id,
+                                    ProcessorKind::Stripe.as_str(),
+                                    session_id,
+                                    now,
+                                )
+                            })
+                            .await?
+                            .map_err(|error| {
+                                tracing::error!(%error, session_id, "failed to close failed-async stripe session");
+                                ApiError::Unavailable.into_response()
+                            })?;
+                        return Ok(());
+                    }
+                }
+            }
+            // Paid, processing, or requires_payment_method without failure:
+            // pull & apply, clear retiring_at, and refuse replacement with 409 (C2).
+            if let Ok(Ok(Some((_, session_rec)))) = state
+                .checkout_db_gate
+                .run(|| {
+                    state
+                        .checkout_store
+                        .find_session(ProcessorKind::Stripe.as_str(), session_id)
+                })
+                .await
+            {
+                let pulled = pull_session(
+                    &state.processors,
+                    &state.checkout_store,
+                    state.pull_ctx,
+                    correlation,
+                    &session_rec,
+                    state.clock.as_ref(),
+                )
+                .await;
+                let apply_now = state.clock.now();
+                let _ = state
+                    .checkout_db_gate
+                    .run(|| async {
+                        let _ = apply_session_pull(
+                            &state.checkout_store,
+                            correlation,
+                            &session_rec,
+                            pulled,
+                            apply_now,
+                        )
+                        .await;
+                        Ok(())
+                    })
+                    .await;
+            }
+            let _ = state
+                .checkout_db_gate
+                .run(|| {
+                    state.checkout_store.end_retire(
+                        &correlation.creator,
+                        &correlation.bundle_id,
+                        ProcessorKind::Stripe.as_str(),
+                        session_id,
+                    )
+                })
+                .await;
+            Err(ApiError::InvoiceConflict.into_response())
+        }
+        Some("open") => {
+            let _ = state
+                .checkout_db_gate
+                .run(|| {
+                    state.checkout_store.end_retire(
+                        &correlation.creator,
+                        &correlation.bundle_id,
+                        ProcessorKind::Stripe.as_str(),
+                        session_id,
+                    )
+                })
+                .await;
+            Err(ApiError::Unavailable.into_response())
+        }
+        _ => Err(ApiError::Unavailable.into_response()),
+    }
+}
+
 async fn checkout_session(
     State(state): State<Arc<AppState>>,
     body: Result<Json<CheckoutSessionRequest>, axum::extract::rejection::JsonRejection>,
@@ -963,9 +1316,6 @@ async fn checkout_session(
             None => return ApiError::InvalidRequest.into_response(),
         },
     };
-    // A return origin is accepted only as an exact allowlisted `https://`
-    // origin (string equality after url parse-and-reserialize) — never a
-    // full URL, so this cannot become an open redirect.
     let requested_origin = match request.return_origin.as_deref() {
         None => None,
         Some(value) => match crate::config::parse_return_origin(value) {
@@ -995,7 +1345,7 @@ async fn checkout_session(
         Ok(lookup) => lookup,
         Err(busy) => return busy,
     };
-    let correlation = match lookup {
+    let mut correlation = match lookup {
         Ok(Some(correlation)) if correlation.asset != "BTC" => correlation,
         Ok(_) => return ApiError::NotFound.into_response(),
         Err(error) => {
@@ -1003,60 +1353,106 @@ async fn checkout_session(
             return ApiError::Unavailable.into_response();
         }
     };
+
+    let now = state.clock.now();
+    // Adopt a ledgerless current session before making any decision (§4.4, §4.7).
+    if correlation.session_id.is_some() && correlation.session_status.is_none() {
+        match state
+            .checkout_db_gate
+            .run(|| {
+                state.checkout_store.adopt_current_session(
+                    &request.creator,
+                    &request.bundle_id,
+                    now,
+                )
+            })
+            .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => {
+                tracing::error!(%error, "failed to adopt legacy current session");
+                return ApiError::Unavailable.into_response();
+            }
+            Err(busy) => return busy,
+        }
+        let refreshed = match state
+            .checkout_db_gate
+            .run(|| {
+                state
+                    .checkout_store
+                    .get(&request.creator, &request.bundle_id)
+            })
+            .await
+        {
+            Ok(Ok(Some(corr))) => corr,
+            Ok(Ok(None)) => return ApiError::NotFound.into_response(),
+            Ok(Err(error)) => {
+                tracing::error!(%error, "correlation re-lookup after adoption failed");
+                return ApiError::Unavailable.into_response();
+            }
+            Err(busy) => return busy,
+        };
+        correlation = refreshed;
+    }
+    if correlation.session_id.is_some() && correlation.session_status.is_none() {
+        tracing::error!(
+            creator = %request.creator,
+            bundle_id = %request.bundle_id,
+            "current session still missing ledger status after adoption; failing closed"
+        );
+        return ApiError::Unavailable.into_response();
+    }
+
     if correlation.state != CorrelationState::Created {
-        // Paid/confirmed: nothing left to check out. Reversed: this bundle's
-        // payment was reversed; the task will expire — a fresh purchase needs
-        // a fresh proof bundle.
         return ApiError::InvoiceConflict.into_response();
     }
-    // The return-origin binding is permanent, exactly like the processor
-    // binding: a different origin than the bound one conflicts, and a
-    // re-fetch without an origin keeps the bound one (never reverts to the
-    // fallback, never follows a later request).
     if let (Some(bound), Some(requested)) = (&correlation.return_origin, &requested_origin) {
         if bound != requested {
             return ApiError::InvoiceConflict.into_response();
         }
     }
     let origin = correlation.return_origin.clone().or(requested_origin);
-    let now_unix = OffsetDateTime::now_utc().unix_timestamp();
+    let now_unix = now.unix_timestamp();
     let kind = match bound_processor(&correlation) {
         Some(bound) => {
-            // The binding is permanent: switching processors could leave a
-            // still-payable session on the abandoned processor — a payment
-            // this gateway would no longer observe (fail-closed).
             if requested.is_some_and(|requested| requested != bound) {
                 return ApiError::InvoiceConflict.into_response();
             }
-            // The live session is reused only when it was minted with the
-            // effective origin; a newly named origin re-mints so the
-            // processor-side redirect URLs really derive from it.
-            if correlation.return_origin == origin {
-                if let (Some(url), Some(expires_at)) = (
-                    correlation.checkout_url.clone(),
-                    correlation.checkout_expires_at,
-                ) {
-                    if expires_at > now_unix + SESSION_EXPIRY_SLACK_SECONDS {
-                        return Json(CheckoutSessionResponse {
-                            checkout_url: url,
-                            processor: bound.as_str(),
-                            expires_at,
-                        })
-                        .into_response();
-                    }
-                }
+            // C3: reuse only if open, not retiring, matching effective origin, and live.
+            if correlation.return_origin == origin && is_reusable_session(&correlation, now_unix) {
+                return Json(CheckoutSessionResponse {
+                    checkout_url: correlation.checkout_url.clone().unwrap(),
+                    processor: bound.as_str(),
+                    expires_at: correlation.checkout_expires_at.unwrap(),
+                })
+                .into_response();
             }
             bound
         }
         None => requested.unwrap_or(state.default_processor),
     };
+    // FV-4 b (chosen): refuse to mint once a reversal has been seen on a
+    // session of this `created` row (an existing reusable session was served above).
+    if correlation.reversal_seen_at.is_some() {
+        return ApiError::InvoiceConflict.into_response();
+    }
     if !state.processors.is_configured(kind) {
         return ApiError::Unavailable.into_response();
     }
-    // Session expired (or was never minted / never fully persisted), or a
-    // return origin is being bound for the first time: mint.
+    // C7e: spend the mint token before retire/mint so a retire that mints nothing
+    // still accounts for its outbound processor calls.
     if !state.checkout_limiter.try_take() {
         return ApiError::RateLimited.into_response();
+    }
+    // FV-1 a (§4.4): retire an open Stripe session before minting a replacement.
+    if kind == ProcessorKind::Stripe && correlation.session_status == Some(SessionStatus::Open) {
+        if let Some(old_session_id) = correlation.session_id.as_deref() {
+            if let Err(response) =
+                retire_stripe_session(&state, &correlation, old_session_id, now).await
+            {
+                return response;
+            }
+        }
     }
     match mint_session(
         &state,
@@ -1067,6 +1463,7 @@ async fn checkout_session(
         &correlation.asset,
         correlation.amount_minor,
         correlation.session_attempt + 1,
+        correlation.mint_nonce,
         origin.as_deref(),
     )
     .await
@@ -1094,7 +1491,7 @@ async fn stripe_webhook(
     else {
         return ApiError::InvalidSignature.into_response();
     };
-    let now_unix = OffsetDateTime::now_utc().unix_timestamp();
+    let now_unix = state.clock.now().unix_timestamp();
     if let Err(error) = StripeProcessor::verify_webhook(
         webhook_secret,
         signature,
@@ -1150,6 +1547,237 @@ async fn release_webhook_event(state: &Arc<AppState>, event_id: &str) -> Respons
     ApiError::Unavailable.into_response()
 }
 
+/// Pulls the session named by a completion webhook (whatever its ledger status),
+/// then every other `open` or `unresolved` session of the correlation (§4.5).
+async fn pull_named_and_open_sessions(
+    state: &Arc<AppState>,
+    processor: &str,
+    creator: &str,
+    bundle_id: &str,
+    named_session_id: Option<&str>,
+    named_trigger: CaptureTrigger,
+) -> Result<(), Transient> {
+    let correlation = match state.store.get(creator, bundle_id).await {
+        Ok(Some(correlation)) => correlation,
+        Ok(None) => return Ok(()),
+        Err(error) => {
+            tracing::error!(%error, "correlation lookup failed");
+            return Err(Transient);
+        }
+    };
+    if correlation.session_id.is_some() && correlation.session_status.is_none() {
+        if let Err(error) = state
+            .store
+            .adopt_current_session(creator, bundle_id, state.clock.now())
+            .await
+        {
+            tracing::error!(%error, "failed to adopt legacy current session");
+            return Err(Transient);
+        }
+    }
+
+    let mut pulled_named: Option<String> = None;
+    if let Some(named_id) = named_session_id {
+        match state.store.find_session(processor, named_id).await {
+            Ok(Some((corr, session))) if corr.creator == creator && corr.bundle_id == bundle_id => {
+                let outcome = pull_and_apply_session_with_trigger(
+                    &state.store,
+                    &state.processors,
+                    state.pull_ctx,
+                    &corr,
+                    &session,
+                    named_trigger,
+                    state.clock.as_ref(),
+                )
+                .await;
+                if matches!(outcome, PullOutcome::Unavailable | PullOutcome::StoreError) {
+                    return Err(Transient);
+                }
+                pulled_named = Some(session.session_id);
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::error!(%error, "named session lookup failed");
+                return Err(Transient);
+            }
+        }
+    }
+
+    let sessions = match state.store.sessions_for(creator, bundle_id).await {
+        Ok(sessions) => sessions,
+        Err(error) => {
+            tracing::error!(%error, "sessions_for lookup failed");
+            return Err(Transient);
+        }
+    };
+    for session in sessions {
+        if session.processor != processor {
+            continue;
+        }
+        if pulled_named.as_deref() == Some(session.session_id.as_str()) {
+            continue;
+        }
+        if !matches!(
+            session.status,
+            SessionStatus::Open | SessionStatus::Unresolved
+        ) {
+            continue;
+        }
+        let corr = match state.store.get(creator, bundle_id).await {
+            Ok(Some(corr)) => corr,
+            Ok(None) => break,
+            Err(error) => {
+                tracing::error!(%error, "correlation refresh failed");
+                return Err(Transient);
+            }
+        };
+        let outcome = pull_and_apply_session(
+            &state.store,
+            &state.processors,
+            state.pull_ctx,
+            &corr,
+            &session,
+            state.clock.as_ref(),
+        )
+        .await;
+        match outcome {
+            PullOutcome::StoreError => return Err(Transient),
+            PullOutcome::Unavailable => {
+                if let Some(named_id) = pulled_named.as_deref() {
+                    tracing::warn!(
+                        processor,
+                        creator,
+                        bundle_id,
+                        named_session_id = named_id,
+                        sibling_session_id = %session.session_id,
+                        "sibling session unavailable during webhook pull after named session succeeded; leaving to poll worker"
+                    );
+                    continue;
+                }
+                return Err(Transient);
+            }
+            PullOutcome::Paid { .. }
+            | PullOutcome::Duplicate
+            | PullOutcome::Unpaid
+            | PullOutcome::Reversed => {}
+        }
+    }
+    Ok(())
+}
+
+/// Reconciles a verified reversal whose `payment_reference` matched an
+/// unrepaired legacy `correlations.payment_intent` row (`paid_session_id IS NULL`).
+///
+/// Never assumes `corr.session_id` owns `payment_reference`: pulls all ledger
+/// sessions for the correlation so the actual paying session is attributed (and
+/// any other paying session is preserved as a duplicate), and falls back to
+/// reversing only the correlation row if no ledger session holds the payment.
+async fn reconcile_legacy_reversal(
+    state: &Arc<AppState>,
+    processor: &str,
+    corr: &Correlation,
+    payment_reference: &str,
+) -> Result<(), Transient> {
+    if corr.session_id.is_some() && corr.session_status.is_none() {
+        if let Err(error) = state
+            .store
+            .adopt_current_session(&corr.creator, &corr.bundle_id, state.clock.now())
+            .await
+        {
+            tracing::error!(%error, "failed to adopt legacy current session during reversal");
+            return Err(Transient);
+        }
+    }
+
+    let mut sessions = match state
+        .store
+        .sessions_for(&corr.creator, &corr.bundle_id)
+        .await
+    {
+        Ok(sessions) => sessions,
+        Err(error) => {
+            tracing::error!(%error, "sessions_for lookup failed during legacy reversal");
+            return Err(Transient);
+        }
+    };
+    sessions.retain(|s| s.processor == processor);
+    sessions.sort_by_key(|s| corr.session_id.as_deref() != Some(s.session_id.as_str()));
+
+    for session in sessions {
+        let fresh_corr = match state.store.get(&corr.creator, &corr.bundle_id).await {
+            Ok(Some(c)) => c,
+            Ok(None) => return Ok(()),
+            Err(error) => {
+                tracing::error!(%error, "correlation refresh failed during legacy reversal");
+                return Err(Transient);
+            }
+        };
+        let outcome = pull_and_apply_session(
+            &state.store,
+            &state.processors,
+            state.pull_ctx,
+            &fresh_corr,
+            &session,
+            state.clock.as_ref(),
+        )
+        .await;
+        if matches!(outcome, PullOutcome::Unavailable | PullOutcome::StoreError) {
+            return Err(Transient);
+        }
+    }
+
+    match state
+        .store
+        .find_by_payment_reference(payment_reference)
+        .await
+    {
+        Ok(Some((found_corr, sess))) => {
+            if let Err(error) = apply_session_reversal(
+                &state.store,
+                &found_corr.creator,
+                &found_corr.bundle_id,
+                &sess.processor,
+                &sess.session_id,
+                payment_reference,
+                state.clock.now(),
+            )
+            .await
+            {
+                tracing::error!(%error, "failed to persist resolved legacy reversal");
+                return Err(Transient);
+            }
+            return Ok(());
+        }
+        Ok(None) => {}
+        Err(error) => {
+            tracing::error!(%error, "payment_reference lookup failed after legacy pull");
+            return Err(Transient);
+        }
+    }
+
+    match state
+        .store
+        .mark_legacy_row_reversed(&corr.creator, &corr.bundle_id, state.clock.now())
+        .await
+    {
+        Ok(ReversalOutcome::ReversedAfterConfirm) => {
+            tracing::error!(
+                creator = %corr.creator,
+                bundle_id = %corr.bundle_id,
+                processor,
+                payment_reference,
+                "ALERT fiat payment reversed after confirmation"
+            );
+        }
+        Ok(_) => {}
+        Err(error) => {
+            tracing::error!(%error, "failed to mark legacy correlation reversed");
+            return Err(Transient);
+        }
+    }
+    Ok(())
+}
+
 async fn handle_stripe_event(
     state: &Arc<AppState>,
     stripe: &Arc<StripeProcessor>,
@@ -1157,38 +1785,51 @@ async fn handle_stripe_event(
     event_type: &str,
     object: &Value,
 ) -> Result<(), Transient> {
-    let now = OffsetDateTime::now_utc();
     match event_type {
-        "checkout.session.completed" | "checkout.session.async_payment_succeeded" => {
-            let Some(reference) = object.get("client_reference_id").and_then(Value::as_str) else {
-                tracing::warn!(event_id, "completed session carries no client_reference_id");
-                return Ok(());
-            };
-            let Some((creator, bundle_id)) = reference.split_once('_') else {
-                tracing::warn!(event_id, reference, "unparseable client_reference_id");
-                return Ok(());
-            };
-            match state.store.get(creator, bundle_id).await {
-                Ok(Some(correlation)) => {
-                    // The webhook body is a hint. The pull is the fact.
-                    let outcome =
-                        pull_and_apply(&state.store, &state.processors, &correlation, now).await;
-                    if outcome == PullOutcome::Unavailable {
+        "checkout.session.completed"
+        | "checkout.session.async_payment_succeeded"
+        | "checkout.session.async_payment_failed" => {
+            let named_session_id = object.get("id").and_then(Value::as_str);
+            let target = if let Some(reference) =
+                object.get("client_reference_id").and_then(Value::as_str)
+            {
+                match reference.split_once('_') {
+                    Some((creator, bundle_id)) => Some((creator.to_owned(), bundle_id.to_owned())),
+                    None => {
+                        tracing::warn!(event_id, reference, "unparseable client_reference_id");
+                        return Ok(());
+                    }
+                }
+            } else if let Some(sid) = named_session_id {
+                match state.store.find_session("stripe", sid).await {
+                    Ok(Some((corr, _))) => Some((corr.creator, corr.bundle_id)),
+                    Ok(None) => None,
+                    Err(error) => {
+                        tracing::error!(%error, "named stripe session lookup failed");
                         return Err(Transient);
                     }
                 }
-                Ok(None) => {
-                    tracing::warn!(event_id, reference, "webhook for unknown correlation");
-                }
-                Err(error) => {
-                    tracing::error!(%error, "correlation lookup failed");
-                    return Err(Transient);
-                }
-            }
+            } else {
+                None
+            };
+            let Some((creator, bundle_id)) = target else {
+                tracing::warn!(
+                    event_id,
+                    "stripe completion webhook names no known correlation"
+                );
+                return Ok(());
+            };
+            pull_named_and_open_sessions(
+                state,
+                ProcessorKind::Stripe.as_str(),
+                &creator,
+                &bundle_id,
+                named_session_id,
+                CaptureTrigger::Poll,
+            )
+            .await?;
         }
         "charge.refunded" | "charge.dispute.created" => {
-            // A refund event's object is the charge; a dispute event's object
-            // is the dispute, which names its charge.
             let charge_id = if event_type == "charge.refunded" {
                 object.get("id")
             } else {
@@ -1198,7 +1839,6 @@ async fn handle_stripe_event(
                 tracing::warn!(event_id, event_type, "reversal event names no charge");
                 return Ok(());
             };
-            // Verify the reversal by pulling the charge before acting.
             let charge = match stripe.retrieve_charge(charge_id).await {
                 Ok(charge) => charge,
                 Err(error) => {
@@ -1217,15 +1857,16 @@ async fn handle_stripe_event(
                 tracing::warn!(charge_id, "reversed charge carries no payment intent");
                 return Ok(());
             };
-            match state.store.find_by_payment_intent(payment_intent).await {
-                Ok(Some(correlation)) => {
-                    if let Err(error) = apply_reversal(
+            match state.store.find_by_payment_reference(payment_intent).await {
+                Ok(Some((corr, sess))) => {
+                    if let Err(error) = apply_session_reversal(
                         &state.store,
-                        &correlation.creator,
-                        &correlation.bundle_id,
-                        ProcessorKind::Stripe.as_str(),
-                        Some(payment_intent),
-                        now,
+                        &corr.creator,
+                        &corr.bundle_id,
+                        &sess.processor,
+                        &sess.session_id,
+                        payment_intent,
+                        state.clock.now(),
                     )
                     .await
                     {
@@ -1233,9 +1874,28 @@ async fn handle_stripe_event(
                         return Err(Transient);
                     }
                 }
-                Ok(None) => {
-                    tracing::warn!(charge_id, "reversal for a charge with no known correlation")
-                }
+                Ok(None) => match state
+                    .store
+                    .find_legacy_by_payment_intent(payment_intent)
+                    .await
+                {
+                    Ok(Some(corr)) => {
+                        reconcile_legacy_reversal(
+                            state,
+                            ProcessorKind::Stripe.as_str(),
+                            &corr,
+                            payment_intent,
+                        )
+                        .await?;
+                    }
+                    Ok(None) => {
+                        tracing::warn!(charge_id, "reversal for a charge with no known correlation")
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, "legacy payment_intent lookup failed");
+                        return Err(Transient);
+                    }
+                },
                 Err(error) => {
                     tracing::error!(%error, "lookup failed");
                     return Err(Transient);
@@ -1247,13 +1907,6 @@ async fn handle_stripe_event(
         }
     }
     Ok(())
-}
-
-/// Capture statuses that corroborate a reversal webhook: money returned to
-/// the buyer, or a capture that never completed.
-fn is_reversal_capture_status(status: Option<&str>) -> bool {
-    crate::paypal::is_reversed_capture_status(status)
-        || matches!(status, Some("DECLINED" | "FAILED"))
 }
 
 /// Extracts the capture id a reversal event refers to: the `up` link when
@@ -1278,51 +1931,73 @@ fn reversal_capture_id(resource: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Marks the correlation behind a verified-reversed PayPal capture, resolving
-/// it by the capture's `custom_id` reference with the persisted payment
-/// reference (capture id) as fallback.
-async fn mark_paypal_capture_reversed(
+/// Reversal routing for a verified PayPal refund/reversal or dispute capture
+/// (C4, §4.5): resolves the capture id through the ledger FIRST, falling back
+/// to `custom_id` open-order pulls only if the capture id is not yet recorded.
+async fn route_paypal_capture_reversal(
     state: &Arc<AppState>,
     capture_id: &str,
     custom_id: Option<&str>,
+    named_order_id: Option<&str>,
 ) -> Result<(), Transient> {
-    let correlation: Option<Correlation> = match custom_id.and_then(|id| id.split_once('_')) {
-        Some((creator, bundle_id)) => match state.store.get(creator, bundle_id).await {
-            Ok(correlation) => correlation,
-            Err(error) => {
-                tracing::error!(%error, "lookup failed");
-                return Err(Transient);
-            }
-        },
-        None => match state.store.find_by_payment_intent(capture_id).await {
-            Ok(correlation) => correlation,
-            Err(error) => {
-                tracing::error!(%error, "lookup failed");
-                return Err(Transient);
-            }
-        },
-    };
-    match correlation {
-        Some(correlation) => {
-            if let Err(error) = apply_reversal(
+    match state.store.find_by_payment_reference(capture_id).await {
+        Ok(Some((corr, sess))) => {
+            if let Err(error) = apply_session_reversal(
                 &state.store,
-                &correlation.creator,
-                &correlation.bundle_id,
-                ProcessorKind::Paypal.as_str(),
-                Some(capture_id),
-                OffsetDateTime::now_utc(),
+                &corr.creator,
+                &corr.bundle_id,
+                &sess.processor,
+                &sess.session_id,
+                capture_id,
+                state.clock.now(),
             )
             .await
             {
-                tracing::error!(%error, "failed to persist reversal");
+                tracing::error!(%error, "failed to persist paypal reversal");
                 return Err(Transient);
             }
+            return Ok(());
         }
-        None => tracing::warn!(
-            capture_id,
-            "reversal for a capture with no known correlation"
-        ),
+        Ok(None) => {}
+        Err(error) => {
+            tracing::error!(%error, "paypal payment_reference lookup failed");
+            return Err(Transient);
+        }
     }
+
+    match state.store.find_legacy_by_payment_intent(capture_id).await {
+        Ok(Some(corr)) => {
+            return reconcile_legacy_reversal(
+                state,
+                ProcessorKind::Paypal.as_str(),
+                &corr,
+                capture_id,
+            )
+            .await;
+        }
+        Ok(None) => {}
+        Err(error) => {
+            tracing::error!(%error, "legacy paypal lookup failed");
+            return Err(Transient);
+        }
+    }
+
+    if let Some((creator, bundle_id)) = custom_id.and_then(|id| id.split_once('_')) {
+        return pull_named_and_open_sessions(
+            state,
+            ProcessorKind::Paypal.as_str(),
+            creator,
+            bundle_id,
+            named_order_id,
+            CaptureTrigger::Poll,
+        )
+        .await;
+    }
+
+    tracing::warn!(
+        capture_id,
+        "reversal for a capture with no known correlation"
+    );
     Ok(())
 }
 
@@ -1400,9 +2075,15 @@ async fn paypal_webhook(
         }
     }
     let resource = event.get("resource").cloned().unwrap_or(Value::Null);
+    let event_time = event
+        .get("create_time")
+        .and_then(Value::as_str)
+        .and_then(|ts| {
+            OffsetDateTime::parse(ts, &time::format_description::well_known::Rfc3339).ok()
+        });
     tracing::info!(event_id, event_type, "paypal webhook accepted (hint only)");
 
-    match handle_paypal_event(&state, paypal, event_id, event_type, &resource).await {
+    match handle_paypal_event(&state, paypal, event_id, event_type, event_time, &resource).await {
         Ok(()) => Json(json!({"received": true})).into_response(),
         Err(Transient) => release_webhook_event(&state, event_id).await,
     }
@@ -1413,16 +2094,23 @@ async fn handle_paypal_event(
     paypal: &Arc<crate::paypal::PaypalProcessor>,
     event_id: &str,
     event_type: &str,
+    event_time: Option<OffsetDateTime>,
     resource: &Value,
 ) -> Result<(), Transient> {
-    let now = OffsetDateTime::now_utc();
     match event_type {
         "CHECKOUT.ORDER.APPROVED"
         | "CHECKOUT.ORDER.COMPLETED"
         | "PAYMENT.CAPTURE.COMPLETED"
         | "PAYMENT.CAPTURE.PENDING" => {
-            // Capture events carry the reference as `custom_id`; order events
-            // carry it inside the first purchase unit.
+            // E18: order events carry `resource.id`; capture events carry
+            // `supplementary_data.related_ids.order_id`.
+            let named_order_id = if event_type.starts_with("CHECKOUT.ORDER.") {
+                resource.get("id").and_then(Value::as_str)
+            } else {
+                resource
+                    .pointer("/supplementary_data/related_ids/order_id")
+                    .and_then(Value::as_str)
+            };
             let reference = resource
                 .get("custom_id")
                 .and_then(Value::as_str)
@@ -1431,39 +2119,105 @@ async fn handle_paypal_event(
                         .pointer("/purchase_units/0/custom_id")
                         .and_then(Value::as_str)
                 });
-            let Some((creator, bundle_id)) = reference.and_then(|value| value.split_once('_'))
-            else {
-                tracing::warn!(event_id, "paypal event carries no parseable custom_id");
-                return Ok(());
-            };
-            match state.store.get(creator, bundle_id).await {
-                Ok(Some(correlation)) => {
-                    // The webhook body is a hint. The pull is the fact.
-                    let outcome =
-                        pull_and_apply(&state.store, &state.processors, &correlation, now).await;
-                    if outcome == PullOutcome::Unavailable {
+            let target = if let Some((creator, bundle_id)) =
+                reference.and_then(|value| value.split_once('_'))
+            {
+                Some((creator.to_owned(), bundle_id.to_owned()))
+            } else if let Some(order_id) = named_order_id {
+                match state.store.find_session("paypal", order_id).await {
+                    Ok(Some((corr, _))) => Some((corr.creator, corr.bundle_id)),
+                    Ok(None) => None,
+                    Err(error) => {
+                        tracing::error!(%error, "named paypal order lookup failed");
                         return Err(Transient);
                     }
                 }
-                Ok(None) => {
-                    tracing::warn!(event_id, "paypal webhook for unknown correlation");
-                }
-                Err(error) => {
-                    tracing::error!(%error, "correlation lookup failed");
-                    return Err(Transient);
-                }
-            }
+            } else {
+                None
+            };
+            let Some((creator, bundle_id)) = target else {
+                tracing::warn!(
+                    event_id,
+                    "paypal event carries no parseable custom_id or known order_id"
+                );
+                return Ok(());
+            };
+            let named_trigger = if event_type == "CHECKOUT.ORDER.APPROVED" {
+                CaptureTrigger::Reapproval { event_time }
+            } else {
+                CaptureTrigger::Poll
+            };
+            pull_named_and_open_sessions(
+                state,
+                ProcessorKind::Paypal.as_str(),
+                &creator,
+                &bundle_id,
+                named_order_id,
+                named_trigger,
+            )
+            .await?;
         }
         "PAYMENT.CAPTURE.REFUNDED" | "PAYMENT.CAPTURE.REVERSED" | "PAYMENT.CAPTURE.DENIED" => {
             let Some(capture_id) = reversal_capture_id(resource) else {
                 tracing::warn!(event_id, event_type, "reversal event names no capture");
                 return Ok(());
             };
-            // Verify the reversal by pulling the capture before acting.
+            let named_order_id = resource
+                .pointer("/supplementary_data/related_ids/order_id")
+                .and_then(Value::as_str);
             match paypal.retrieve_capture(&capture_id).await {
-                Ok(capture) if is_reversal_capture_status(capture.status.as_deref()) => {
-                    mark_paypal_capture_reversed(state, &capture.id, capture.custom_id.as_deref())
+                Ok(capture) if is_reversed_capture_status(capture.status.as_deref()) => {
+                    route_paypal_capture_reversal(
+                        state,
+                        &capture.id,
+                        capture.custom_id.as_deref(),
+                        named_order_id,
+                    )
+                    .await?;
+                }
+                Ok(capture) if is_declined_or_failed_capture_status(capture.status.as_deref()) => {
+                    // C5: a DECLINED or FAILED capture never reverses the row;
+                    // pull the order through the §4.6 claim rules instead.
+                    if let Some((creator, bundle_id)) = capture
+                        .custom_id
+                        .as_deref()
+                        .and_then(|id| id.split_once('_'))
+                    {
+                        pull_named_and_open_sessions(
+                            state,
+                            ProcessorKind::Paypal.as_str(),
+                            creator,
+                            bundle_id,
+                            named_order_id,
+                            CaptureTrigger::Poll,
+                        )
                         .await?;
+                    } else if let Some(order_id) = named_order_id {
+                        match state.store.find_session("paypal", order_id).await {
+                            Ok(Some((corr, sess))) => {
+                                let outcome = pull_and_apply_session(
+                                    &state.store,
+                                    &state.processors,
+                                    state.pull_ctx,
+                                    &corr,
+                                    &sess,
+                                    state.clock.as_ref(),
+                                )
+                                .await;
+                                if matches!(
+                                    outcome,
+                                    PullOutcome::Unavailable | PullOutcome::StoreError
+                                ) {
+                                    return Err(Transient);
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                tracing::error!(%error, order_id, "named paypal order lookup failed");
+                                return Err(Transient);
+                            }
+                        }
+                    }
                 }
                 Ok(_) => tracing::warn!(
                     capture_id,
@@ -1480,14 +2234,11 @@ async fn handle_paypal_event(
                 tracing::warn!(event_id, "dispute event names no dispute");
                 return Ok(());
             };
-            // Verify by pulling the dispute; its transactions map to
-            // captures, which map to correlations via the persisted
-            // payment reference.
             match paypal.retrieve_dispute(dispute_id).await {
                 Ok(dispute) => {
                     for transaction in &dispute.disputed_transactions {
                         if let Some(capture_id) = transaction.seller_transaction_id.as_deref() {
-                            mark_paypal_capture_reversed(state, capture_id, None).await?;
+                            route_paypal_capture_reversal(state, capture_id, None, None).await?;
                         }
                     }
                 }
@@ -1536,27 +2287,6 @@ async fn health(State(state): State<Arc<AppState>>) -> Response {
 mod tests {
     use super::*;
 
-    fn correlation(session_id: &str) -> Correlation {
-        Correlation {
-            creator: "pubkycreator".to_owned(),
-            bundle_id: "BUNDLE".to_owned(),
-            lock_resource: "pubkycreator/pub/locks.app/usd.json".to_owned(),
-            reader: "pubkyreader".to_owned(),
-            asset: "USD".to_owned(),
-            amount_minor: 1999,
-            state: CorrelationState::Confirmed,
-            processor: Some("stripe".to_owned()),
-            session_id: Some(session_id.to_owned()),
-            checkout_url: None,
-            checkout_expires_at: None,
-            return_origin: None,
-            session_attempt: 1,
-            payment_intent: None,
-            amount_matched: true,
-            paid_at: None,
-        }
-    }
-
     #[test]
     fn cached_observations_age_from_when_the_pull_started() {
         let freshness = Duration::from_secs(15);
@@ -1566,13 +2296,25 @@ mod tests {
         let cache = StatusPullCache::default();
         let started = Instant::now() - Duration::from_secs(10);
 
-        cache.insert(&correlation("cs_1"), paid, started, freshness);
-        assert_eq!(cache.get(&correlation("cs_1"), freshness), Some(paid));
+        cache.insert("pubkycreator", "BUNDLE", "cs_1", paid, started, freshness);
+        assert_eq!(
+            cache.get("pubkycreator", "BUNDLE", "cs_1", freshness),
+            Some(paid)
+        );
+        // Keyed by session_id: a different session of the same purchase does not hit.
+        assert_eq!(cache.get("pubkycreator", "BUNDLE", "cs_2", freshness), None);
         cache.age_entries(Duration::from_secs(5));
-        assert_eq!(cache.get(&correlation("cs_1"), freshness), None);
+        assert_eq!(cache.get("pubkycreator", "BUNDLE", "cs_1", freshness), None);
 
         let expired_by_the_pull = Instant::now() - freshness;
-        cache.insert(&correlation("cs_2"), paid, expired_by_the_pull, freshness);
-        assert_eq!(cache.get(&correlation("cs_2"), freshness), None);
+        cache.insert(
+            "pubkycreator",
+            "BUNDLE",
+            "cs_2",
+            paid,
+            expired_by_the_pull,
+            freshness,
+        );
+        assert_eq!(cache.get("pubkycreator", "BUNDLE", "cs_2", freshness), None);
     }
 }

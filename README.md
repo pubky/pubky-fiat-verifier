@@ -56,7 +56,7 @@ not a second backend: one URL, all rails. Cutover is an operator env change
 | `POST /invoices` | `X-Paykit-Signature` (pinned Lock Server key; canonical-JSON strict body) | Fetch the content lock from the creator's homeserver (public Pubky read), parse the `paykit-payment` criterion, dispatch by `asset`. BTC → proxy. Fiat → persist correlation, `204`; a hosted checkout is minted eagerly when exactly one processor is configured (see processor selection below). Exact replay → `204` (idempotent). Same identity, different binding → `409`. |
 | `POST /transactions/status` | same | Unknown or BTC correlation → proxy (the real Paykit Server owns every BTC invoice, including all pre-cutover ones). Fiat → answered from local state, advanced **only** by verified API pulls. |
 | `POST /checkout-sessions` | possession of `{creator, bundle_id}` (bearer material), rate-limited | Body `{creator, bundle_id, processor?, return_origin?}`. Returns `{checkout_url, processor, expires_at}`. Idempotent; re-mints on the **same** processor if the session expired. `404` unknown/BTC, `409` once paid, when `processor` names a different processor than the correlation is bound to, or when `return_origin` differs from the bound origin, `400` unknown processor value (`invalid_request`) or an origin off the allowlist (`invalid_return_origin`), `503` when the named processor is not configured or its create response lacks the checkout URL or expiry (Stripe `url` or `expires_at`, PayPal approval link or `create_time`), `503` `busy` with `Retry-After: 1` when a checkout database call gets no slot, or no checkout pool connection, within `FIAT_CHECKOUT_LOOKUP_WAIT_MS`, or when a second expired processor replay arrives in one request, `429` when a mint finds the checkout rate budget empty. |
-| `POST /webhooks/stripe` | `Stripe-Signature` (HMAC over raw body, ±300s tolerance, deduped by event id) | A **hint, never a fact**: schedules an API pull. `checkout.session.completed` / `async_payment_succeeded` → pull the session. `charge.refunded` (object = the charge) / `charge.dispute.created` (object = the dispute, whose `charge` is pulled) → pull the charge, and only a corroborating pull marks the correlation reversed, in any state including `confirmed`. A transient failure (processor or database unavailable) answers `503` and releases the event id, so Stripe's retry is processed instead of deduplicated. |
+| `POST /webhooks/stripe` | `Stripe-Signature` (HMAC over raw body, ±300s tolerance, deduped by event id) | A **hint, never a fact**: schedules an API pull. `checkout.session.completed` / `async_payment_succeeded` / `async_payment_failed` → pull the session. `charge.refunded` (object = the charge) / `charge.dispute.created` (object = the dispute, whose `charge` is pulled) → pull the charge, and only a corroborating pull marks the correlation reversed, in any state including `confirmed`. A transient failure (processor or database unavailable) answers `503` and releases the event id, so Stripe's retry is processed instead of deduplicated. |
 | `POST /webhooks/paypal` | PayPal transmission headers, verified via `POST /v1/notifications/verify-webhook-signature` over the exact raw body (requires `PAYPAL_WEBHOOK_ID`); deduped by event id | Same hint-only and transient-failure rules. `CHECKOUT.ORDER.APPROVED` / `CHECKOUT.ORDER.COMPLETED` / `PAYMENT.CAPTURE.COMPLETED` / `PENDING` → pull the order. `PAYMENT.CAPTURE.REFUNDED` / `REVERSED` / `DENIED` → pull the capture; `CUSTOMER.DISPUTE.CREATED` → pull the dispute (`GET /v1/customer/disputes/{id}`); only a corroborating pull marks the correlation reversed. |
 | `GET /health` | none | DB + processor wiring status (`stripe_enabled`, `stripe_webhook_configured`, `paypal_enabled`, `paypal_webhook_configured`, `default_processor`). |
 
@@ -77,22 +77,46 @@ not a second backend: one URL, all rails. Cutover is an operator env change
   payment this gateway would no longer observe; refusing the switch is the
   fail-closed option. Expired sessions re-mint on the same processor.
 
-### The PayPal order lifecycle
+### Session ledger, re-minting, and the PayPal order lifecycle
 
-Orders are created with `intent=CAPTURE`, the verification task's reference as
-`custom_id`, a `PayPal-Request-Id` idempotency key, and
-`processing_instruction=ORDER_COMPLETE_ON_PAYMENT_APPROVAL` (PayPal captures on
-buyer approval). If a pull ever observes an order still `APPROVED` (auto-capture
-not landed), the verifier captures explicitly — capture-on-approval either way.
-Payment is only ever recognized from a pull showing order `COMPLETED` **and** a
-capture whose own status is `COMPLETED` with the criterion's exact amount and
-currency. The recorded session expiry is 3 hours (PayPal's default order
-validity; the create response carries no expiry field), counted from the
-order's `create_time`, or from the verifier's clock when `create_time` is
-ahead of it. A `PayPal-Request-Id` replay is treated as returning the original
-order with its original `create_time`; this has not yet been confirmed against
-the PayPal sandbox. An order without a readable `create_time` is not recorded
-(`503`).
+Every Stripe Checkout Session and PayPal order ever minted for a correlation is
+recorded in `checkout_sessions`, and the correlation tracks `paid_session_id`,
+`reversal_seen_at`, `capture_claim`, and `capture_lease_until`. Both processors
+follow the same fail-closed re-minting invariants:
+
+- **Stripe (retire before replacement):** before minting a replacement Checkout
+  Session (origin binding on an unbound fallback session, or near-expiry
+  replacement), the verifier calls `POST /v1/checkout/sessions/{id}/expire`
+  first. If the old session is already `complete` + `paid` or has an in-flight
+  async payment (`processing` / `requires_capture`), replacement is refused
+  (`409`) and the existing session is observed. A 5xx or transport failure on
+  session creation rotates `mint_nonce` so Stripe's 24-hour saved error replay
+  cannot lock out retries; a 4xx (including `409` concurrent conflict) keeps
+  the nonce undisturbed.
+- **PayPal (capture exclusivity + duplicate watch):** PayPal Orders v2 has no
+  cancel/void endpoint. Orders are created with `intent=CAPTURE`, `custom_id`
+  set to the task reference, and `PayPal-Request-Id`. Under the compiled-in
+  safe pre-gate defaults (`GateResults::COMPILED`, until FV-3 sandbox probes
+  confirm each processor claim), `processing_instruction=ORDER_COMPLETE_ON_PAYMENT_APPROVAL`
+  is sent at creation (`paypal_auto_capture = true`), `decline_final = false`,
+  `completed_order_readable = false`, `terminal_rule_enabled = false`, and
+  `redelivery_horizon = false`. Whenever a pull observes an `APPROVED` order,
+  the verifier acquires a single-order `capture_claim` + 90-second lease
+  (`capture_lease_until`) on the correlation before issuing
+  `POST /v2/checkout/orders/{id}/capture` with `PayPal-Request-Id: cap-<order>-<n>`
+  under a 75-second deadline, ensuring at most one verifier capture per purchase.
+  If a superseded order still settles (e.g. under auto-capture), the payment is
+  recorded on its ledger row without modifying the paying correlation, raises
+  `ALERT duplicate fiat payment`, and is watched for operator refund for
+  `FIAT_REVERSAL_WATCH_DAYS` (default 180 days).
+- **Reversal before detection:** if a reversal is observed on any session while
+  the correlation is still `created`, `reversal_seen_at` is set and
+  `/checkout-sessions` refuses to mint new sessions (`409`), while any clean
+  payment on an already-minted session can still claim the row.
+- **PayPal order expiry:** PayPal's create-order response carries no expiry
+  field; expiry is recorded as `create_time + FIAT_PAYPAL_ORDER_TTL_SECONDS`
+  (default 3 hours / `10800`, clamped to verifier clock when `create_time` is
+  ahead). An order without a readable `create_time` is not recorded (`503`).
 
 ### Fiat state mapping (settlement delay = fiat confirmations)
 
@@ -171,6 +195,7 @@ All configuration is environment variables. No secret ever lives in this repo.
 | `PAYPAL_CLIENT_ID` / `PAYPAL_CLIENT_SECRET` | no | — | **Sandbox** REST app credentials, set together. Absent ⇒ the PayPal path fails closed with 503. |
 | `PAYPAL_WEBHOOK_ID` | no | — | Webhook id (`WH-...`) from the PayPal developer dashboard, required by the verification postback. Absent ⇒ PayPal webhooks answer 503 and detection relies purely on API polling. |
 | `PAYPAL_API_BASE` | no | `https://api-m.sandbox.paypal.com` | A non-sandbox host refuses to boot without `FIAT_LIVE_MODE=true`. |
+| `FIAT_PAYPAL_ORDER_TTL_SECONDS` | no | `10800` | PayPal redirect-window TTL in seconds. Must match the account's PayPal setting: one of `10800` (3 h), `86400` (24 h), `172800` (48 h), or `259200` (72 h); any other value refuses to boot. |
 | `FIAT_DEFAULT_PROCESSOR` | no | `stripe` | Processor used when a checkout request names none and both are configured. |
 | `FIAT_LIVE_MODE` | no | unset | A live-looking Stripe key or a non-sandbox PayPal base refuses to boot unless this is exactly `true`. Staging = test keys only, forever. |
 | `FIAT_SETTLEMENT_DELAY_SECONDS` | no | `300` | Anti-chargeback rest period between `detected` and `confirmed`. |
@@ -181,9 +206,9 @@ All configuration is environment variables. No secret ever lives in this repo.
 | `FIAT_POLL_INTERVAL_SECONDS` | no | `60` | Slow-poll interval over the 200 oldest open fiat correlations (lost-webhook recovery). |
 | `FIAT_REVERSAL_WATCH_DAYS` | no | `180` | How long after confirmation the poll worker keeps re-checking for a refund or dispute (1–3650). The default covers PayPal's 180-day dispute window; Stripe card disputes arrive within 120 days. |
 | `FIAT_REVERSAL_RECHECK_SECONDS` | no | `3600` | Minimum time between two reversal checks of one confirmed payment. Each Stripe check costs two API reads (session and PaymentIntent), each PayPal check two (order and disputes). |
-| `FIAT_CHECKOUT_LOOKUP_CONCURRENCY` | no | `4` | How many `/checkout-sessions` database calls (the correlation lookup, the session persist, the re-read after a lost persist race, and the skip of an expired replayed attempt) run at once, and the size of the checkout pool they run on. Each replica opens up to 10 Postgres connections: up to this many form the checkout pool, and up to 10 minus this many form the main pool that status polls, invoices, webhooks and the poll worker use. Checkout never runs on the main pool, so a connection SQLx is still returning after a checkout call counts against the checkout pool only. Each call holds its slot only while it runs, never during a processor call. `GET /health` runs its `SELECT 1` on the main pool outside this limit. Must be at least 1 and below `10`, or the service refuses to boot. At runtime, opening a checkout pool connection counts against `FIAT_CHECKOUT_LOOKUP_WAIT_MS`, so after idle connections close a slow Postgres connect can answer `busy`. The checkout pool is created lazily at boot and does not open checkout connections until the first checkout call. Malformed bodies and rejected processors or origins never take a slot. |
-| `FIAT_CHECKOUT_LOOKUP_WAIT_MS` | no | `2000` | How long a checkout database call waits for a slot, in arrival order, and then for a checkout pool connection. When either wait runs out the request gets 503 with `Retry-After: 1` and that call is never made. A checkout makes up to four such calls (the lookup, the skip of an expired replayed attempt, the persist, the re-read after a lost persist race), each with its own waits. If the processor session was already created, the row keeps its attempt number, so a retry with the same return origin, within the processor's idempotency window, gets the same processor session back. The idempotency key covers the redirect URLs, so a retry from another allowed origin (while the row has none bound) mints its own session; the earlier one was never served. A replayed session that has already expired is never served: its attempt is recorded as skipped and the next attempt is minted. A persist never replaces a session of a newer attempt; the request whose persist loses is served the newer session while it is live, and `409` otherwise. Must be between 1 and 10000. |
-| `FIAT_CHECKOUT_RATE_PER_SECOND` / `FIAT_CHECKOUT_RATE_BURST` | no | `5` / `20` | Token bucket charged only when `/checkout-sessions` mints a session; rejected bodies, lookups that end in 404 or 409, and live-session reuse spend nothing. |
+| `FIAT_CHECKOUT_LOOKUP_CONCURRENCY` | no | `4` | How many `/checkout-sessions` database calls (correlation lookup, legacy session adoption, Stripe retire start/finish, expired replay skip, session persist, mint-nonce rotation, and lost-race re-read) run at once, and the size of the checkout pool they run on. Each replica opens up to 10 Postgres connections: up to this many form the checkout pool, and up to 10 minus this many form the main pool that status polls, invoices, webhooks and the poll worker use. Checkout never runs on the main pool, so a connection SQLx is still returning after a checkout call counts against the checkout pool only. Each call holds its slot only while it runs, never during a processor call. `GET /health` runs its `SELECT 1` on the main pool outside this limit. Must be at least 1 and below `10`, or the service refuses to boot. At runtime, opening a checkout pool connection counts against `FIAT_CHECKOUT_LOOKUP_WAIT_MS`, so after idle connections close a slow Postgres connect can answer `busy`. The checkout pool is created lazily at boot and does not open checkout connections until the first checkout call. Malformed bodies and rejected processors or origins never take a slot. |
+| `FIAT_CHECKOUT_LOOKUP_WAIT_MS` | no | `2000` | How long a checkout database call waits for a slot, in arrival order, and then for a checkout pool connection. When either wait runs out the request gets 503 with `Retry-After: 1` and that call is never made. A checkout makes up to six such calls on a Stripe retire-and-replace path (lookup, retire start, close/clear, skip of an expired replayed attempt, persist, lost-race re-read), each with its own waits. If the processor session was already created, the row keeps its attempt number, so a retry with the same return origin, within the processor's idempotency window, gets the same processor session back. A replayed session that has already expired is never served: its attempt is recorded as skipped and the next attempt is minted. A persist never replaces a session of a newer attempt; the request whose persist loses is served the newer session when it is live with a matching processor and origin, and `409` otherwise. Must be between 1 and 10000. |
+| `FIAT_CHECKOUT_RATE_PER_SECOND` / `FIAT_CHECKOUT_RATE_BURST` | no | `5` / `20` | Token bucket charged only when `/checkout-sessions` retires or mints a session (one token covers a Stripe retire + replacement pair); rejected bodies, lookups that end in 404 or 409, and live-session reuse spend nothing. |
 | `FIAT_STATUS_PULL_FRESHNESS_SECONDS` | no | `15` | How long status polls may reuse a paid or unpaid processor observation for the same session, counted from when the pull started. `0` disables reuse; values above `60` refuse to boot, since the window bounds how old the observation behind a `confirmed` answer can be. |
 | `FIAT_STATUS_PULL_RATE_PER_SECOND` / `FIAT_STATUS_PULL_RATE_BURST` | no | `10` / `50` | Outbound token bucket shared by real processor pulls from status requests. Cache hits, webhook corroboration pulls, and poll-worker pulls spend nothing. Both values must be positive (`0` refuses to boot). |
 | `FIAT_SETTLEMENT_PULL_RATE_PER_SECOND` / `FIAT_SETTLEMENT_PULL_RATE_BURST` | no | `5` / `20` | Outbound token bucket reserved for status pulls that re-check a confirmed payment or promote a paid one; those fall back to the shared bucket once this one is empty. Polls of unpaid checkouts never draw from it, so open unpaid sessions cannot starve settlement. A pull refused for budget logs a warning at most once a minute, with refusal counts. Both values must be positive. |
@@ -221,6 +246,7 @@ curl -s https://api.stripe.com/v1/webhook_endpoints \
   -d "url=https://<fiat-verifier-domain>/webhooks/stripe" \
   -d "enabled_events[]=checkout.session.completed" \
   -d "enabled_events[]=checkout.session.async_payment_succeeded" \
+  -d "enabled_events[]=checkout.session.async_payment_failed" \
   -d "enabled_events[]=charge.refunded" \
   -d "enabled_events[]=charge.dispute.created"
 # → response field "secret" is STRIPE_WEBHOOK_SECRET
@@ -243,6 +269,7 @@ curl -s https://api-m.sandbox.paypal.com/v1/notifications/webhooks \
   -d '{"url": "https://<fiat-verifier-domain>/webhooks/paypal",
        "event_types": [
          {"name": "CHECKOUT.ORDER.APPROVED"},
+         {"name": "CHECKOUT.ORDER.COMPLETED"},
          {"name": "PAYMENT.CAPTURE.COMPLETED"},
          {"name": "PAYMENT.CAPTURE.PENDING"},
          {"name": "PAYMENT.CAPTURE.DENIED"},
@@ -266,6 +293,120 @@ railway variables --service locks-server \
 ```
 
 Rollback is the same variable set back to `http://paykit-server.railway.internal:3001`.
+
+### Release deploy & rollback (stop-then-start)
+
+The session ledger schema (`checkout_sessions`, `operator_audit`, and the new columns on
+`correlations`) is applied idempotently at boot under `pg_advisory_xact_lock(7342019001)`
+and backfills existing `correlations` rows automatically (including legacy rows where
+`processor IS NULL`, defaulted to `'stripe'`).
+
+- **Upgrade:** stop the pre-ledger release first, then start the new release (do not run
+  mixed pre-ledger and post-ledger replicas simultaneously). On startup, the poll worker
+  adopts any ledgerless sessions and repairs `paid_session_id` on legacy rows.
+- **Rollback to pre-ledger release:** stop the new release first, then run the rollback
+  precondition check binary against the same database and PayPal credentials:
+
+```bash
+fiat-verifier-rollback-check
+```
+
+  `fiat-verifier-rollback-check` uses the release's compiled `GateResults`, refuses if any
+  PayPal `capture_claim` is held, refuses before making HTTP calls if any in-scope PayPal
+  order is still inside its window plus `CAPTURE_READ_SETTLE` (1 h), performs read-only
+  `GET /v2/checkout/orders/{id}` reconciliation for unseen captures (never capturing or
+  marking paid), and runs rollback precondition query (a) in the form selected by
+  `GateResults`. It exits `0` only when rollback is safe.
+
+### Operator SQL queries
+
+**Stuck PayPal capture claims** (past `expires_at + PAYPAL_APPROVAL_WINDOW + CAPTURE_READ_SETTLE`,
+i.e. `expires_at + 14400` seconds; note `expires_at` is Unix seconds `BIGINT`, so compare via
+`EXTRACT(EPOCH FROM now())` or `to_timestamp(s.expires_at) + make_interval(secs => 14400) < now()`):
+
+```sql
+SELECT c.creator, c.bundle_id, c.capture_claim, c.capture_claimed_at,
+       c.capture_lease_until, s.status, s.capture_attempt, s.capture_outcome,
+       s.capture_attempted_at, s.known_capture_id
+FROM correlations c
+JOIN checkout_sessions s
+  ON s.processor = 'paypal' AND s.session_id = c.capture_claim
+WHERE c.capture_claim IS NOT NULL
+  AND to_timestamp(s.expires_at) + make_interval(secs => 14400) < now()
+ORDER BY c.capture_claimed_at ASC NULLS FIRST;
+```
+
+**Atomic operator release of a stuck PayPal capture claim** (single autocommit CTE; only
+run after verifying in the PayPal dashboard that the order has no completed capture and
+that the claim's lease has expired):
+
+```sql
+WITH released AS (
+    UPDATE correlations
+    SET capture_claim = NULL, capture_claimed_at = NULL,
+        capture_lease_token = NULL, capture_lease_until = NULL
+    WHERE creator = $1 AND bundle_id = $2 AND capture_claim = $3
+      AND (capture_lease_until IS NULL OR capture_lease_until < now())
+    RETURNING creator, bundle_id
+),
+closed AS (
+    UPDATE checkout_sessions s
+    SET status = 'closed', closed_at = now(), capture_attempt = s.capture_attempt + 1
+    FROM released r
+    WHERE s.processor = 'paypal' AND s.session_id = $3
+      AND s.creator = r.creator AND s.bundle_id = r.bundle_id
+      AND s.status IN ('open', 'unresolved')
+    RETURNING s.session_id
+)
+INSERT INTO operator_audit (action, creator, bundle_id, session_id, operator, evidence, at)
+SELECT 'release_capture_claim', r.creator, r.bundle_id, $3, $4, $5, now()
+FROM released r
+RETURNING id;
+```
+
+**Unrefunded duplicate payments and payments on reversed-before-payment rows** (manual
+operator refund queue):
+
+```sql
+SELECT s.processor, s.session_id, s.creator, s.bundle_id,
+       s.payment_reference, s.paid_at, c.state, c.paid_session_id
+FROM checkout_sessions s
+JOIN correlations c USING (creator, bundle_id)
+WHERE s.status = 'paid'
+  AND (
+    (c.paid_session_id IS NOT NULL AND s.session_id <> c.paid_session_id)
+    OR (c.state = 'reversed' AND c.paid_session_id IS NULL AND c.payment_intent IS NULL)
+  )
+ORDER BY s.paid_at ASC NULLS LAST;
+```
+
+**Unresolved PayPal orders** (past window, unreadable or 404 under pre-gate defaults) and
+**legacy reversed rows with no recorded payer**:
+
+```sql
+SELECT processor, session_id, creator, bundle_id, approved_seen_at,
+       capture_seen_at, unreadable_since, rechecked_at
+FROM checkout_sessions
+WHERE status = 'unresolved'
+ORDER BY unreadable_since ASC NULLS LAST;
+
+SELECT creator, bundle_id, processor, session_id, payment_intent, state
+FROM correlations
+WHERE state = 'reversed' AND paid_session_id IS NULL AND payment_intent IS NULL
+ORDER BY creator, bundle_id;
+```
+
+### Processor-API claim probes (FV-3, claims E1–E19)
+
+`fiat-verifier-claim-probes` catalogs and runs the processor-API claim probes that gate
+moving `GateResults::COMPILED` off its safe pre-gate defaults (E1–E19). It fails closed
+against live Stripe keys (`sk_live_` / `rk_live_`) and production PayPal hosts:
+
+```bash
+cargo run --locked --bin fiat-verifier-claim-probes -- --list
+cargo run --locked --bin fiat-verifier-claim-probes -- --stripe
+cargo run --locked --bin fiat-verifier-claim-probes -- --paypal
+```
 
 ### Observing a fiat purchase
 

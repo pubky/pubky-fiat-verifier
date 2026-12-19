@@ -33,6 +33,134 @@ pub enum PaypalError {
     InvalidWebhookBody,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaypalErrorDetail {
+    pub issue: Option<String>,
+    pub field: Option<String>,
+}
+
+impl PaypalError {
+    /// Claim E7 / E14: missing or expired order returns HTTP 404.
+    pub fn is_not_found(&self) -> bool {
+        matches!(self, Self::Api { status: 404, .. })
+    }
+
+    /// 5xx or transport error on create: rotate the per-row mint nonce (C8).
+    pub fn is_transient_create_error(&self) -> bool {
+        matches!(self, Self::Http(_)) || matches!(self, Self::Api { status, .. } if *status >= 500)
+    }
+
+    /// Extracts PayPal's top-level `name` and `details[].issue` values from an
+    /// API error body (claim E13).
+    pub fn error_names(&self) -> (Option<String>, Vec<String>) {
+        let Self::Api { body, .. } = self else {
+            return (None, Vec::new());
+        };
+        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(body) else {
+            return (None, Vec::new());
+        };
+        let name = parsed
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        let issues = parsed
+            .get("details")
+            .and_then(serde_json::Value::as_array)
+            .map(|details| {
+                details
+                    .iter()
+                    .filter_map(|detail| {
+                        detail
+                            .get("issue")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        (name, issues)
+    }
+
+    /// Extracts `(http_status, name, details)` from a PayPal API error body so
+    /// probes match specific refusals/conflicts and reject unrelated 4xx errors
+    /// such as HTTP 429 rate limits.
+    pub fn error_details(&self) -> (Option<u16>, Option<String>, Vec<PaypalErrorDetail>) {
+        let Self::Api { status, body } = self else {
+            return (None, None, Vec::new());
+        };
+        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(body) else {
+            return (Some(*status), None, Vec::new());
+        };
+        let name = parsed
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        let details = parsed
+            .get("details")
+            .and_then(serde_json::Value::as_array)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .map(|detail| PaypalErrorDetail {
+                        issue: detail
+                            .get("issue")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned),
+                        field: detail
+                            .get("field")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        (Some(*status), name, details)
+    }
+}
+
+/// Classifies a PayPal capture error by PayPal error name (`name`,
+/// `details[].issue`), never by HTTP status class alone (design §4.6 step 1,
+/// claim E13).
+pub fn classify_capture_error(error: &PaypalError) -> crate::gate::CaptureOutcome {
+    use crate::gate::{
+        CaptureOutcome, DEFINITIVE_CAPTURE_REFUSALS, PERMANENTLY_AMBIGUOUS_CAPTURE_ERRORS,
+    };
+    let PaypalError::Api { status, .. } = error else {
+        return CaptureOutcome::Ambiguous;
+    };
+    // 401, 403 (including token-endpoint failures), 429, and 5xx say nothing
+    // about whether a capture landed.
+    if *status == 401 || *status == 403 || *status == 429 || *status >= 500 {
+        return CaptureOutcome::Ambiguous;
+    }
+    let (name, issues) = error.error_names();
+    if name
+        .as_deref()
+        .is_some_and(|n| PERMANENTLY_AMBIGUOUS_CAPTURE_ERRORS.contains(&n))
+        || issues
+            .iter()
+            .any(|issue| PERMANENTLY_AMBIGUOUS_CAPTURE_ERRORS.contains(&issue.as_str()))
+    {
+        return CaptureOutcome::Ambiguous;
+    }
+    if !issues.is_empty() {
+        if issues
+            .iter()
+            .all(|issue| DEFINITIVE_CAPTURE_REFUSALS.contains(&issue.as_str()))
+        {
+            return CaptureOutcome::Definitive;
+        }
+        return CaptureOutcome::Ambiguous;
+    }
+    if name
+        .as_deref()
+        .is_some_and(|n| DEFINITIVE_CAPTURE_REFUSALS.contains(&n))
+    {
+        return CaptureOutcome::Definitive;
+    }
+    CaptureOutcome::Ambiguous
+}
+
 #[derive(Clone, Debug, Deserialize)]
 struct TokenResponse {
     access_token: String,
@@ -59,6 +187,32 @@ pub struct Capture {
     pub status: Option<String>,
     pub amount: Option<Amount>,
     pub custom_id: Option<String>,
+    /// RFC 3339 capture creation time when returned by PayPal.
+    #[serde(default)]
+    pub create_time: Option<String>,
+    /// RFC 3339 capture last update time when returned by PayPal.
+    #[serde(default)]
+    pub update_time: Option<String>,
+}
+
+impl Capture {
+    pub fn created_at(&self) -> Option<OffsetDateTime> {
+        let create_time = self.create_time.as_deref()?;
+        OffsetDateTime::parse(create_time, &time::format_description::well_known::Rfc3339).ok()
+    }
+
+    pub fn created_at_unix(&self) -> Option<i64> {
+        self.created_at().map(OffsetDateTime::unix_timestamp)
+    }
+
+    pub fn updated_at(&self) -> Option<OffsetDateTime> {
+        let update_time = self.update_time.as_deref()?;
+        OffsetDateTime::parse(update_time, &time::format_description::well_known::Rfc3339).ok()
+    }
+
+    pub fn updated_at_unix(&self) -> Option<i64> {
+        self.updated_at().map(OffsetDateTime::unix_timestamp)
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -81,11 +235,23 @@ pub struct Order {
     /// `PAYER_ACTION_REQUIRED`. `COMPLETED` alone is not payment — the
     /// capture object's own status must also be `COMPLETED`.
     pub status: Option<String>,
+    /// `CAPTURE` | `AUTHORIZE` (claim E8 requires `CAPTURE`).
+    #[serde(default)]
+    pub intent: Option<String>,
+    /// `ORDER_COMPLETE_ON_PAYMENT_APPROVAL` | `NO_INSTRUCTION` (claim E8).
+    #[serde(default)]
+    pub processing_instruction: Option<String>,
+    /// Orders v2 `payment_source` object (claim E8 requires `payment_source.paypal`).
+    #[serde(default)]
+    pub payment_source: Option<serde_json::Value>,
     /// RFC 3339 creation time. A `PayPal-Request-Id` replay is assumed to
     /// return the original order with its original value; that has not yet
     /// been confirmed against the PayPal sandbox.
     #[serde(default)]
     pub create_time: Option<String>,
+    /// RFC 3339 last update time (updated by PayPal when the buyer approves).
+    #[serde(default)]
+    pub update_time: Option<String>,
     #[serde(default)]
     pub links: Vec<Link>,
     #[serde(default)]
@@ -93,11 +259,35 @@ pub struct Order {
 }
 
 impl Order {
-    pub fn created_at_unix(&self) -> Option<i64> {
+    /// True iff `payment_source` exclusively identifies a PayPal wallet
+    /// (`payment_source.paypal` is an object and no other payment source keys exist).
+    pub fn is_paypal_wallet_payment_source(&self) -> bool {
+        let Some(obj) = self
+            .payment_source
+            .as_ref()
+            .and_then(serde_json::Value::as_object)
+        else {
+            return false;
+        };
+        obj.len() == 1 && obj.get("paypal").is_some_and(serde_json::Value::is_object)
+    }
+
+    pub fn created_at(&self) -> Option<OffsetDateTime> {
         let create_time = self.create_time.as_deref()?;
-        OffsetDateTime::parse(create_time, &time::format_description::well_known::Rfc3339)
-            .ok()
-            .map(OffsetDateTime::unix_timestamp)
+        OffsetDateTime::parse(create_time, &time::format_description::well_known::Rfc3339).ok()
+    }
+
+    pub fn created_at_unix(&self) -> Option<i64> {
+        self.created_at().map(OffsetDateTime::unix_timestamp)
+    }
+
+    pub fn updated_at(&self) -> Option<OffsetDateTime> {
+        let update_time = self.update_time.as_deref()?;
+        OffsetDateTime::parse(update_time, &time::format_description::well_known::Rfc3339).ok()
+    }
+
+    pub fn updated_at_unix(&self) -> Option<i64> {
+        self.updated_at().map(OffsetDateTime::unix_timestamp)
     }
 
     /// The buyer's hosted approval URL: `payer-action` (payment_source
@@ -110,30 +300,97 @@ impl Order {
             .map(|link| link.href.as_str())
     }
 
-    /// The first capture whose own status is `COMPLETED`.
-    pub fn completed_capture(&self) -> Option<&Capture> {
+    /// Every capture nested under `purchase_units[].payments.captures[]`.
+    pub fn all_captures(&self) -> impl Iterator<Item = &Capture> {
         self.purchase_units
             .iter()
             .filter_map(|unit| unit.payments.as_ref())
             .flat_map(|payments| payments.captures.iter())
+    }
+
+    pub fn has_any_capture(&self) -> bool {
+        self.all_captures().next().is_some()
+    }
+
+    /// The first capture whose own status is `COMPLETED`.
+    pub fn completed_capture(&self) -> Option<&Capture> {
+        self.all_captures()
             .find(|capture| capture.status.as_deref() == Some("COMPLETED"))
+    }
+
+    /// The first capture whose own status is `PENDING` (claim E15).
+    pub fn pending_capture(&self) -> Option<&Capture> {
+        self.all_captures()
+            .find(|capture| capture.status.as_deref() == Some("PENDING"))
     }
 
     /// The first capture PayPal reports as refunded (fully or partially) or
     /// reversed. A refund moves the capture out of `COMPLETED`, so without
     /// this check a refunded order would simply read as "not paid".
     pub fn reversed_capture(&self) -> Option<&Capture> {
-        self.purchase_units
-            .iter()
-            .filter_map(|unit| unit.payments.as_ref())
-            .flat_map(|payments| payments.captures.iter())
+        self.all_captures()
             .find(|capture| is_reversed_capture_status(capture.status.as_deref()))
+    }
+
+    /// Whether the order carries any `DECLINED` or `FAILED` capture (claims
+    /// E10, E15).
+    pub fn has_declined_or_failed_capture(&self) -> bool {
+        self.all_captures()
+            .any(|capture| is_declined_or_failed_capture_status(capture.status.as_deref()))
+    }
+
+    pub fn capture_by_id(&self, capture_id: &str) -> Option<&Capture> {
+        self.all_captures().find(|capture| capture.id == capture_id)
+    }
+
+    /// Primary capture id to record as `known_capture_id` after a 2xx capture
+    /// response (§4.6 step 1).
+    pub fn primary_capture_id(&self) -> Option<&str> {
+        self.completed_capture()
+            .or_else(|| self.pending_capture())
+            .or_else(|| self.reversed_capture())
+            .or_else(|| self.all_captures().next())
+            .map(|capture| capture.id.as_str())
+    }
+
+    /// True iff the order carries at least one capture and every capture is
+    /// fully `REFUNDED`, `DECLINED`, or `FAILED` (§4.1, §4.7).
+    pub fn all_captures_final(&self) -> bool {
+        let mut saw_any = false;
+        for capture in self.all_captures() {
+            saw_any = true;
+            if !matches!(
+                capture.status.as_deref(),
+                Some("REFUNDED" | "DECLINED" | "FAILED")
+            ) {
+                return false;
+            }
+        }
+        saw_any
+    }
+
+    /// True iff the order carries at least one capture and every capture is
+    /// fully `REFUNDED` (§4.1, §4.7 fail-safe while E10/E15 are unconfirmed).
+    pub fn all_captures_fully_refunded(&self) -> bool {
+        let mut saw_any = false;
+        for capture in self.all_captures() {
+            saw_any = true;
+            if capture.status.as_deref() != Some("REFUNDED") {
+                return false;
+            }
+        }
+        saw_any
     }
 }
 
 /// Capture statuses that mean the money went back to the buyer.
 pub fn is_reversed_capture_status(status: Option<&str>) -> bool {
     matches!(status, Some("REFUNDED" | "PARTIALLY_REFUNDED" | "REVERSED"))
+}
+
+/// Capture statuses that mean the capture never completed (C5, claims E10/E15).
+pub fn is_declined_or_failed_capture_status(status: Option<&str>) -> bool {
+    matches!(status, Some("DECLINED" | "FAILED"))
 }
 
 /// `GET /v1/customer/disputes?disputed_transaction_id=...` — summary items;
@@ -261,10 +518,38 @@ impl PaypalProcessor {
         return_url: &str,
         cancel_url: &str,
     ) -> Result<Order, PaypalError> {
+        self.create_order_with_instruction(
+            reference,
+            request_id,
+            amount_minor,
+            asset,
+            description,
+            return_url,
+            cancel_url,
+            true,
+        )
+        .await
+    }
+
+    /// Creates an Orders v2 order, optionally sending
+    /// `processing_instruction: ORDER_COMPLETE_ON_PAYMENT_APPROVAL` (C10,
+    /// claim E8). Production uses the pre-gate default until the FV-3 sandbox
+    /// run settles C10; the claim probe harness calls both forms directly.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_order_with_instruction(
+        &self,
+        reference: &str,
+        request_id: &str,
+        amount_minor: i64,
+        asset: &str,
+        description: &str,
+        return_url: &str,
+        cancel_url: &str,
+        include_processing_instruction: bool,
+    ) -> Result<Order, PaypalError> {
         let token = self.access_token().await?;
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "intent": "CAPTURE",
-            "processing_instruction": "ORDER_COMPLETE_ON_PAYMENT_APPROVAL",
             "purchase_units": [{
                 "custom_id": reference,
                 "description": description,
@@ -284,6 +569,10 @@ impl PaypalProcessor {
                 },
             },
         });
+        if include_processing_instruction {
+            body["processing_instruction"] =
+                serde_json::json!("ORDER_COMPLETE_ON_PAYMENT_APPROVAL");
+        }
         let response = self
             .http
             .post(self.endpoint("/v2/checkout/orders"))
@@ -307,24 +596,40 @@ impl PaypalProcessor {
         Self::parse(response).await
     }
 
-    /// Explicit capture of an approved order. Normally redundant (the order
-    /// carries `ORDER_COMPLETE_ON_PAYMENT_APPROVAL`), kept as the fallback
-    /// when a pull observes an order stuck in `APPROVED`.
+    /// Explicit capture of an approved order, called only through the per-row
+    /// capture claim (§4.6, C9).
     pub async fn capture_order(
         &self,
         order_id: &str,
         request_id: &str,
     ) -> Result<Order, PaypalError> {
+        self.capture_order_with_mock_response(order_id, request_id, None)
+            .await
+    }
+
+    /// Captures an order with an optional PayPal sandbox negative-testing
+    /// `PayPal-Mock-Response` header (for E10/E13/E15 sandbox claim probes).
+    pub async fn capture_order_with_mock_response(
+        &self,
+        order_id: &str,
+        request_id: &str,
+        mock_application_code: Option<&str>,
+    ) -> Result<Order, PaypalError> {
         let token = self.access_token().await?;
-        let response = self
+        let mut request = self
             .http
             .post(self.endpoint(&format!("/v2/checkout/orders/{order_id}/capture")))
             .bearer_auth(token)
             .header("PayPal-Request-Id", request_id)
             .header("Prefer", "return=representation")
-            .json(&serde_json::json!({}))
-            .send()
-            .await?;
+            .json(&serde_json::json!({}));
+        if let Some(code) = mock_application_code {
+            request = request.header(
+                "PayPal-Mock-Response",
+                serde_json::json!({"mock_application_codes": code}).to_string(),
+            );
+        }
+        let response = request.send().await?;
         Self::parse(response).await
     }
 
@@ -581,5 +886,98 @@ mod tests {
             assert!(!is_reversed_capture_status(Some(status)), "{status}");
         }
         assert!(!is_reversed_capture_status(None));
+    }
+
+    #[test]
+    fn capture_error_classification_uses_error_names_not_status_class() {
+        use crate::gate::CaptureOutcome;
+        let api = |status: u16, body: serde_json::Value| PaypalError::Api {
+            status,
+            body: body.to_string(),
+        };
+        for issue in [
+            "INSTRUMENT_DECLINED",
+            "ORDER_NOT_APPROVED",
+            "PAYER_ACTION_REQUIRED",
+        ] {
+            assert_eq!(
+                classify_capture_error(&api(
+                    422,
+                    serde_json::json!({
+                        "name": "UNPROCESSABLE_ENTITY",
+                        "details": [{"issue": issue}]
+                    })
+                )),
+                CaptureOutcome::Definitive,
+                "{issue}"
+            );
+        }
+        for issue in [
+            "ORDER_ALREADY_CAPTURED",
+            "PREVIOUS_REQUEST_IN_PROGRESS",
+            "ORDER_COMPLETION_IN_PROGRESS",
+            "TRANSACTION_REFUSED",
+            "SOME_UNKNOWN_PAYPAL_ISSUE",
+        ] {
+            assert_eq!(
+                classify_capture_error(&api(
+                    422,
+                    serde_json::json!({
+                        "name": "UNPROCESSABLE_ENTITY",
+                        "details": [{"issue": issue}]
+                    })
+                )),
+                CaptureOutcome::Ambiguous,
+                "{issue}"
+            );
+        }
+        for status in [401, 403, 429, 500, 503] {
+            assert_eq!(
+                classify_capture_error(&api(
+                    status,
+                    serde_json::json!({
+                        "name": "INSTRUMENT_DECLINED",
+                        "details": [{"issue": "INSTRUMENT_DECLINED"}]
+                    })
+                )),
+                CaptureOutcome::Ambiguous,
+                "status {status} must always stay ambiguous"
+            );
+        }
+        assert_eq!(
+            classify_capture_error(&PaypalError::Shape("bad json".into())),
+            CaptureOutcome::Ambiguous
+        );
+    }
+
+    #[test]
+    fn order_capture_finality_helpers_distinguish_refunded_and_declined() {
+        let with_captures = |statuses: &[&str]| -> Order {
+            let captures: Vec<_> = statuses
+                .iter()
+                .enumerate()
+                .map(|(i, s)| serde_json::json!({"id": format!("CAP{i}"), "status": s}))
+                .collect();
+            serde_json::from_value(serde_json::json!({
+                "id": "ORD1",
+                "status": "COMPLETED",
+                "purchase_units": [{"payments": {"captures": captures}}]
+            }))
+            .unwrap()
+        };
+        assert!(!with_captures(&[]).all_captures_final());
+        assert!(!with_captures(&[]).all_captures_fully_refunded());
+
+        assert!(with_captures(&["REFUNDED"]).all_captures_final());
+        assert!(with_captures(&["REFUNDED"]).all_captures_fully_refunded());
+
+        assert!(with_captures(&["DECLINED", "FAILED"]).all_captures_final());
+        assert!(!with_captures(&["DECLINED", "FAILED"]).all_captures_fully_refunded());
+
+        assert!(!with_captures(&["PARTIALLY_REFUNDED"]).all_captures_final());
+        assert!(!with_captures(&["PARTIALLY_REFUNDED"]).all_captures_fully_refunded());
+
+        assert!(!with_captures(&["REFUNDED", "PENDING"]).all_captures_final());
+        assert!(!with_captures(&["REFUNDED", "COMPLETED"]).all_captures_final());
     }
 }

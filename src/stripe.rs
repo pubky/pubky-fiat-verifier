@@ -1,11 +1,14 @@
-//! Stripe processor plugin (test mode). Three responsibilities, kept honest:
+//! Stripe processor plugin (test mode). Four responsibilities, kept honest:
 //!
 //! 1. `create_checkout_session` — hosted Checkout, idempotently keyed to the
-//!    verification task's attempt and redirect URLs (`idempotency_key`), so
-//!    a retry of the same attempt from the same origin mints no duplicate.
-//! 2. `retrieve_*` — the API pull. Pulled state is the ONLY thing that
+//!    verification task's attempt, mint nonce, return origin, and redirect URLs
+//!    (`idempotency_key`), so a retry of the same attempt from the same origin
+//!    mints no duplicate while saved 5xx errors rotate cleanly (C8, claim E9).
+//! 2. `expire_session` — retires an open Checkout Session before replacement
+//!    so a superseded URL cannot be paid (FV-1 a, C1, claim E1).
+//! 3. `retrieve_*` — the API pull. Pulled state is the ONLY thing that
 //!    advances a correlation; webhooks merely schedule pulls.
-//! 3. `verify_webhook` — constructed-event verification of the
+//! 4. `verify_webhook` — constructed-event verification of the
 //!    `Stripe-Signature` header (HMAC-SHA256 over `{t}.{raw_body}`).
 
 use std::time::Duration;
@@ -25,6 +28,61 @@ pub enum StripeError {
     Shape(String),
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StripeErrorDetails {
+    pub status: Option<u16>,
+    pub err_type: Option<String>,
+    pub code: Option<String>,
+    pub param: Option<String>,
+    pub message: Option<String>,
+}
+
+impl StripeError {
+    /// 4xx API refusal from Stripe (e.g. expire refused on a non-open session,
+    /// claim E1; or idempotency conflict, claim E9).
+    pub fn is_client_error(&self) -> bool {
+        matches!(self, Self::Api { status, .. } if (400..500).contains(status))
+    }
+
+    /// Extracts `(http_status, error.type, error.code, error.param, error.message)`
+    /// from a Stripe API error payload so probes match specific refusals/conflicts
+    /// rather than accepting unrelated 4xx responses such as HTTP 429 rate limits,
+    /// `parameter_unknown`, or `lock_timeout`.
+    pub fn error_details(&self) -> StripeErrorDetails {
+        let Self::Api { status, body } = self else {
+            return StripeErrorDetails::default();
+        };
+        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(body) else {
+            return StripeErrorDetails {
+                status: Some(*status),
+                ..Default::default()
+            };
+        };
+        let err_obj = parsed.get("error");
+        let get_str = |key: &str| {
+            err_obj
+                .and_then(|e| e.get(key))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        };
+        StripeErrorDetails {
+            status: Some(*status),
+            err_type: get_str("type"),
+            code: get_str("code"),
+            param: get_str("param"),
+            message: get_str("message"),
+        }
+    }
+
+    /// 5xx or transport failure on a create call: Stripe saves and replays a
+    /// 500 for the same `Idempotency-Key` for at least 24 h (claim E9), so the
+    /// caller rotates the per-row mint nonce before retrying (C8). A 4xx
+    /// (including a 409 concurrent conflict) does not rotate the nonce.
+    pub fn is_transient_create_error(&self) -> bool {
+        matches!(self, Self::Http(_)) || matches!(self, Self::Api { status, .. } if *status >= 500)
+    }
+}
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum WebhookError {
     #[error("webhook signature header is malformed")]
@@ -36,10 +94,13 @@ pub enum WebhookError {
 }
 
 /// The Checkout Session fields the verifier consumes
-/// (<https://docs.stripe.com/api/checkout/sessions/object>).
+/// (<https://docs.stripe.com/api/checkout/sessions/object>, claims E1, E2, E4).
 #[derive(Clone, Debug, Deserialize)]
 pub struct CheckoutSession {
     pub id: String,
+    /// `open` | `complete` | `expired` (claim E2).
+    #[serde(default)]
+    pub status: Option<String>,
     /// Hosted checkout URL; present while the session is open.
     pub url: Option<String>,
     /// `paid` | `unpaid` | `no_payment_required`. THE payment fact —
@@ -49,6 +110,9 @@ pub struct CheckoutSession {
     pub currency: Option<String>,
     pub expires_at: Option<i64>,
     pub payment_intent: Option<String>,
+    /// Dynamic methods offered on the created session (claim E4).
+    #[serde(default)]
+    pub payment_method_types: Vec<String>,
 }
 
 /// The Charge fields the verifier consumes
@@ -80,13 +144,40 @@ impl Charge {
 }
 
 /// A PaymentIntent retrieved with `expand[]=latest_charge`
-/// (<https://docs.stripe.com/api/payment_intents/object>). The Checkout
-/// Session's `payment_status` stays `paid` after a refund or a dispute, so
-/// the latest charge is where a reversal becomes visible.
+/// (<https://docs.stripe.com/api/payment_intents/object>, claim E12). The
+/// Checkout Session's `payment_status` stays `paid` after a refund or a
+/// dispute, so the latest charge is where a reversal becomes visible; for a
+/// `complete` unpaid session, `status` and `last_payment_error` distinguish a
+/// failed delayed payment from one still processing.
 #[derive(Clone, Debug, Deserialize)]
 pub struct PaymentIntent {
     pub id: String,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub last_payment_error: Option<serde_json::Value>,
     pub latest_charge: Option<Charge>,
+}
+
+impl PaymentIntent {
+    /// Whether this PaymentIntent shows a failed delayed/async payment attempt
+    /// (design §4.1, C2, claim E12): `canceled`, or `requires_payment_method`
+    /// with `last_payment_error` set or a failed latest charge.
+    /// `requires_payment_method` alone is also the initial state, so it never
+    /// closes a session by itself.
+    pub fn is_failed_async_payment(&self) -> bool {
+        match self.status.as_deref() {
+            Some("canceled") => true,
+            Some("requires_payment_method") => {
+                self.last_payment_error.is_some()
+                    || self
+                        .latest_charge
+                        .as_ref()
+                        .is_some_and(|charge| charge.status.as_deref() == Some("failed"))
+            }
+            _ => false,
+        }
+    }
 }
 
 pub struct StripeProcessor {
@@ -162,6 +253,18 @@ impl StripeProcessor {
         Self::parse(response).await
     }
 
+    /// Expires an `open` Checkout Session before minting a replacement
+    /// (<https://docs.stripe.com/api/checkout/sessions/expire>, claim E1).
+    pub async fn expire_session(&self, session_id: &str) -> Result<CheckoutSession, StripeError> {
+        let response = self
+            .http
+            .post(self.endpoint(&format!("/v1/checkout/sessions/{session_id}/expire")))
+            .bearer_auth(&self.secret_key)
+            .send()
+            .await?;
+        Self::parse(response).await
+    }
+
     pub async fn retrieve_payment_intent(
         &self,
         payment_intent_id: &str,
@@ -170,6 +273,21 @@ impl StripeProcessor {
             .http
             .get(self.endpoint(&format!("/v1/payment_intents/{payment_intent_id}")))
             .query(&[("expand[]", "latest_charge")])
+            .bearer_auth(&self.secret_key)
+            .send()
+            .await?;
+        Self::parse(response).await
+    }
+
+    /// Attempts to cancel a PaymentIntent (used by FV-3 claim probe E2 to
+    /// verify Checkout-created PaymentIntents refuse merchant cancellation).
+    pub async fn cancel_payment_intent(
+        &self,
+        payment_intent_id: &str,
+    ) -> Result<PaymentIntent, StripeError> {
+        let response = self
+            .http
+            .post(self.endpoint(&format!("/v1/payment_intents/{payment_intent_id}/cancel")))
             .bearer_auth(&self.secret_key)
             .send()
             .await?;
@@ -255,25 +373,29 @@ impl StripeProcessor {
 }
 
 /// Stable idempotency key (Stripe) and request id (PayPal) for a
-/// verification task's Nth checkout session minted with these redirect
-/// URLs. The redirect URLs are the only create parameters the correlation
-/// row does not fix, and Stripe refuses a reused key whose parameters
-/// differ. A retry from another return origin therefore gets its own key:
-/// Stripe never sees changed parameters under one key, and PayPal never
-/// replays an order built for another origin.
+/// verification task's Nth checkout session minted with these parameters
+/// (C8, claim E9). Covers the return origin (empty when none), the per-row
+/// `mint_nonce` (bumped after a 5xx or transport failure on create so Stripe
+/// does not replay a saved 500 for 24 h), and the redirect URLs.
 pub fn idempotency_key(
     creator: &str,
     bundle_id: &str,
     attempt: i32,
+    mint_nonce: i32,
+    return_origin: Option<&str>,
     success_url: &str,
     cancel_url: &str,
 ) -> String {
     use sha2::Digest;
+    let attempt_str = attempt.to_string();
+    let nonce_str = mint_nonce.to_string();
     let mut hasher = Sha256::new();
     for (index, field) in [
         creator,
         bundle_id,
-        &attempt.to_string(),
+        &attempt_str,
+        &nonce_str,
+        return_origin.unwrap_or(""),
         success_url,
         cancel_url,
     ]
@@ -285,7 +407,7 @@ pub fn idempotency_key(
         }
         hasher.update(field.as_bytes());
     }
-    format!("fiatv2-{}", hex::encode(hasher.finalize()))
+    format!("fiatv3-{}", hex::encode(hasher.finalize()))
 }
 
 /// `client_reference_id` for the session: `creator_bundleid` (both are
@@ -439,18 +561,66 @@ mod tests {
     }
 
     #[test]
-    fn idempotency_key_is_stable_per_attempt_and_redirect_urls() {
+    fn idempotency_key_is_stable_per_attempt_nonce_origin_and_redirect_urls() {
         let success = "https://a.test/marketplace?checkout=return";
         let cancel = "https://a.test/marketplace?checkout=cancel";
-        let a = idempotency_key("pubkyabc", "BUNDLE", 1, success, cancel);
-        assert!(a.starts_with("fiatv2-"));
-        assert_eq!(a, idempotency_key("pubkyabc", "BUNDLE", 1, success, cancel));
-        for other in [
-            idempotency_key("pubkyabc", "BUNDLE", 2, success, cancel),
+        let a = idempotency_key(
+            "pubkyabc",
+            "BUNDLE",
+            1,
+            0,
+            Some("https://a.test"),
+            success,
+            cancel,
+        );
+        assert!(a.starts_with("fiatv3-"));
+        assert_eq!(
+            a,
             idempotency_key(
                 "pubkyabc",
                 "BUNDLE",
                 1,
+                0,
+                Some("https://a.test"),
+                success,
+                cancel
+            )
+        );
+        for other in [
+            idempotency_key(
+                "pubkyabc",
+                "BUNDLE",
+                2,
+                0,
+                Some("https://a.test"),
+                success,
+                cancel,
+            ),
+            idempotency_key(
+                "pubkyabc",
+                "BUNDLE",
+                1,
+                1,
+                Some("https://a.test"),
+                success,
+                cancel,
+            ),
+            idempotency_key("pubkyabc", "BUNDLE", 1, 0, None, success, cancel),
+            idempotency_key(
+                "pubkyabc",
+                "BUNDLE",
+                1,
+                0,
+                Some("https://b.test"),
+                success,
+                cancel,
+            ),
+            idempotency_key(
+                "pubkyabc",
+                "BUNDLE",
+                1,
+                0,
+                Some("https://a.test"),
                 "https://b.test/marketplace?checkout=return",
                 cancel,
             ),
@@ -458,13 +628,88 @@ mod tests {
                 "pubkyabc",
                 "BUNDLE",
                 1,
+                0,
+                Some("https://a.test"),
                 success,
                 "https://b.test/marketplace?checkout=cancel",
             ),
-            idempotency_key("pubkyabd", "BUNDLE", 1, success, cancel),
-            idempotency_key("pubkyabc", "BUNDLF", 1, success, cancel),
+            idempotency_key(
+                "pubkyabd",
+                "BUNDLE",
+                1,
+                0,
+                Some("https://a.test"),
+                success,
+                cancel,
+            ),
+            idempotency_key(
+                "pubkyabc",
+                "BUNDLF",
+                1,
+                0,
+                Some("https://a.test"),
+                success,
+                cancel,
+            ),
         ] {
             assert_ne!(a, other);
         }
+    }
+
+    #[test]
+    fn failed_async_payment_signal_requires_canceled_or_recorded_failure() {
+        let intent =
+            |value: serde_json::Value| -> PaymentIntent { serde_json::from_value(value).unwrap() };
+        assert!(intent(serde_json::json!({
+            "id": "pi_1",
+            "status": "canceled",
+            "latest_charge": null
+        }))
+        .is_failed_async_payment());
+        assert!(!intent(serde_json::json!({
+            "id": "pi_1",
+            "status": "processing",
+            "latest_charge": null
+        }))
+        .is_failed_async_payment());
+        assert!(!intent(serde_json::json!({
+            "id": "pi_1",
+            "status": "requires_payment_method",
+            "latest_charge": null
+        }))
+        .is_failed_async_payment());
+        assert!(intent(serde_json::json!({
+            "id": "pi_1",
+            "status": "requires_payment_method",
+            "last_payment_error": {"code": "payment_intent_authentication_failure"},
+            "latest_charge": null
+        }))
+        .is_failed_async_payment());
+        assert!(intent(serde_json::json!({
+            "id": "pi_1",
+            "status": "requires_payment_method",
+            "latest_charge": {
+                "id": "ch_1",
+                "status": "failed",
+                "refunded": false,
+                "amount_refunded": 0,
+                "disputed": false,
+                "payment_intent": "pi_1"
+            }
+        }))
+        .is_failed_async_payment());
+        assert!(!intent(serde_json::json!({
+            "id": "pi_1",
+            "status": "requires_payment_method",
+            "latest_charge": {
+                "id": "ch_1",
+                "status": "pending",
+                "refunded": false,
+                "amount_refunded": 0,
+                "disputed": false,
+                "payment_intent": "pi_1"
+            }
+        }))
+        .is_failed_async_payment());
     }
 }
