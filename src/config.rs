@@ -232,8 +232,7 @@ impl Config {
             ));
         }
 
-        let settlement_delay =
-            Duration::from_secs(parse_u64("FIAT_SETTLEMENT_DELAY_SECONDS", 300)?);
+        let settlement_delay = settlement_delay(parse_u64("FIAT_SETTLEMENT_DELAY_SECONDS", 300)?)?;
         let synthesized_confirmations =
             u32::try_from(parse_u64("FIAT_SYNTHESIZED_CONFIRMATIONS", 1)?).map_err(|_| {
                 ConfigError::Invalid("FIAT_SYNTHESIZED_CONFIRMATIONS", "too large".into())
@@ -532,6 +531,19 @@ fn is_non_live_paypal_api_base(api_base: &Url) -> bool {
         })
 }
 
+/// Maximum accepted settlement delay (10 years, matching `FIAT_REVERSAL_WATCH_DAYS`).
+const MAX_SETTLEMENT_DELAY_SECONDS: u64 = 3650 * 86_400;
+
+fn settlement_delay(seconds: u64) -> Result<Duration, ConfigError> {
+    if seconds > MAX_SETTLEMENT_DELAY_SECONDS {
+        return Err(ConfigError::Invalid(
+            "FIAT_SETTLEMENT_DELAY_SECONDS",
+            format!("must be at most {MAX_SETTLEMENT_DELAY_SECONDS}"),
+        ));
+    }
+    Ok(Duration::from_secs(seconds))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -720,5 +732,17 @@ mod tests {
         assert!(reversal_recheck_interval(1, day, u64::MAX).is_err());
         assert!(reversal_recheck_interval(43_200, 180 * day, 0).is_err());
         assert!(reversal_recheck_interval(u64::MAX, 180 * day, poll).is_err());
+    }
+
+    #[test]
+    fn settlement_delay_rejects_overflow_values() {
+        assert_eq!(settlement_delay(0).unwrap(), Duration::ZERO);
+        assert_eq!(settlement_delay(300).unwrap(), Duration::from_secs(300));
+        assert_eq!(
+            settlement_delay(MAX_SETTLEMENT_DELAY_SECONDS).unwrap(),
+            Duration::from_secs(MAX_SETTLEMENT_DELAY_SECONDS)
+        );
+        assert!(settlement_delay(MAX_SETTLEMENT_DELAY_SECONDS + 1).is_err());
+        assert!(settlement_delay(u64::MAX).is_err());
     }
 }

@@ -356,6 +356,15 @@ async fn step_4_paid_promotions(
     };
     for corr in paid {
         let Some(kind) = bound_processor(&corr) else {
+            tracing::error!(
+                creator = %corr.creator,
+                bundle_id = %corr.bundle_id,
+                processor = corr.processor.as_deref().unwrap_or("<missing>"),
+                "paid correlation has unrecognized or missing processor; rotating poll cursor"
+            );
+            let _ = store
+                .mark_paid_polled(&corr.creator, &corr.bundle_id, clock.now())
+                .await;
             continue;
         };
         let Some(target_sid) = corr
@@ -363,10 +372,40 @@ async fn step_4_paid_promotions(
             .as_deref()
             .or(corr.session_id.as_deref())
         else {
+            tracing::error!(
+                creator = %corr.creator,
+                bundle_id = %corr.bundle_id,
+                "paid correlation missing session_id; rotating poll cursor"
+            );
+            let _ = store
+                .mark_paid_polled(&corr.creator, &corr.bundle_id, clock.now())
+                .await;
             continue;
         };
-        let Ok(Some((_, session))) = store.find_session(kind.as_str(), target_sid).await else {
-            continue;
+        let session = match store.find_session(kind.as_str(), target_sid).await {
+            Ok(Some((_, session))) => session,
+            Ok(None) => {
+                tracing::error!(
+                    creator = %corr.creator,
+                    bundle_id = %corr.bundle_id,
+                    processor = kind.as_str(),
+                    session_id = target_sid,
+                    "paid correlation references missing checkout_sessions row; rotating poll cursor"
+                );
+                let _ = store
+                    .mark_paid_polled(&corr.creator, &corr.bundle_id, clock.now())
+                    .await;
+                continue;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    creator = %corr.creator,
+                    bundle_id = %corr.bundle_id,
+                    "poll worker failed to load session for paid correlation"
+                );
+                continue;
+            }
         };
         let obs =
             pull_and_apply_session_observed(store, processors, ctx, &corr, &session, clock).await;
@@ -386,7 +425,9 @@ async fn step_4_paid_promotions(
                             // Require the pull itself to have started at or after
                             // the settlement deadline so a capture read before the
                             // deadline cannot confirm a payment refunded mid-pull.
-                            if obs.started_at >= paid_at + settlement_delay {
+                            if crate::state::settlement_deadline(paid_at, settlement_delay)
+                                .is_some_and(|deadline| obs.started_at >= deadline)
+                            {
                                 match store
                                     .mark_confirmed(
                                         &refreshed.creator,
@@ -487,7 +528,31 @@ async fn step_5_watch_confirmed(
         );
     }
     for corr in due {
+        let missing_session_backoff = |now: OffsetDateTime| {
+            let next_failures = corr.reversal_failures.saturating_add(1);
+            let backoff = reversal_failure_backoff(
+                next_failures,
+                reversal_watch.failure_backoff_base,
+                reversal_watch.failure_backoff_max,
+            );
+            checked_add_duration(now, backoff).unwrap_or(now)
+        };
         let Some(kind) = bound_processor(&corr) else {
+            let now = clock.now();
+            tracing::error!(
+                creator = %corr.creator,
+                bundle_id = %corr.bundle_id,
+                processor = corr.processor.as_deref().unwrap_or("<missing>"),
+                "confirmed correlation has unrecognized or missing processor; backing off reversal watch"
+            );
+            let _ = store
+                .mark_reversal_check_failed(
+                    &corr.creator,
+                    &corr.bundle_id,
+                    now,
+                    missing_session_backoff(now),
+                )
+                .await;
             continue;
         };
         let Some(target_sid) = corr
@@ -495,10 +560,52 @@ async fn step_5_watch_confirmed(
             .as_deref()
             .or(corr.session_id.as_deref())
         else {
+            let now = clock.now();
+            tracing::error!(
+                creator = %corr.creator,
+                bundle_id = %corr.bundle_id,
+                "confirmed correlation missing session_id; backing off reversal watch"
+            );
+            let _ = store
+                .mark_reversal_check_failed(
+                    &corr.creator,
+                    &corr.bundle_id,
+                    now,
+                    missing_session_backoff(now),
+                )
+                .await;
             continue;
         };
-        let Ok(Some((_, session))) = store.find_session(kind.as_str(), target_sid).await else {
-            continue;
+        let session = match store.find_session(kind.as_str(), target_sid).await {
+            Ok(Some((_, session))) => session,
+            Ok(None) => {
+                let now = clock.now();
+                tracing::error!(
+                    creator = %corr.creator,
+                    bundle_id = %corr.bundle_id,
+                    processor = kind.as_str(),
+                    session_id = target_sid,
+                    "confirmed correlation references missing checkout_sessions row; backing off reversal watch"
+                );
+                let _ = store
+                    .mark_reversal_check_failed(
+                        &corr.creator,
+                        &corr.bundle_id,
+                        now,
+                        missing_session_backoff(now),
+                    )
+                    .await;
+                continue;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    creator = %corr.creator,
+                    bundle_id = %corr.bundle_id,
+                    "poll worker failed to load session for confirmed reversal watch"
+                );
+                continue;
+            }
         };
         let obs =
             pull_and_apply_session_observed(store, processors, ctx, &corr, &session, clock).await;

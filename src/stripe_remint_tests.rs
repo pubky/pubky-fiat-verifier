@@ -1037,3 +1037,173 @@ async fn stripe_webhook_adopt_db_error_returns_503_and_releases_dedupe() {
     assert!(body.get("duplicate").is_none());
     assert_eq!(harness.state(BUNDLE).await, CorrelationState::Paid);
 }
+
+#[tokio::test]
+async fn stripe_retire_fails_safe_on_expired_or_complete_with_paid_missing_or_unknown_payment_status(
+) {
+    // Case 1: Direct `expire_session` returns status=expired with payment_status=paid
+    // -> must NOT close or mint; must pull & apply Paid, clear retiring_at, answer 409.
+    {
+        let harness = harness().await;
+        assert_eq!(harness.invoice("usd", BUNDLE).await.status().as_u16(), 204);
+        harness.stripe_mock.set_payment_status("cs_test_1", "paid");
+        // Keep mock session status="open" so POST /expire returns 200 with status="expired" + payment_status="paid".
+        harness.stripe_mock.set_session_status("cs_test_1", "open");
+        harness.clock.advance(Duration::from_secs(86_500));
+
+        let resp = harness.checkout(BUNDLE, None).await;
+        assert_eq!(
+            resp.status().as_u16(),
+            409,
+            "expired+paid from expire_session must refuse replacement with 409"
+        );
+        assert_eq!(harness.stripe_mock.creates.lock().unwrap().len(), 1);
+        assert_eq!(harness.state(BUNDLE).await, CorrelationState::Paid);
+        let (_, sess) = harness
+            .store
+            .find_session("stripe", "cs_test_1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sess.status, SessionStatus::Paid);
+        assert!(sess.retiring_at.is_none());
+    }
+
+    // Case 2: 4xx expire refusal -> retrieve_session returns status=expired with payment_status=paid
+    // -> must NOT close or mint; must pull & apply Paid and answer 409.
+    {
+        let harness = harness().await;
+        assert_eq!(harness.invoice("usd", BUNDLE).await.status().as_u16(), 204);
+        harness.stripe_mock.set_payment_status("cs_test_1", "paid");
+        harness
+            .stripe_mock
+            .set_session_status("cs_test_1", "expired");
+        harness.clock.advance(Duration::from_secs(86_500));
+
+        let resp = harness.checkout(BUNDLE, None).await;
+        assert_eq!(
+            resp.status().as_u16(),
+            409,
+            "expired+paid from retrieve_session fallback must refuse replacement with 409"
+        );
+        assert_eq!(harness.stripe_mock.creates.lock().unwrap().len(), 1);
+        assert_eq!(harness.state(BUNDLE).await, CorrelationState::Paid);
+    }
+
+    // Case 3: Direct expire_session returns status=expired with MISSING payment_status
+    // -> fail closed 503, keep Open + retiring_at set, mint nothing.
+    {
+        let harness = harness().await;
+        assert_eq!(harness.invoice("usd", BUNDLE).await.status().as_u16(), 204);
+        harness
+            .stripe_mock
+            .sessions
+            .lock()
+            .unwrap()
+            .get_mut("cs_test_1")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("payment_status");
+        harness.clock.advance(Duration::from_secs(86_500));
+
+        let resp = harness.checkout(BUNDLE, None).await;
+        assert_eq!(
+            resp.status().as_u16(),
+            503,
+            "expired session with missing payment_status must fail closed 503"
+        );
+        assert_eq!(harness.stripe_mock.creates.lock().unwrap().len(), 1);
+        let (_, sess) = harness
+            .store
+            .find_session("stripe", "cs_test_1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sess.status, SessionStatus::Open);
+        assert!(sess.retiring_at.is_some());
+    }
+
+    // Case 4: 4xx expire refusal -> retrieve_session returns status=expired with unknown payment_status
+    // -> fail closed 503, keep Open + retiring_at set, mint nothing.
+    {
+        let harness = harness().await;
+        assert_eq!(harness.invoice("usd", BUNDLE).await.status().as_u16(), 204);
+        {
+            let mut sessions = harness.stripe_mock.sessions.lock().unwrap();
+            let s = sessions.get_mut("cs_test_1").unwrap();
+            s["status"] = json!("expired");
+            s["payment_status"] = json!("settled_later");
+        }
+        harness.clock.advance(Duration::from_secs(86_500));
+
+        let resp = harness.checkout(BUNDLE, None).await;
+        assert_eq!(
+            resp.status().as_u16(),
+            503,
+            "expired session with unrecognized payment_status must fail closed 503"
+        );
+        assert_eq!(harness.stripe_mock.creates.lock().unwrap().len(), 1);
+        let (_, sess) = harness
+            .store
+            .find_session("stripe", "cs_test_1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sess.status, SessionStatus::Open);
+        assert!(sess.retiring_at.is_some());
+    }
+
+    // Case 5: status=complete with unrecognized payment_status -> fail closed 503, mint nothing.
+    {
+        let harness = harness().await;
+        assert_eq!(harness.invoice("usd", BUNDLE).await.status().as_u16(), 204);
+        {
+            let mut sessions = harness.stripe_mock.sessions.lock().unwrap();
+            let s = sessions.get_mut("cs_test_1").unwrap();
+            s["status"] = json!("complete");
+            s["payment_status"] = json!("settled_later");
+        }
+        harness.clock.advance(Duration::from_secs(86_500));
+
+        let resp = harness.checkout(BUNDLE, None).await;
+        assert_eq!(
+            resp.status().as_u16(),
+            503,
+            "complete session with unrecognized payment_status must fail closed 503"
+        );
+        assert_eq!(harness.stripe_mock.creates.lock().unwrap().len(), 1);
+        let (_, sess) = harness
+            .store
+            .find_session("stripe", "cs_test_1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sess.status, SessionStatus::Open);
+        assert!(sess.retiring_at.is_some());
+    }
+
+    // Case 6 (control): expired + explicitly "no_payment_required" closes and mints cleanly.
+    {
+        let harness = harness().await;
+        assert_eq!(harness.invoice("usd", BUNDLE).await.status().as_u16(), 204);
+        {
+            let mut sessions = harness.stripe_mock.sessions.lock().unwrap();
+            let s = sessions.get_mut("cs_test_1").unwrap();
+            s["status"] = json!("expired");
+            s["payment_status"] = json!("no_payment_required");
+        }
+        harness.clock.advance(Duration::from_secs(86_500));
+
+        let resp = harness.checkout(BUNDLE, None).await;
+        assert_eq!(resp.status().as_u16(), 200);
+        assert_eq!(harness.stripe_mock.creates.lock().unwrap().len(), 2);
+        let (_, sess) = harness
+            .store
+            .find_session("stripe", "cs_test_1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sess.status, SessionStatus::Closed);
+    }
+}

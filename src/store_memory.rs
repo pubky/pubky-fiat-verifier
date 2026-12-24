@@ -23,6 +23,8 @@ use crate::store::{
 pub struct RowMeta {
     pub created_at: Option<OffsetDateTime>,
     pub last_polled_at: Option<OffsetDateTime>,
+    pub unpaid_verified_at: Option<OffsetDateTime>,
+    pub aged_alerted_at: Option<OffsetDateTime>,
     pub confirmed_at: Option<OffsetDateTime>,
     pub reversed_at: Option<OffsetDateTime>,
     pub reversed_after_confirm: bool,
@@ -30,6 +32,15 @@ pub struct RowMeta {
     pub reversal_failed_at: Option<OffsetDateTime>,
     pub reversal_retry_after: Option<OffsetDateTime>,
     pub legacy_repair_warned_at: Option<OffsetDateTime>,
+}
+
+fn is_unrepaired_legacy_non_created_session(row: &Correlation, sess: &SessionRecord) -> bool {
+    matches!(
+        row.state,
+        CorrelationState::Paid | CorrelationState::Confirmed | CorrelationState::Reversed
+    ) && row.paid_session_id.is_none()
+        && row.processor.as_deref().unwrap_or("stripe") == sess.processor
+        && row.session_id.as_deref() == Some(sess.session_id.as_str())
 }
 
 /// Signals `reached` once the next `record_session` has been applied, then
@@ -192,6 +203,26 @@ impl MemoryStore {
         row.return_origin = return_origin.map(str::to_owned);
     }
 
+    /// Test helper: writes an unadoptable legacy session (`session_id` set,
+    /// `checkout_url = None`, `checkout_expires_at = None`, no ledger row).
+    pub fn set_unadoptable_legacy_session(
+        &self,
+        creator: &str,
+        bundle_id: &str,
+        processor: Option<&str>,
+        session_id: &str,
+    ) {
+        let mut rows = self.rows.lock().unwrap();
+        let row = rows
+            .get_mut(&(creator.to_owned(), bundle_id.to_owned()))
+            .expect("row must exist");
+        row.processor = processor.map(str::to_owned);
+        row.session_id = Some(session_id.to_owned());
+        row.checkout_url = None;
+        row.checkout_expires_at = None;
+        row.session_attempt = 1;
+    }
+
     /// Test helper: simulates a stale cached `correlations.session_id` pointing
     /// to a different session while `paid_session_id` points to the real payer.
     pub fn set_cached_session_id(&self, creator: &str, bundle_id: &str, session_id: &str) {
@@ -252,6 +283,25 @@ impl MemoryStore {
             row.created_at = created_at;
         }
         self.meta.lock().unwrap().entry(key).or_default().created_at = Some(created_at);
+    }
+
+    /// Test helper: seeds PR #5 correlation-level metadata (`last_polled_at`,
+    /// `unpaid_verified_at`, `aged_alerted_at`) before `adopt_current_session`.
+    pub fn set_pr5_legacy_meta(
+        &self,
+        creator: &str,
+        bundle_id: &str,
+        last_polled_at: Option<OffsetDateTime>,
+        unpaid_verified_at: Option<OffsetDateTime>,
+        aged_alerted_at: Option<OffsetDateTime>,
+    ) {
+        let key = (creator.to_owned(), bundle_id.to_owned());
+        let _rows = self.rows.lock().unwrap();
+        let mut meta = self.meta.lock().unwrap();
+        let entry = meta.entry(key).or_default();
+        entry.last_polled_at = last_polled_at;
+        entry.unpaid_verified_at = unpaid_verified_at;
+        entry.aged_alerted_at = aged_alerted_at;
     }
 
     /// Test helper: overrides `minted_at` on an existing session row.
@@ -592,7 +642,7 @@ impl CorrelationStore for MemoryStore {
         &self,
         creator: &str,
         bundle_id: &str,
-        now: OffsetDateTime,
+        _now: OffsetDateTime,
     ) -> Result<(), StoreError> {
         if self
             .fail_next_adopt
@@ -602,9 +652,12 @@ impl CorrelationStore for MemoryStore {
                 "injected adopt_current_session error".to_owned(),
             ));
         }
+        let key = (creator.to_owned(), bundle_id.to_owned());
         let mut rows = self.rows.lock().unwrap();
+        let meta = self.meta.lock().unwrap();
         let mut sessions = self.sessions.lock().unwrap();
-        if let Some(row) = rows.get_mut(&(creator.to_owned(), bundle_id.to_owned())) {
+        let mut alerted = self.aged_alerted.lock().unwrap();
+        if let Some(row) = rows.get_mut(&key) {
             if let (Some(sid), Some(url), Some(exp)) = (
                 row.session_id.clone(),
                 row.checkout_url.clone(),
@@ -617,22 +670,41 @@ impl CorrelationStore for MemoryStore {
                         "stripe".to_owned()
                     }
                 };
+                let row_meta = meta.get(&key).copied().unwrap_or_default();
+                let grace_end =
+                    OffsetDateTime::from_unix_timestamp(exp.saturating_add(86_400)).ok();
+                let verified_unpaid = row.state == CorrelationState::Created
+                    && matches!(
+                        (row_meta.unpaid_verified_at, grace_end),
+                        (Some(v), Some(g)) if v >= g
+                    );
+                let (status, closed_at) = if verified_unpaid {
+                    (SessionStatus::Closed, row_meta.unpaid_verified_at)
+                } else {
+                    (SessionStatus::Open, None)
+                };
+                let last_polled_at = if row.state == CorrelationState::Created {
+                    row_meta.last_polled_at
+                } else {
+                    None
+                };
+                let inserted = !sessions.contains_key(&(proc.clone(), sid.clone()));
                 sessions
                     .entry((proc.clone(), sid.clone()))
                     .or_insert_with(|| SessionRecord {
-                        processor: proc,
-                        session_id: sid,
+                        processor: proc.clone(),
+                        session_id: sid.clone(),
                         creator: row.creator.clone(),
                         bundle_id: row.bundle_id.clone(),
                         attempt: row.session_attempt,
                         return_origin: row.return_origin.clone(),
                         checkout_url: url,
                         expires_at: exp,
-                        status: SessionStatus::Open,
+                        status,
                         payment_reference: None,
                         amount_matched: false,
                         paid_at: None,
-                        closed_at: None,
+                        closed_at,
                         superseded_at: None,
                         retiring_at: None,
                         approved_seen_at: None,
@@ -645,10 +717,13 @@ impl CorrelationStore for MemoryStore {
                         captures_final_at: None,
                         captures_refunded_at: None,
                         rechecked_at: None,
-                        last_polled_at: None,
+                        last_polled_at,
                         reversal_checked_at: None,
-                        minted_at: now,
+                        minted_at: row.created_at,
                     });
+                if inserted && row_meta.aged_alerted_at.is_some() {
+                    alerted.insert((proc, sid));
+                }
             }
         }
         Ok(())
@@ -663,10 +738,12 @@ impl CorrelationStore for MemoryStore {
         let mut out: Vec<_> = rows
             .values()
             .filter(|r| {
-                r.session_id.as_ref().is_some_and(|s| {
-                    let p = r.processor.as_deref().unwrap_or("stripe").to_owned();
-                    !sessions.contains_key(&(p, s.clone()))
-                })
+                r.checkout_url.is_some()
+                    && r.checkout_expires_at.is_some()
+                    && r.session_id.as_ref().is_some_and(|s| {
+                        let p = r.processor.as_deref().unwrap_or("stripe").to_owned();
+                        !sessions.contains_key(&(p, s.clone()))
+                    })
             })
             .map(|r| (r.creator.clone(), r.bundle_id.clone()))
             .collect();
@@ -681,8 +758,8 @@ impl CorrelationStore for MemoryStore {
         limit: i64,
     ) -> Result<Vec<Correlation>, StoreError> {
         let rows = self.rows.lock().unwrap();
-        let sessions = self.sessions.lock().unwrap();
         let meta = self.meta.lock().unwrap();
+        let sessions = self.sessions.lock().unwrap();
         let mut out: Vec<_> = rows
             .values()
             .filter(|r| {
@@ -1476,6 +1553,9 @@ impl CorrelationStore for MemoryStore {
             })
             .filter_map(|s| {
                 let row = rows.get(&(s.creator.clone(), s.bundle_id.clone()))?;
+                if is_unrepaired_legacy_non_created_session(row, s) {
+                    return None;
+                }
                 Some((Self::hydrate_row(row, &sessions), s.clone()))
             })
             .collect();
@@ -1510,6 +1590,9 @@ impl CorrelationStore for MemoryStore {
             })
             .filter_map(|s| {
                 let row = rows.get(&(s.creator.clone(), s.bundle_id.clone()))?;
+                if is_unrepaired_legacy_non_created_session(row, s) {
+                    return None;
+                }
                 Some((Self::hydrate_row(row, &sessions), s.clone()))
             })
             .collect();

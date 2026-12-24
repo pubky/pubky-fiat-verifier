@@ -70,9 +70,12 @@ CREATE INDEX IF NOT EXISTS correlations_payment_intent_idx
     ON correlations (payment_intent) WHERE payment_intent IS NOT NULL;
 CREATE INDEX IF NOT EXISTS correlations_open_idx
     ON correlations (state) WHERE state IN ('created', 'paid');
-CREATE INDEX IF NOT EXISTS correlations_open_paid_fair_idx
+CREATE INDEX IF NOT EXISTS correlations_open_paid_fair_v2_idx
     ON correlations (amount_matched DESC, (COALESCE(last_polled_at, created_at)) ASC, paid_at ASC NULLS LAST, created_at ASC, creator ASC, bundle_id ASC)
     WHERE state = 'paid' AND session_id IS NOT NULL;
+DROP INDEX IF EXISTS correlations_open_paid_fair_idx;
+DROP INDEX IF EXISTS correlations_open_created_fair_idx;
+DROP INDEX IF EXISTS correlations_aged_alert_idx;
 CREATE INDEX IF NOT EXISTS correlations_reversal_watch_idx
     ON correlations (reversal_checked_at NULLS FIRST, confirmed_at) WHERE state = 'confirmed';
 CREATE INDEX IF NOT EXISTS correlations_reversal_regular_idx
@@ -149,10 +152,30 @@ CREATE TABLE IF NOT EXISTS operator_audit (
 ALTER TABLE operator_audit ADD COLUMN IF NOT EXISTS logged_at TIMESTAMPTZ;
 UPDATE correlations SET processor = 'stripe'
 WHERE processor IS NULL AND session_id IS NOT NULL;
-INSERT INTO checkout_sessions (processor, session_id, creator, bundle_id, attempt,
-        return_origin, checkout_url, expires_at, status)
+INSERT INTO checkout_sessions (
+    processor, session_id, creator, bundle_id, attempt,
+    return_origin, checkout_url, expires_at,
+    status, closed_at, last_polled_at, aged_alerted_at, minted_at
+)
 SELECT processor, session_id, creator, bundle_id, session_attempt,
-       return_origin, checkout_url, checkout_expires_at, 'open'
+       return_origin, checkout_url, checkout_expires_at,
+       CASE
+           WHEN state = 'created'
+                AND unpaid_verified_at IS NOT NULL
+                AND unpaid_verified_at >= to_timestamp(checkout_expires_at::double precision + 86400.0)
+           THEN 'closed'
+           ELSE 'open'
+       END,
+       CASE
+           WHEN state = 'created'
+                AND unpaid_verified_at IS NOT NULL
+                AND unpaid_verified_at >= to_timestamp(checkout_expires_at::double precision + 86400.0)
+           THEN unpaid_verified_at
+           ELSE NULL
+       END,
+       CASE WHEN state = 'created' THEN last_polled_at ELSE NULL END,
+       aged_alerted_at,
+       created_at
 FROM correlations
 WHERE session_id IS NOT NULL
   AND checkout_url IS NOT NULL
@@ -656,12 +679,13 @@ impl CorrelationStore for PostgresStore {
         &self,
         creator: &str,
         bundle_id: &str,
-        now: OffsetDateTime,
+        _now: OffsetDateTime,
     ) -> Result<(), StoreError> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         let locked = sqlx::query(
-            "SELECT processor, session_id, session_attempt, return_origin, \
-                    checkout_url, checkout_expires_at \
+            "SELECT state, processor, session_id, session_attempt, return_origin, \
+                    checkout_url, checkout_expires_at, created_at, last_polled_at, \
+                    unpaid_verified_at, aged_alerted_at \
              FROM correlations WHERE creator = $1 AND bundle_id = $2 FOR UPDATE",
         )
         .bind(creator)
@@ -670,6 +694,7 @@ impl CorrelationStore for PostgresStore {
         .await
         .map_err(db_err)?;
         if let Some(row) = locked {
+            let state: String = row.try_get("state").map_err(db_err)?;
             let processor_opt: Option<String> = row.try_get("processor").map_err(db_err)?;
             let session_id: Option<String> = row.try_get("session_id").map_err(db_err)?;
             if let Some(session_id) = session_id {
@@ -692,12 +717,34 @@ impl CorrelationStore for PostgresStore {
                 let return_origin: Option<String> = row.try_get("return_origin").map_err(db_err)?;
                 let checkout_url: Option<String> = row.try_get("checkout_url").map_err(db_err)?;
                 let expires_at: Option<i64> = row.try_get("checkout_expires_at").map_err(db_err)?;
+                let created_at: OffsetDateTime = row.try_get("created_at").map_err(db_err)?;
+                let row_last_polled_at: Option<OffsetDateTime> =
+                    row.try_get("last_polled_at").map_err(db_err)?;
+                let unpaid_verified_at: Option<OffsetDateTime> =
+                    row.try_get("unpaid_verified_at").map_err(db_err)?;
+                let aged_alerted_at: Option<OffsetDateTime> =
+                    row.try_get("aged_alerted_at").map_err(db_err)?;
                 if let (Some(checkout_url), Some(expires_at)) = (checkout_url, expires_at) {
+                    let grace_end =
+                        OffsetDateTime::from_unix_timestamp(expires_at.saturating_add(86_400)).ok();
+                    let verified_unpaid = state == "created"
+                        && matches!((unpaid_verified_at, grace_end), (Some(v), Some(g)) if v >= g);
+                    let (status, closed_at) = if verified_unpaid {
+                        ("closed", unpaid_verified_at)
+                    } else {
+                        ("open", None)
+                    };
+                    let last_polled_at = if state == "created" {
+                        row_last_polled_at
+                    } else {
+                        None
+                    };
                     sqlx::query(
                         "INSERT INTO checkout_sessions \
                          (processor, session_id, creator, bundle_id, attempt, return_origin, \
-                          checkout_url, expires_at, status, minted_at) \
-                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'open', $9) \
+                          checkout_url, expires_at, status, closed_at, last_polled_at, \
+                          aged_alerted_at, minted_at) \
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) \
                          ON CONFLICT (processor, session_id) DO NOTHING",
                     )
                     .bind(&processor)
@@ -708,7 +755,11 @@ impl CorrelationStore for PostgresStore {
                     .bind(&return_origin)
                     .bind(&checkout_url)
                     .bind(expires_at)
-                    .bind(now)
+                    .bind(status)
+                    .bind(closed_at)
+                    .bind(last_polled_at)
+                    .bind(aged_alerted_at)
+                    .bind(created_at)
                     .execute(&mut *tx)
                     .await
                     .map_err(db_err)?;
@@ -726,6 +777,8 @@ impl CorrelationStore for PostgresStore {
         let rows = sqlx::query(
             "SELECT c.creator, c.bundle_id FROM correlations c \
              WHERE c.session_id IS NOT NULL \
+               AND c.checkout_url IS NOT NULL \
+               AND c.checkout_expires_at IS NOT NULL \
                AND NOT EXISTS ( \
                  SELECT 1 FROM checkout_sessions s \
                  WHERE s.processor = COALESCE(c.processor, 'stripe') AND s.session_id = c.session_id \
@@ -1864,8 +1917,12 @@ impl CorrelationStore for PostgresStore {
              WHERE s.status = 'open' \
                AND s.expires_at < $1 \
                AND s.expires_at >= $2 \
+               AND NOT (c.state IN ('paid', 'confirmed', 'reversed') \
+                        AND c.paid_session_id IS NULL \
+                        AND COALESCE(c.processor, 'stripe') = s.processor \
+                        AND c.session_id = s.session_id) \
                AND (s.last_polled_at IS NULL \
-                    OR s.last_polled_at < to_timestamp(s.expires_at + $3) \
+                    OR s.last_polled_at < to_timestamp(s.expires_at::double precision + $3::double precision) \
                     OR s.last_polled_at <= $4) \
              ORDER BY COALESCE(s.last_polled_at, s.minted_at) ASC, s.minted_at ASC, \
                       s.processor ASC, s.session_id ASC \
@@ -1889,14 +1946,19 @@ impl CorrelationStore for PostgresStore {
     ) -> Result<Vec<(Correlation, SessionRecord)>, StoreError> {
         let rows = sqlx::query(&format!(
             "WITH due AS ( \
-                 SELECT processor, session_id \
-                 FROM checkout_sessions \
-                 WHERE status = 'open' \
-                   AND aged_alerted_at IS NULL \
-                   AND expires_at < $1 \
-                 ORDER BY expires_at ASC, minted_at ASC, processor ASC, session_id ASC \
+                 SELECT s.processor, s.session_id \
+                 FROM checkout_sessions s \
+                 JOIN correlations c USING (creator, bundle_id) \
+                 WHERE s.status = 'open' \
+                   AND s.aged_alerted_at IS NULL \
+                   AND s.expires_at < $1 \
+                   AND NOT (c.state IN ('paid', 'confirmed', 'reversed') \
+                            AND c.paid_session_id IS NULL \
+                            AND COALESCE(c.processor, 'stripe') = s.processor \
+                            AND c.session_id = s.session_id) \
+                 ORDER BY s.expires_at ASC, s.minted_at ASC, s.processor ASC, s.session_id ASC \
                  LIMIT $3 \
-                 FOR UPDATE SKIP LOCKED \
+                 FOR UPDATE OF s SKIP LOCKED \
              ), \
              updated AS ( \
                  UPDATE checkout_sessions AS s \

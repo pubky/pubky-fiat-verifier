@@ -531,10 +531,16 @@ async fn pull_stripe_session(
                 unresolved: false,
             };
         }
-        // Claim E12 / C2: a `complete`, unpaid session must read its
+        // Claim E12 / C2: a `complete`, explicitly unpaid session must read its
         // PaymentIntent to separate a failed async payment from one still
-        // processing or awaiting a payment method.
-        if stripe_session.status.as_deref() == Some("complete") {
+        // processing or awaiting a payment method. Missing or unrecognized
+        // `payment_status` fails safe as non-terminal open.
+        if stripe_session.status.as_deref() == Some("complete")
+            && matches!(
+                stripe_session.payment_status.as_deref(),
+                Some("unpaid" | "no_payment_required")
+            )
+        {
             if let Some(payment_intent_id) = stripe_session.payment_intent.as_deref() {
                 let intent = match stripe.retrieve_payment_intent(payment_intent_id).await {
                     Ok(intent) => intent,

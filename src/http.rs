@@ -1076,6 +1076,62 @@ async fn transaction_status(
     Json(status).into_response()
 }
 
+/// Pulls a Stripe session after a retire refusal or paid/active observation,
+/// applies the result, clears `retiring_at`, and rejects replacement with 409.
+#[allow(clippy::result_large_err)]
+async fn pull_and_reject_retire(
+    state: &Arc<AppState>,
+    correlation: &Correlation,
+    session_id: &str,
+) -> Result<(), Response> {
+    if let Ok(Ok(Some((_, session_rec)))) = state
+        .checkout_db_gate
+        .run(|| {
+            state
+                .checkout_store
+                .find_session(ProcessorKind::Stripe.as_str(), session_id)
+        })
+        .await
+    {
+        let pulled = pull_session(
+            &state.processors,
+            &state.checkout_store,
+            state.pull_ctx,
+            correlation,
+            &session_rec,
+            state.clock.as_ref(),
+        )
+        .await;
+        let apply_now = state.clock.now();
+        let _ = state
+            .checkout_db_gate
+            .run(|| async {
+                let _ = apply_session_pull(
+                    &state.checkout_store,
+                    correlation,
+                    &session_rec,
+                    pulled,
+                    apply_now,
+                )
+                .await;
+                Ok(())
+            })
+            .await;
+    }
+    let _ = state
+        .checkout_db_gate
+        .run(|| {
+            state.checkout_store.end_retire(
+                &correlation.creator,
+                &correlation.bundle_id,
+                ProcessorKind::Stripe.as_str(),
+                session_id,
+            )
+        })
+        .await;
+    Err(ApiError::InvoiceConflict.into_response())
+}
+
 /// Retires an open Stripe Checkout Session before minting its replacement
 /// (FV-1 a, §4.4 steps 1–6, C1, C2, C7a). Processor calls hold no DB gate permit.
 #[allow(clippy::result_large_err)]
@@ -1134,29 +1190,9 @@ async fn retire_stripe_session(
         }
     }
 
-    // Step 2 & 3: call Stripe expire_session.
+    // Step 2 & 3: call Stripe expire_session; on 4xx refusal, read the session.
     let inspect_session = match stripe.expire_session(session_id).await {
-        Ok(expired) if expired.status.as_deref() == Some("expired") => {
-            let close_now = state.clock.now();
-            state
-                .checkout_db_gate
-                .run(|| {
-                    state.checkout_store.close_session(
-                        &correlation.creator,
-                        &correlation.bundle_id,
-                        ProcessorKind::Stripe.as_str(),
-                        session_id,
-                        close_now,
-                    )
-                })
-                .await?
-                .map_err(|error| {
-                    tracing::error!(%error, session_id, "failed to close expired stripe session");
-                    ApiError::Unavailable.into_response()
-                })?;
-            return Ok(());
-        }
-        Ok(other) => other,
+        Ok(session) => session,
         Err(error) if error.is_client_error() => {
             // Step 4: 4xx API refusal — read the session to decide.
             tracing::info!(%error, session_id, "stripe expire refused (4xx); reading session");
@@ -1176,29 +1212,41 @@ async fn retire_stripe_session(
     };
 
     match inspect_session.status.as_deref() {
-        Some("expired") => {
-            state
-                .checkout_db_gate
-                .run(|| {
-                    state.checkout_store.close_session(
-                        &correlation.creator,
-                        &correlation.bundle_id,
-                        ProcessorKind::Stripe.as_str(),
-                        session_id,
-                        now,
-                    )
-                })
-                .await?
-                .map_err(|error| {
-                    tracing::error!(%error, session_id, "failed to close expired stripe session");
-                    ApiError::Unavailable.into_response()
-                })?;
-            Ok(())
-        }
-        Some("complete") => {
-            // Unpaid complete session: read PaymentIntent to distinguish failed
-            // async payment (close & mint) from processing/initial (C2, E12).
-            if inspect_session.payment_status.as_deref() != Some("paid") {
+        Some("expired") => match inspect_session.payment_status.as_deref() {
+            Some("unpaid" | "no_payment_required") => {
+                let close_now = state.clock.now();
+                state
+                    .checkout_db_gate
+                    .run(|| {
+                        state.checkout_store.close_session(
+                            &correlation.creator,
+                            &correlation.bundle_id,
+                            ProcessorKind::Stripe.as_str(),
+                            session_id,
+                            close_now,
+                        )
+                    })
+                    .await?
+                    .map_err(|error| {
+                        tracing::error!(%error, session_id, "failed to close expired stripe session");
+                        ApiError::Unavailable.into_response()
+                    })?;
+                Ok(())
+            }
+            Some("paid") => pull_and_reject_retire(state, correlation, session_id).await,
+            other => {
+                tracing::warn!(
+                    session_id,
+                    payment_status = other.unwrap_or("<missing>"),
+                    "stripe expired session has missing or unrecognized payment_status; failing closed"
+                );
+                Err(ApiError::Unavailable.into_response())
+            }
+        },
+        Some("complete") => match inspect_session.payment_status.as_deref() {
+            Some("unpaid" | "no_payment_required") => {
+                // Unpaid complete session: read PaymentIntent to distinguish failed
+                // async payment (close & mint) from processing/initial (C2, E12).
                 if let Some(pi_id) = inspect_session.payment_intent.as_deref() {
                     let intent = match stripe.retrieve_payment_intent(pi_id).await {
                         Ok(intent) => intent,
@@ -1212,6 +1260,7 @@ async fn retire_stripe_session(
                         .as_ref()
                         .is_some_and(|charge| charge.is_reversed());
                     if !reversed && intent.is_failed_async_payment() {
+                        let close_now = state.clock.now();
                         state
                             .checkout_db_gate
                             .run(|| {
@@ -1220,7 +1269,7 @@ async fn retire_stripe_session(
                                     &correlation.bundle_id,
                                     ProcessorKind::Stripe.as_str(),
                                     session_id,
-                                    now,
+                                    close_now,
                                 )
                             })
                             .await?
@@ -1231,56 +1280,18 @@ async fn retire_stripe_session(
                         return Ok(());
                     }
                 }
+                pull_and_reject_retire(state, correlation, session_id).await
             }
-            // Paid, processing, or requires_payment_method without failure:
-            // pull & apply, clear retiring_at, and refuse replacement with 409 (C2).
-            if let Ok(Ok(Some((_, session_rec)))) = state
-                .checkout_db_gate
-                .run(|| {
-                    state
-                        .checkout_store
-                        .find_session(ProcessorKind::Stripe.as_str(), session_id)
-                })
-                .await
-            {
-                let pulled = pull_session(
-                    &state.processors,
-                    &state.checkout_store,
-                    state.pull_ctx,
-                    correlation,
-                    &session_rec,
-                    state.clock.as_ref(),
-                )
-                .await;
-                let apply_now = state.clock.now();
-                let _ = state
-                    .checkout_db_gate
-                    .run(|| async {
-                        let _ = apply_session_pull(
-                            &state.checkout_store,
-                            correlation,
-                            &session_rec,
-                            pulled,
-                            apply_now,
-                        )
-                        .await;
-                        Ok(())
-                    })
-                    .await;
+            Some("paid") => pull_and_reject_retire(state, correlation, session_id).await,
+            other => {
+                tracing::warn!(
+                    session_id,
+                    payment_status = other.unwrap_or("<missing>"),
+                    "stripe complete session has missing or unrecognized payment_status; failing closed"
+                );
+                Err(ApiError::Unavailable.into_response())
             }
-            let _ = state
-                .checkout_db_gate
-                .run(|| {
-                    state.checkout_store.end_retire(
-                        &correlation.creator,
-                        &correlation.bundle_id,
-                        ProcessorKind::Stripe.as_str(),
-                        session_id,
-                    )
-                })
-                .await;
-            Err(ApiError::InvoiceConflict.into_response())
-        }
+        },
         Some("open") => {
             let _ = state
                 .checkout_db_gate

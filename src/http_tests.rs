@@ -8153,3 +8153,167 @@ async fn same_key_concurrent_replay_persists_idempotently() {
     assert_eq!(row.session_attempt, 2);
     assert_eq!(row.checkout_expires_at, Some(live_expiry));
 }
+
+#[tokio::test]
+async fn worker_rotates_unadoptable_paid_and_confirmed_rows_without_pinning_batches() {
+    let harness = harness().await;
+    let base =
+        OffsetDateTime::from_unix_timestamp(OffsetDateTime::now_utc().unix_timestamp()).unwrap();
+
+    // 1. Seed an unadoptable legacy `paid` row (no checkout_sessions row, NULL url/expiry)
+    //    older than a healthy `paid` row so it sorts FIRST in paid_correlations.
+    harness
+        .store
+        .insert_new(NewCorrelation {
+            creator: CREATOR.into(),
+            bundle_id: "BADPAID".into(),
+            lock_resource: format!("{CREATOR}/pub/locks.app/usd.json"),
+            reader: READER.into(),
+            asset: "USD".into(),
+            amount_minor: 1999,
+        })
+        .await
+        .unwrap();
+    harness
+        .memory
+        .set_created_at(CREATOR, "BADPAID", base - Duration::from_secs(7200));
+    harness.memory.set_unadoptable_legacy_session(
+        CREATOR,
+        "BADPAID",
+        Some("stripe"),
+        "cs_missing_paid",
+    );
+    harness.memory.legacy_mark_paid(
+        CREATOR,
+        "BADPAID",
+        true,
+        Some("pi_missing_paid"),
+        base - Duration::from_secs(3600),
+    );
+
+    // Healthy paid row behind BAD_PAID.
+    assert_eq!(
+        harness.invoice("usd", "GOODPAID").await.status().as_u16(),
+        204
+    );
+    harness.stripe_mock.set_payment_status("cs_test_1", "paid");
+    harness
+        .store
+        .mark_session_paid(
+            CREATOR,
+            "GOODPAID",
+            "stripe",
+            "cs_test_1",
+            true,
+            Some("pi_cs_test_1"),
+            base - Duration::from_secs(600),
+        )
+        .await
+        .unwrap();
+
+    // 2. Seed an unadoptable legacy `confirmed` row (no checkout_sessions row)
+    //    older than a healthy `confirmed` row so it sorts FIRST in reversal watch.
+    harness
+        .store
+        .insert_new(NewCorrelation {
+            creator: CREATOR.into(),
+            bundle_id: "BADCONF".into(),
+            lock_resource: format!("{CREATOR}/pub/locks.app/usd.json"),
+            reader: READER.into(),
+            asset: "USD".into(),
+            amount_minor: 1999,
+        })
+        .await
+        .unwrap();
+    harness
+        .memory
+        .set_created_at(CREATOR, "BADCONF", base - Duration::from_secs(7200));
+    harness.memory.set_unadoptable_legacy_session(
+        CREATOR,
+        "BADCONF",
+        Some("stripe"),
+        "cs_missing_conf",
+    );
+    harness.memory.legacy_mark_paid(
+        CREATOR,
+        "BADCONF",
+        true,
+        Some("pi_missing_conf"),
+        base - Duration::from_secs(86_400 + 600),
+    );
+    harness
+        .memory
+        .legacy_mark_confirmed(CREATOR, "BADCONF", base - Duration::from_secs(86_400));
+
+    // Healthy confirmed row that has been refunded at Stripe.
+    assert_eq!(
+        harness.invoice("usd", "GOODCONF").await.status().as_u16(),
+        204
+    );
+    harness.stripe_mock.set_payment_status("cs_test_2", "paid");
+    harness
+        .store
+        .mark_session_paid(
+            CREATOR,
+            "GOODCONF",
+            "stripe",
+            "cs_test_2",
+            true,
+            Some("pi_cs_test_2"),
+            base - Duration::from_secs(86_400),
+        )
+        .await
+        .unwrap();
+    harness
+        .store
+        .mark_confirmed(
+            CREATOR,
+            "GOODCONF",
+            "cs_test_2",
+            base - Duration::from_secs(86_400),
+        )
+        .await
+        .unwrap();
+    harness.stripe_mock.refund("cs_test_2", 1999);
+
+    // Unadoptable rows must NOT appear in unadopted_correlations.
+    assert!(harness
+        .store
+        .unadopted_correlations(50)
+        .await
+        .unwrap()
+        .is_empty());
+
+    let tick_time = base + Duration::from_secs(10);
+    harness.tick(tick_time).await;
+
+    // BAD_PAID must have its poll cursor rotated so it no longer pins batch head.
+    assert!(
+        harness
+            .memory
+            .meta(CREATOR, "BADPAID")
+            .last_polled_at
+            .is_some_and(|t| t >= tick_time),
+        "unadoptable paid row must advance last_polled_at via mark_paid_polled"
+    );
+    assert_eq!(harness.state("GOODPAID").await, CorrelationState::Confirmed);
+
+    // BAD_CONF must enter exponential retry backoff (leaving regular reversal quota).
+    let bad_conf = harness
+        .store
+        .get(CREATOR, "BADCONF")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(bad_conf.reversal_failures, 1);
+    assert!(
+        harness
+            .memory
+            .meta(CREATOR, "BADCONF")
+            .reversal_retry_after
+            .is_some_and(|t| t > tick_time),
+        "unadoptable confirmed row must enter retry backoff instead of pinning regular quota"
+    );
+    // Healthy confirmed row still got watched and reversed.
+    assert_eq!(harness.state("GOODCONF").await, CorrelationState::Reversed);
+}

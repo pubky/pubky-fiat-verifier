@@ -4164,4 +4164,686 @@ RETURNING id;
             Some(retry2)
         );
     }
+
+    #[tokio::test]
+    async fn upgrade_from_pr5_schema_preserves_backfill_horizon_parity_and_indexes() {
+        let Ok(url) = std::env::var("FIAT_TEST_DATABASE_URL") else {
+            return;
+        };
+        let nanos = OffsetDateTime::now_utc().unix_timestamp_nanos();
+        let schema = format!("test_pr5_upg_{}", (nanos & 0xffff_ffff) as u32);
+        let init = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await
+            .unwrap();
+        sqlx::query(&format!("CREATE SCHEMA \"{schema}\""))
+            .execute(&init)
+            .await
+            .unwrap();
+
+        // Exact PR #5 (`origin/master`) SCHEMA: correlations + PR #5 columns/indexes + webhook_events.
+        let pr5_ddl = format!(
+            r#"
+            SET search_path TO "{schema}";
+            CREATE TABLE correlations (
+                creator TEXT NOT NULL,
+                bundle_id TEXT NOT NULL,
+                lock_resource TEXT NOT NULL,
+                reader TEXT NOT NULL,
+                asset TEXT NOT NULL,
+                amount_minor BIGINT NOT NULL,
+                state TEXT NOT NULL DEFAULT 'created',
+                processor TEXT,
+                session_id TEXT,
+                checkout_url TEXT,
+                checkout_expires_at BIGINT,
+                return_origin TEXT,
+                session_attempt INTEGER NOT NULL DEFAULT 0,
+                payment_intent TEXT,
+                amount_matched BOOLEAN NOT NULL DEFAULT FALSE,
+                paid_at TIMESTAMPTZ,
+                confirmed_at TIMESTAMPTZ,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                PRIMARY KEY (creator, bundle_id)
+            );
+            ALTER TABLE correlations ADD COLUMN IF NOT EXISTS reversed_at TIMESTAMPTZ;
+            ALTER TABLE correlations ADD COLUMN IF NOT EXISTS reversed_after_confirm BOOLEAN NOT NULL DEFAULT FALSE;
+            ALTER TABLE correlations ADD COLUMN IF NOT EXISTS reversal_checked_at TIMESTAMPTZ;
+            ALTER TABLE correlations ADD COLUMN IF NOT EXISTS last_polled_at TIMESTAMPTZ;
+            ALTER TABLE correlations ADD COLUMN IF NOT EXISTS unpaid_verified_at TIMESTAMPTZ;
+            ALTER TABLE correlations ADD COLUMN IF NOT EXISTS aged_alerted_at TIMESTAMPTZ;
+            ALTER TABLE correlations ADD COLUMN IF NOT EXISTS reversal_failures INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE correlations ADD COLUMN IF NOT EXISTS reversal_failed_at TIMESTAMPTZ;
+            ALTER TABLE correlations ADD COLUMN IF NOT EXISTS reversal_retry_after TIMESTAMPTZ;
+            CREATE INDEX IF NOT EXISTS correlations_payment_intent_idx
+                ON correlations (payment_intent) WHERE payment_intent IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS correlations_open_idx
+                ON correlations (state) WHERE state IN ('created', 'paid');
+            CREATE INDEX IF NOT EXISTS correlations_open_paid_fair_idx
+                ON correlations ((COALESCE(last_polled_at, created_at)) ASC, created_at ASC, creator ASC, bundle_id ASC)
+                WHERE state = 'paid' AND session_id IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS correlations_open_created_fair_idx
+                ON correlations ((COALESCE(last_polled_at, created_at)) ASC, created_at ASC, creator ASC, bundle_id ASC)
+                WHERE state = 'created' AND session_id IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS correlations_aged_alert_idx
+                ON correlations (checkout_expires_at, created_at)
+                WHERE state = 'created' AND session_id IS NOT NULL AND aged_alerted_at IS NULL;
+            CREATE INDEX IF NOT EXISTS correlations_reversal_watch_idx
+                ON correlations (reversal_checked_at NULLS FIRST, confirmed_at) WHERE state = 'confirmed';
+            CREATE INDEX IF NOT EXISTS correlations_reversal_regular_idx
+                ON correlations (reversal_checked_at ASC NULLS FIRST, confirmed_at ASC, creator ASC, bundle_id ASC)
+                WHERE state = 'confirmed' AND session_id IS NOT NULL AND reversal_retry_after IS NULL;
+            CREATE INDEX IF NOT EXISTS correlations_reversal_retry_due_idx
+                ON correlations (reversal_retry_after ASC, confirmed_at ASC, creator ASC, bundle_id ASC)
+                WHERE state = 'confirmed' AND session_id IS NOT NULL AND reversal_retry_after IS NOT NULL;
+            CREATE TABLE IF NOT EXISTS webhook_events (
+                event_id TEXT PRIMARY KEY,
+                event_type TEXT NOT NULL,
+                received_at TIMESTAMPTZ NOT NULL DEFAULT now()
+            );
+            "#
+        );
+        sqlx::raw_sql(&pr5_ddl).execute(&init).await.unwrap();
+
+        let now = OffsetDateTime::from_unix_timestamp(OffsetDateTime::now_utc().unix_timestamp())
+            .unwrap();
+        let sixty_days_ago = now - Duration::from_secs(60 * 86_400);
+        let five_days_ago = now - Duration::from_secs(5 * 86_400);
+        let exp_60d = sixty_days_ago.unix_timestamp();
+        let exp_5d = five_days_ago.unix_timestamp();
+        let exp_active = now.unix_timestamp() + 3600;
+        let active_created = now - Duration::from_secs(1800);
+        let active_polled = now - Duration::from_secs(300);
+
+        #[allow(clippy::type_complexity)]
+        let seed_rows: Vec<(
+            &str,
+            &str,
+            &str,
+            Option<&str>,
+            Option<i64>,
+            &str,
+            Option<&str>,
+            OffsetDateTime,
+            Option<OffsetDateTime>,
+            Option<OffsetDateTime>,
+            Option<OffsetDateTime>,
+        )> = vec![
+            // 1. 60d created verified unpaid past 24h grace -> closes on backfill; never alerts.
+            (
+                "B_60D_VERIFIED",
+                "stripe",
+                "cs_60d_ver",
+                Some("https://checkout/60d_ver"),
+                Some(exp_60d),
+                "created",
+                None,
+                sixty_days_ago - Duration::from_secs(3600),
+                Some(sixty_days_ago + Duration::from_secs(86_400 + 60)),
+                Some(sixty_days_ago + Duration::from_secs(86_400 + 60)),
+                None,
+            ),
+            // 2. 60d created already alerted in #5 -> carries aged_alerted_at; never re-alerts.
+            (
+                "B_60D_ALERTED",
+                "stripe",
+                "cs_60d_alert",
+                Some("https://checkout/60d_alert"),
+                Some(exp_60d),
+                "created",
+                None,
+                sixty_days_ago - Duration::from_secs(3600),
+                Some(sixty_days_ago + Duration::from_secs(20 * 86_400)),
+                None,
+                Some(sixty_days_ago + Duration::from_secs(32 * 86_400)),
+            ),
+            // 3. 60d confirmed (paid_session_id NULL) -> excluded from aged tail & horizon alert.
+            (
+                "B_60D_CONFIRMED",
+                "stripe",
+                "cs_60d_conf",
+                Some("https://checkout/60d_conf"),
+                Some(exp_60d),
+                "confirmed",
+                Some("pi_60d_conf"),
+                sixty_days_ago - Duration::from_secs(3600),
+                Some(sixty_days_ago),
+                None,
+                None,
+            ),
+            // 4. 60d reversed with payment_intent (paid_session_id NULL) -> excluded.
+            (
+                "B_60D_REV_PI",
+                "stripe",
+                "cs_60d_rev_pi",
+                Some("https://checkout/60d_rev_pi"),
+                Some(exp_60d),
+                "reversed",
+                Some("pi_60d_rev"),
+                sixty_days_ago - Duration::from_secs(3600),
+                None,
+                None,
+                None,
+            ),
+            // 5. 60d reversed without payment_intent -> excluded from horizon alert.
+            (
+                "B_60D_REV_NOPI",
+                "stripe",
+                "cs_60d_rev_nopi",
+                Some("https://checkout/60d_rev_nopi"),
+                Some(exp_60d),
+                "reversed",
+                None,
+                sixty_days_ago - Duration::from_secs(3600),
+                None,
+                None,
+                None,
+            ),
+            // 6. 60d paid (paid_session_id NULL) -> excluded from aged tail & horizon alert.
+            (
+                "B_60D_PAID",
+                "stripe",
+                "cs_60d_paid",
+                Some("https://checkout/60d_paid"),
+                Some(exp_60d),
+                "paid",
+                Some("pi_60d_paid"),
+                sixty_days_ago - Duration::from_secs(3600),
+                Some(sixty_days_ago + Duration::from_secs(60)),
+                None,
+                None,
+            ),
+            // 7. 60d unverified created -> MUST alert exactly once!
+            (
+                "B_60D_UNVERIFIED",
+                "stripe",
+                "cs_60d_unver",
+                Some("https://checkout/60d_unver"),
+                Some(exp_60d),
+                "created",
+                None,
+                sixty_days_ago - Duration::from_secs(3600),
+                None,
+                None,
+                None,
+            ),
+            // 8. 5d created verified unpaid past grace -> closed on backfill; skipped by aged tail.
+            (
+                "B_5D_VERIFIED",
+                "stripe",
+                "cs_5d_ver",
+                Some("https://checkout/5d_ver"),
+                Some(exp_5d),
+                "created",
+                None,
+                five_days_ago - Duration::from_secs(3600),
+                Some(five_days_ago + Duration::from_secs(86_400 + 60)),
+                Some(five_days_ago + Duration::from_secs(86_400 + 60)),
+                None,
+            ),
+            // 9. 5d created verified unpaid BEFORE grace -> stays open; polled by aged tail!
+            (
+                "B_5D_PREGRACE",
+                "stripe",
+                "cs_5d_pre",
+                Some("https://checkout/5d_pre"),
+                Some(exp_5d),
+                "created",
+                None,
+                five_days_ago - Duration::from_secs(3600),
+                Some(five_days_ago + Duration::from_secs(3600)),
+                Some(five_days_ago + Duration::from_secs(3600)),
+                None,
+            ),
+            // 10. Active created row -> preserves created_at -> minted_at and last_polled_at.
+            (
+                "B_ACTIVE",
+                "stripe",
+                "cs_active",
+                Some("https://checkout/active"),
+                Some(exp_active),
+                "created",
+                None,
+                active_created,
+                Some(active_polled),
+                None,
+                None,
+            ),
+            // 11. Unadoptable legacy row (NULL url & expiry) -> excluded from unadopted_correlations.
+            (
+                "B_UNADOPTABLE",
+                "stripe",
+                "cs_unadoptable",
+                None,
+                None,
+                "created",
+                None,
+                five_days_ago,
+                None,
+                None,
+                None,
+            ),
+        ];
+
+        for (
+            bundle,
+            proc_name,
+            sid,
+            url_opt,
+            exp_opt,
+            state,
+            pi_opt,
+            created_at,
+            last_polled_at,
+            unpaid_verified_at,
+            aged_alerted_at,
+        ) in seed_rows
+        {
+            sqlx::query(&format!(
+                "INSERT INTO \"{schema}\".correlations \
+                 (creator, bundle_id, lock_resource, reader, asset, amount_minor, \
+                  processor, session_id, checkout_url, checkout_expires_at, session_attempt, \
+                  state, payment_intent, paid_at, confirmed_at, reversed_at, \
+                  created_at, last_polled_at, unpaid_verified_at, aged_alerted_at) \
+                 VALUES ($1, $2, $3, 'reader', 'USD', 1999, $4, $5, $6, $7, 1, $8, $9, \
+                         $10, $11, $12, $13, $14, $15, $16)"
+            ))
+            .bind(CREATOR)
+            .bind(bundle)
+            .bind(format!("{CREATOR}/pub/locks.app/usd.json"))
+            .bind(proc_name)
+            .bind(sid)
+            .bind(url_opt)
+            .bind(exp_opt)
+            .bind(state)
+            .bind(pi_opt)
+            .bind(
+                if matches!(state, "paid" | "confirmed" | "reversed") && pi_opt.is_some() {
+                    Some(created_at)
+                } else {
+                    None
+                },
+            )
+            .bind(if state == "confirmed" {
+                Some(created_at)
+            } else {
+                None
+            })
+            .bind(if state == "reversed" {
+                Some(created_at)
+            } else {
+                None
+            })
+            .bind(created_at)
+            .bind(last_polled_at)
+            .bind(unpaid_verified_at)
+            .bind(aged_alerted_at)
+            .execute(&init)
+            .await
+            .unwrap();
+        }
+        init.close().await;
+
+        // Apply PR #6 SCHEMA in-place onto the populated PR #5 schema.
+        let pg = PostgresStore::connect_in_schema(&url, TEST_CHECKOUT_POOL, &schema)
+            .await
+            .expect("PR #5 -> PR #6 schema upgrade should succeed")
+            .main;
+
+        // Verify backfilled row statuses & timestamps.
+        let (_, s_60d_ver) = pg
+            .find_session("stripe", "cs_60d_ver")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(s_60d_ver.status, SessionStatus::Closed);
+        assert_eq!(
+            s_60d_ver.closed_at,
+            Some(sixty_days_ago + Duration::from_secs(86_400 + 60))
+        );
+
+        let (_, s_5d_ver) = pg
+            .find_session("stripe", "cs_5d_ver")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(s_5d_ver.status, SessionStatus::Closed);
+
+        let (_, s_5d_pre) = pg
+            .find_session("stripe", "cs_5d_pre")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(s_5d_pre.status, SessionStatus::Open);
+
+        let (_, s_active) = pg
+            .find_session("stripe", "cs_active")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(s_active.status, SessionStatus::Open);
+        assert_eq!(s_active.minted_at, active_created);
+        assert_eq!(s_active.last_polled_at, Some(active_polled));
+
+        // Paid row's correlation last_polled_at must NOT be copied into checkout_sessions.
+        let (_, s_60d_paid) = pg
+            .find_session("stripe", "cs_60d_paid")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(s_60d_paid.last_polled_at, None);
+
+        // Aged tail polls ONLY B_5D_PREGRACE (not verified B_5D_VERIFIED, not 60d rows).
+        let window = crate::worker::open_poll_window(now);
+        let aged: Vec<String> = pg
+            .aged_unverified_open_sessions(window)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(c, _)| c.bundle_id)
+            .collect();
+        assert_eq!(aged, vec!["B_5D_PREGRACE"]);
+
+        // Horizon alert matches ONLY B_60D_UNVERIFIED (exact parity with PR #5).
+        let alerted_first: Vec<String> = pg
+            .alert_expired_unverified_horizon(window, now)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(c, _)| c.bundle_id)
+            .collect();
+        assert_eq!(alerted_first, vec!["B_60D_UNVERIFIED"]);
+        assert!(pg
+            .alert_expired_unverified_horizon(window, now + Duration::from_secs(60))
+            .await
+            .unwrap()
+            .is_empty());
+
+        // Unadoptable row (NULL url/expiry) must NOT spin unadopted_correlations.
+        assert!(pg.unadopted_correlations(50).await.unwrap().is_empty());
+
+        // Also verify post-boot `adopt_current_session` carries PR #5 metadata identically.
+        for (bundle, sid, unpaid_ver, aged_alert, polled) in [
+            (
+                "B_ADOPT_VER",
+                "cs_ad_ver",
+                Some(sixty_days_ago + Duration::from_secs(86_400 + 30)),
+                None,
+                Some(sixty_days_ago + Duration::from_secs(86_400 + 30)),
+            ),
+            (
+                "B_ADOPT_ALERT",
+                "cs_ad_alert",
+                None,
+                Some(sixty_days_ago + Duration::from_secs(33 * 86_400)),
+                Some(sixty_days_ago + Duration::from_secs(10 * 86_400)),
+            ),
+        ] {
+            sqlx::query(
+                "INSERT INTO correlations \
+                 (creator, bundle_id, lock_resource, reader, asset, amount_minor, \
+                  processor, session_id, checkout_url, checkout_expires_at, session_attempt, \
+                  state, created_at, last_polled_at, unpaid_verified_at, aged_alerted_at) \
+                 VALUES ($1, $2, 'r', 'reader', 'USD', 1999, 'stripe', $3, 'https://c/ad', $4, 1, \
+                         'created', $5, $6, $7, $8)",
+            )
+            .bind(CREATOR)
+            .bind(bundle)
+            .bind(sid)
+            .bind(exp_60d)
+            .bind(sixty_days_ago - Duration::from_secs(3600))
+            .bind(polled)
+            .bind(unpaid_ver)
+            .bind(aged_alert)
+            .execute(pg.pool())
+            .await
+            .unwrap();
+            pg.adopt_current_session(CREATOR, bundle, now)
+                .await
+                .unwrap();
+        }
+        let (_, ad_ver) = pg
+            .find_session("stripe", "cs_ad_ver")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ad_ver.status, SessionStatus::Closed);
+        assert_eq!(ad_ver.minted_at, sixty_days_ago - Duration::from_secs(3600));
+        let (_, ad_alert) = pg
+            .find_session("stripe", "cs_ad_alert")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ad_alert.status, SessionStatus::Open);
+        assert_eq!(
+            ad_alert.last_polled_at,
+            Some(sixty_days_ago + Duration::from_secs(10 * 86_400))
+        );
+        assert!(pg
+            .alert_expired_unverified_horizon(window, now + Duration::from_secs(120))
+            .await
+            .unwrap()
+            .is_empty());
+
+        // Verify upgraded index set: new v2 index exists with amount_matched DESC, old PR #5 indexes dropped.
+        use sqlx::Row as _;
+        let idx_rows = sqlx::query(
+            "SELECT indexname, indexdef FROM pg_indexes \
+             WHERE schemaname = $1 AND tablename = 'correlations'",
+        )
+        .bind(&schema)
+        .fetch_all(pg.pool())
+        .await
+        .unwrap();
+        let idx_map: std::collections::HashMap<String, String> = idx_rows
+            .into_iter()
+            .map(|r| {
+                (
+                    r.try_get::<String, _>("indexname").unwrap(),
+                    r.try_get::<String, _>("indexdef").unwrap(),
+                )
+            })
+            .collect();
+        let v2_def = idx_map
+            .get("correlations_open_paid_fair_v2_idx")
+            .expect("correlations_open_paid_fair_v2_idx must exist after upgrade");
+        assert!(
+            v2_def.contains("amount_matched DESC"),
+            "v2 index must lead with amount_matched DESC: {v2_def}"
+        );
+        assert!(!idx_map.contains_key("correlations_open_paid_fair_idx"));
+        assert!(!idx_map.contains_key("correlations_open_created_fair_idx"));
+        assert!(!idx_map.contains_key("correlations_aged_alert_idx"));
+    }
+
+    #[tokio::test]
+    async fn memory_store_adopt_horizon_parity_and_unadopted_filter() {
+        let store = MemoryStore::default();
+        let now = OffsetDateTime::from_unix_timestamp(OffsetDateTime::now_utc().unix_timestamp())
+            .unwrap();
+        let sixty_days_ago = now - Duration::from_secs(60 * 86_400);
+        let exp_60d = sixty_days_ago.unix_timestamp();
+
+        // 1. Verified unpaid past grace -> adopts as Closed; never alerts.
+        store.insert_new(new_corr("MEM_VER")).await.unwrap();
+        store.set_created_at(
+            CREATOR,
+            "MEM_VER",
+            sixty_days_ago - Duration::from_secs(3600),
+        );
+        store.set_legacy_session_without_ledger(
+            CREATOR,
+            "MEM_VER",
+            Some("stripe"),
+            "cs_m_ver",
+            "https://c/m_ver",
+            exp_60d,
+            1,
+            None,
+        );
+        store.set_pr5_legacy_meta(
+            CREATOR,
+            "MEM_VER",
+            Some(sixty_days_ago + Duration::from_secs(86_400 + 60)),
+            Some(sixty_days_ago + Duration::from_secs(86_400 + 60)),
+            None,
+        );
+        store
+            .adopt_current_session(CREATOR, "MEM_VER", now)
+            .await
+            .unwrap();
+        let (_, s_ver) = store
+            .find_session("stripe", "cs_m_ver")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(s_ver.status, SessionStatus::Closed);
+        assert_eq!(s_ver.minted_at, sixty_days_ago - Duration::from_secs(3600));
+
+        // 2. Already alerted -> adopts as Open with aged_alerted set; never re-alerts.
+        store.insert_new(new_corr("MEM_ALERTED")).await.unwrap();
+        store.set_legacy_session_without_ledger(
+            CREATOR,
+            "MEM_ALERTED",
+            Some("stripe"),
+            "cs_m_al",
+            "https://c/m_al",
+            exp_60d,
+            1,
+            None,
+        );
+        store.set_pr5_legacy_meta(
+            CREATOR,
+            "MEM_ALERTED",
+            None,
+            None,
+            Some(sixty_days_ago + Duration::from_secs(32 * 86_400)),
+        );
+        store
+            .adopt_current_session(CREATOR, "MEM_ALERTED", now)
+            .await
+            .unwrap();
+
+        // 3. Unrepaired legacy confirmed row (paid_session_id NULL) -> excluded from horizon alert.
+        store.insert_new(new_corr("MEM_LEG_CONF")).await.unwrap();
+        store.set_legacy_session_without_ledger(
+            CREATOR,
+            "MEM_LEG_CONF",
+            Some("stripe"),
+            "cs_m_conf",
+            "https://c/m_conf",
+            exp_60d,
+            1,
+            None,
+        );
+        store.legacy_mark_paid(
+            CREATOR,
+            "MEM_LEG_CONF",
+            true,
+            Some("pi_m_conf"),
+            sixty_days_ago - Duration::from_secs(600),
+        );
+        store.legacy_mark_confirmed(CREATOR, "MEM_LEG_CONF", sixty_days_ago);
+        store
+            .adopt_current_session(CREATOR, "MEM_LEG_CONF", now)
+            .await
+            .unwrap();
+
+        // 4. PR #6 confirmed row with a DIFFERENT superseded open session -> MUST still alert!
+        store.insert_new(new_corr("MEM_SUPERSEDED")).await.unwrap();
+        assert!(store
+            .record_session(
+                CREATOR,
+                "MEM_SUPERSEDED",
+                "stripe",
+                "cs_m_old_open",
+                "https://c/old",
+                exp_60d,
+                1,
+                None,
+                sixty_days_ago,
+            )
+            .await
+            .unwrap());
+        assert!(store
+            .record_session(
+                CREATOR,
+                "MEM_SUPERSEDED",
+                "stripe",
+                "cs_m_new_paid",
+                "https://c/new",
+                exp_60d + 60,
+                2,
+                None,
+                sixty_days_ago + Duration::from_secs(60),
+            )
+            .await
+            .unwrap());
+        store
+            .mark_session_paid(
+                CREATOR,
+                "MEM_SUPERSEDED",
+                "stripe",
+                "cs_m_new_paid",
+                true,
+                Some("pi_m_new_paid"),
+                sixty_days_ago + Duration::from_secs(120),
+            )
+            .await
+            .unwrap();
+        store
+            .mark_confirmed(
+                CREATOR,
+                "MEM_SUPERSEDED",
+                "cs_m_new_paid",
+                sixty_days_ago + Duration::from_secs(500),
+            )
+            .await
+            .unwrap();
+
+        let window = crate::worker::open_poll_window(now);
+        let alerted: Vec<String> = store
+            .alert_expired_unverified_horizon(window, now)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(_, s)| s.session_id)
+            .collect();
+        assert_eq!(
+            alerted,
+            vec!["cs_m_old_open"],
+            "only superseded unverified open session should alert; verified, alerted, and unrepaired legacy rows must be skipped"
+        );
+
+        // 5. Corrupt row without url/expiry must NOT appear in unadopted_correlations,
+        // while a valid unadopted row IS returned.
+        store.insert_new(new_corr("MEM_CORRUPT")).await.unwrap();
+        store.set_unadoptable_legacy_session(
+            CREATOR,
+            "MEM_CORRUPT",
+            Some("stripe"),
+            "cs_m_corrupt",
+        );
+        store
+            .insert_new(new_corr("MEM_VALID_UNADOPT"))
+            .await
+            .unwrap();
+        store.set_legacy_session_without_ledger(
+            CREATOR,
+            "MEM_VALID_UNADOPT",
+            Some("stripe"),
+            "cs_m_unadopt",
+            "https://c/unadopt",
+            exp_60d,
+            1,
+            None,
+        );
+        let unadopted = store.unadopted_correlations(50).await.unwrap();
+        assert_eq!(
+            unadopted,
+            vec![(CREATOR.to_owned(), "MEM_VALID_UNADOPT".to_owned())]
+        );
+    }
 }
