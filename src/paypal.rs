@@ -129,6 +129,44 @@ impl Order {
             .flat_map(|payments| payments.captures.iter())
             .find(|capture| is_reversed_capture_status(capture.status.as_deref()))
     }
+
+    /// True if the order carries at least one capture entry in any purchase unit.
+    pub fn has_any_capture(&self) -> bool {
+        self.purchase_units
+            .iter()
+            .filter_map(|unit| unit.payments.as_ref())
+            .any(|payments| !payments.captures.is_empty())
+    }
+
+    /// True if any capture on the order is still `PENDING` (for example eCheck
+    /// or review clearing). Such an order is non-terminal and must stay in
+    /// background reconciliation.
+    pub fn has_pending_capture(&self) -> bool {
+        self.purchase_units
+            .iter()
+            .filter_map(|unit| unit.payments.as_ref())
+            .flat_map(|payments| payments.captures.iter())
+            .any(|capture| capture.status.as_deref() == Some("PENDING"))
+    }
+
+    /// True if the order carries at least one capture and every capture is in
+    /// a terminal failure state (`DECLINED` or `FAILED`).
+    pub fn has_only_terminal_failed_captures(&self) -> bool {
+        let mut count = 0usize;
+        let mut all_failed = true;
+        for capture in self
+            .purchase_units
+            .iter()
+            .filter_map(|unit| unit.payments.as_ref())
+            .flat_map(|payments| payments.captures.iter())
+        {
+            count += 1;
+            if !matches!(capture.status.as_deref(), Some("DECLINED" | "FAILED")) {
+                all_failed = false;
+            }
+        }
+        count > 0 && all_failed
+    }
 }
 
 /// Capture statuses that mean the money went back to the buyer.
@@ -573,6 +611,63 @@ mod tests {
             assert!(order.completed_capture().is_none(), "{status}");
             assert_eq!(order.reversed_capture().unwrap().id, "CAP1", "{status}");
         }
+    }
+
+    #[test]
+    fn pending_and_terminal_failed_capture_helpers_classify_orders() {
+        let pending: Order = serde_json::from_value(serde_json::json!({
+            "id": "ORD1",
+            "status": "COMPLETED",
+            "purchase_units": [{
+                "payments": {"captures": [
+                    {"id": "CAP1", "status": "DECLINED"},
+                    {"id": "CAP2", "status": "PENDING"}
+                ]}
+            }]
+        }))
+        .unwrap();
+        assert!(pending.has_any_capture());
+        assert!(pending.has_pending_capture());
+        assert!(!pending.has_only_terminal_failed_captures());
+
+        let declined: Order = serde_json::from_value(serde_json::json!({
+            "id": "ORD2",
+            "status": "COMPLETED",
+            "purchase_units": [{
+                "payments": {"captures": [
+                    {"id": "CAP1", "status": "DECLINED"},
+                    {"id": "CAP2", "status": "FAILED"}
+                ]}
+            }]
+        }))
+        .unwrap();
+        assert!(declined.has_any_capture());
+        assert!(!declined.has_pending_capture());
+        assert!(declined.has_only_terminal_failed_captures());
+
+        let unknown_capture: Order = serde_json::from_value(serde_json::json!({
+            "id": "ORD_UNK",
+            "status": "VOIDED",
+            "purchase_units": [{
+                "payments": {"captures": [
+                    {"id": "CAP1", "status": "PARTIALLY_COMPLETED"}
+                ]}
+            }]
+        }))
+        .unwrap();
+        assert!(unknown_capture.has_any_capture());
+        assert!(!unknown_capture.has_pending_capture());
+        assert!(!unknown_capture.has_only_terminal_failed_captures());
+
+        let empty: Order = serde_json::from_value(serde_json::json!({
+            "id": "ORD3",
+            "status": "COMPLETED",
+            "purchase_units": []
+        }))
+        .unwrap();
+        assert!(!empty.has_any_capture());
+        assert!(!empty.has_pending_capture());
+        assert!(!empty.has_only_terminal_failed_captures());
     }
 
     #[test]

@@ -101,10 +101,10 @@ the PayPal sandbox. An order without a readable `create_time` is not recorded
 | created (no completed checkout) | `undetected, 0, false` |
 | paid (API pull verified), inside settlement delay | `detected, 0, amount_matched` |
 | paid, delay elapsed, fresh re-pull still paid and not refunded or disputed, and the row still `paid` when the promotion is written | `confirmed, FIAT_SYNTHESIZED_CONFIRMATIONS, true` |
-| paid, delay elapsed, but the status-pull budget is empty | `detected, 0, amount_matched` (promotion waits for a later status pull, or for the poll worker if the row is among the 200 oldest open rows it reads per tick) |
+| paid, delay elapsed, but the status-pull budget is empty | `detected, 0, amount_matched` (promotion waits for a later status pull, or for the poll worker which prioritizes `paid` rows) |
 | confirmed, pull within the freshness window still clean | `confirmed, FIAT_SYNTHESIZED_CONFIRMATIONS, true` |
 | confirmed, processor unreadable or not configured, or the status-pull budget is empty | `detected, 0, true` (held, never served blind) |
-| created, status-pull budget empty | `undetected, 0, false` (the pull is skipped; a webhook, a later status pull, or the poll worker can still detect payment, the worker only if the row is among the 200 oldest open rows it reads per tick) |
+| created, status-pull budget empty | `undetected, 0, false` (the pull is skipped; a webhook, a later status pull, or the poll worker can still detect payment via `last_polled_at` round-robin) |
 | reversed — refunded (fully or partially) or disputed, pull-verified, before or after confirmation | `undetected, 0, false` |
 
 **What "paid" means.** A Stripe Checkout Session keeps `payment_status: paid` after a
@@ -116,19 +116,21 @@ reversal. A paid session whose charge cannot be read holds its state. On PayPal,
 leaves the capture `COMPLETED`) is one too. Any dispute counts, whatever its outcome:
 the rule is deliberately fail-closed.
 
-**Reversal watch (missed webhooks).** Webhooks only speed reversal detection up. The poll
-worker re-pulls every confirmed correlation every `FIAT_REVERSAL_RECHECK_SECONDS` for
-`FIAT_REVERSAL_WATCH_DAYS` after confirmation, so a reversal whose webhook was lost,
-rejected or never configured is still recorded. A pull the processor could not answer is
-retried on the next poll tick.
+**Reversal watch (missed webhooks).** Webhooks remain immediate and are the primary
+reversal path. As a fallback for lost, rejected, or unconfigured webhooks, the poll
+worker re-pulls confirmed correlations every `FIAT_REVERSAL_RECHECK_SECONDS` (default
+12 hours, up to 50 rows per tick) for `FIAT_REVERSAL_WATCH_DAYS` after confirmation.
+A pull the processor could not answer (`Unavailable`) records exponential retry backoff
+(starting at 2 minutes and doubling up to 24 hours) so failing rows neither hammer the
+processor every tick nor starve healthy rows.
 
 **Reversal after confirmation.** The row moves to `reversed` with
 `reversed_after_confirm = true` and the service logs an `ALERT fiat payment reversed
 after confirmation` error line. From then on the status endpoint stops reporting
 `confirmed`, so a Lock Server that has not completed the task yet never releases the good.
 Locks has no un-complete transition, so an entitlement the Lock Server already completed
-stays granted: that case goes to the marketplace dispute flow, and the alert is the
-operator's signal.
+stays granted: inspect the processor dashboard and handle the reversal out of band, using
+the alert as the operator signal.
 
 There is no early-failure transition in the Locks contract: an abandoned checkout leaves
 the task pending until the marketplace payment window and task expiry lapse, exactly as
@@ -145,7 +147,7 @@ it already holds and opens it. That client work is Phase 2; the data flows today
 | --- | --- | --- | --- |
 | Who attests payment | Paykit Server operator reading its own Electrum view of the chain | fiat-verifier operator reading Stripe's API | fiat-verifier operator reading PayPal's API |
 | Can the attestor lie? | Yes — but anyone can independently verify on-chain | Yes — and only Stripe + the seller's dashboard can contradict it | Yes — and only PayPal + the seller's dashboard can contradict it |
-| Reversible after Locks `completed`? | No (N confirmations) | **Yes** — chargebacks up to ~120 days; lands in the marketplace dispute flow, not in Locks | **Yes** — disputes up to 180 days; same dispute flow |
+| Reversible after Locks `completed`? | No (N confirmations) | **Yes**: chargebacks up to ~120 days; handled out of band via the Stripe dashboard, not in Locks | **Yes**: disputes up to 180 days; handled out of band via the PayPal dashboard |
 | Who sees the buyer | Paykit operator sees reader pubky ↔ invoice | Stripe sees the buyer's card identity; this service sees pubky ↔ session linkage | PayPal sees the buyer's account identity; this service sees pubky ↔ order linkage |
 | Settlement finality signal | Block confirmations (objective) | A settlement-delay timer this service imposes (policy, not physics) | Same |
 | What Locks itself trusts | Identical in every case: the Lock Server operator and its configured backend URL |
@@ -164,10 +166,10 @@ All configuration is environment variables. No secret ever lives in this repo.
 | --- | --- | --- | --- |
 | `FIAT_TRUSTED_LOCKS_PUBLIC_KEY` | yes | — | The Lock Server's canonical pubky-prefixed public key (same value as the Paykit Server's `[locks] trusted_public_key`). |
 | `FIAT_DATABASE_URL` | yes | — | Postgres URL (correlations + webhook dedupe). |
-| `FIAT_PAYKIT_SERVER_URL` | no | `http://paykit-server.railway.internal:3001` | The real Paykit Server for BTC pass-through. |
-| `FIAT_LISTEN_ADDR` / `PORT` | no | `[::]:3002` | Bind address (Railway injects `PORT`). |
+| `FIAT_PAYKIT_SERVER_URL` | no | `http://127.0.0.1:3001` | The real Paykit Server for BTC pass-through. Deployments running Paykit Server on another host or container (Railway, GCP, Docker Compose) must set this variable explicitly. |
+| `FIAT_LISTEN_ADDR` / `PORT` | no | `[::]:3002` | Bind address (`PORT` is honored when `FIAT_LISTEN_ADDR` is unset). |
 | `STRIPE_SECRET_KEY` | no | — | **Test-mode** secret key (`sk_test_...`). Absent ⇒ the Stripe path fails closed with 503; BTC proxying is unaffected. |
-| `STRIPE_WEBHOOK_SECRET` | no | — | Webhook signing secret (`whsec_...`). Absent ⇒ webhooks answer 503 and detection relies purely on API polling (the Lock Server's ~30s status poll pulls, and the slow poll pulls the 200 oldest open rows per tick). |
+| `STRIPE_WEBHOOK_SECRET` | no | unset | Webhook signing secret (`whsec_...`). When absent, webhooks answer 503 and detection relies purely on API polling (the Lock Server's ~30s status poll pulls, and the slow poll rotates through open rows in batches of 200). |
 | `PAYPAL_CLIENT_ID` / `PAYPAL_CLIENT_SECRET` | no | — | **Sandbox** REST app credentials, set together. Absent ⇒ the PayPal path fails closed with 503. |
 | `PAYPAL_WEBHOOK_ID` | no | — | Webhook id (`WH-...`) from the PayPal developer dashboard, required by the verification postback. Absent ⇒ PayPal webhooks answer 503 and detection relies purely on API polling. |
 | `PAYPAL_API_BASE` | no | `https://api-m.sandbox.paypal.com` | A non-sandbox host refuses to boot without `FIAT_LIVE_MODE=true`. |
@@ -177,10 +179,10 @@ All configuration is environment variables. No secret ever lives in this repo.
 | `FIAT_SYNTHESIZED_CONFIRMATIONS` | no | `1` | Reported once confirmed; must be ≥ the Lock Server's `[paykit] minimum_confirmations`. |
 | `FIAT_ALLOWED_ASSETS` | no | `USD` | Comma-separated uppercase fiat codes accepted on the fiat path (never BTC). |
 | `BUYER_RETURN_ORIGINS` | no | empty | Comma-separated exact `https://` origins (scheme+host[+port] only — no path/query/fragment/userinfo; any invalid entry refuses to boot). Multi-shop mode: a `/checkout-sessions` request may name one as `return_origin`, and the success/cancel redirect URLs are then derived server-side as `{origin}/marketplace?checkout=return` and `{origin}/marketplace?checkout=cancel`. The origin is bound to the correlation at mint and never changes. |
-| `FIAT_CHECKOUT_SUCCESS_URL` / `FIAT_CHECKOUT_CANCEL_URL` | no | staging app URLs | **Legacy single-shop mode**: static redirect targets used when a checkout request carries no `return_origin` (or the allowlist is empty). Redirects are buyer-attested and carry no state; the Locks lifecycle is the only truth. |
-| `FIAT_POLL_INTERVAL_SECONDS` | no | `60` | Slow-poll interval over the 200 oldest open fiat correlations (lost-webhook recovery). |
-| `FIAT_REVERSAL_WATCH_DAYS` | no | `180` | How long after confirmation the poll worker keeps re-checking for a refund or dispute (1–3650). The default covers PayPal's 180-day dispute window; Stripe card disputes arrive within 120 days. |
-| `FIAT_REVERSAL_RECHECK_SECONDS` | no | `3600` | Minimum time between two reversal checks of one confirmed payment. Each Stripe check costs two API reads (session and PaymentIntent), each PayPal check two (order and disputes). |
+| `FIAT_CHECKOUT_SUCCESS_URL` / `FIAT_CHECKOUT_CANCEL_URL` | no | `https://pubky.app/shop?checkout=return` / `cancel` | **Legacy single-shop mode**: static redirect targets used when a checkout request carries no `return_origin` (or the allowlist is empty). Redirects are buyer-attested and carry no state; the Locks lifecycle is the only truth. |
+| `FIAT_POLL_INTERVAL_SECONDS` | no | `60` | Slow-poll interval over open fiat correlations (must be positive and less than `FIAT_REVERSAL_WATCH_DAYS`; up to 200 active rows per tick with a fair 100/100 split between `paid` and active `created` rows ordered by `COALESCE(last_polled_at, created_at)` and bidirectional spillover, plus up to 10 aged-unverified `created` rows per tick on a 12-hour reconciliation tail until terminally verified unpaid after expiry grace). |
+| `FIAT_REVERSAL_WATCH_DAYS` | no | `180` | How long after confirmation the poll worker keeps re-checking for a refund or dispute (1 to 3650). The default covers PayPal's 180-day dispute window; Stripe card disputes arrive within 120 days. |
+| `FIAT_REVERSAL_RECHECK_SECONDS` | no | `43200` | Minimum time between two successful background reversal checks of one confirmed payment (default 12 hours; must be positive and at most `FIAT_REVERSAL_WATCH_DAYS - FIAT_POLL_INTERVAL_SECONDS` so at least one full poll interval remains before watch expiry; up to 50 rows per tick with a 40/10 regular/retry split and spillover). Transient `Unavailable` pulls use exponential backoff (2 minutes up to 24 hours), while webhooks remain immediate. Each Stripe check costs two API reads (session and PaymentIntent), each PayPal check two (order and disputes). |
 | `FIAT_CHECKOUT_LOOKUP_CONCURRENCY` | no | `4` | How many `/checkout-sessions` database calls (the correlation lookup, the session persist, the re-read after a lost persist race, and the skip of an expired replayed attempt) run at once, and the size of the checkout pool they run on. Each replica opens up to 10 Postgres connections: up to this many form the checkout pool, and up to 10 minus this many form the main pool that status polls, invoices, webhooks and the poll worker use. Checkout never runs on the main pool, so a connection SQLx is still returning after a checkout call counts against the checkout pool only. Each call holds its slot only while it runs, never during a processor call. `GET /health` runs its `SELECT 1` on the main pool outside this limit. Must be at least 1 and below `10`, or the service refuses to boot. At runtime, opening a checkout pool connection counts against `FIAT_CHECKOUT_LOOKUP_WAIT_MS`, so after idle connections close a slow Postgres connect can answer `busy`. The checkout pool is created lazily at boot and does not open checkout connections until the first checkout call. Malformed bodies and rejected processors or origins never take a slot. |
 | `FIAT_CHECKOUT_LOOKUP_WAIT_MS` | no | `2000` | How long a checkout database call waits for a slot, in arrival order, and then for a checkout pool connection. When either wait runs out the request gets 503 with `Retry-After: 1` and that call is never made. A checkout makes up to four such calls (the lookup, the skip of an expired replayed attempt, the persist, the re-read after a lost persist race), each with its own waits. If the processor session was already created, the row keeps its attempt number, so a retry with the same return origin, within the processor's idempotency window, gets the same processor session back. The idempotency key covers the redirect URLs, so a retry from another allowed origin (while the row has none bound) mints its own session; the earlier one was never served. A replayed session that has already expired is never served: its attempt is recorded as skipped and the next attempt is minted. A persist never replaces a session of a newer attempt; the request whose persist loses is served the newer session while it is live, and `409` otherwise. Must be between 1 and 10000. |
 | `FIAT_CHECKOUT_RATE_PER_SECOND` / `FIAT_CHECKOUT_RATE_BURST` | no | `5` / `20` | Token bucket charged only when `/checkout-sessions` mints a session; rejected bodies, lookups that end in 404 or 409, and live-session reuse spend nothing. |
@@ -191,7 +193,27 @@ All configuration is environment variables. No secret ever lives in this repo.
 
 The status cache, the three buckets and the checkout slots live in process memory: each replica keeps its own, so the outbound pull rate scales with the replica count, and so does the number of connections checkout can hold across replicas (each replica has its own pools). With an empty budget, polls of unpaid checkouts skip the pull and promotion waits; neither ever advances state without a pull. A status request for a row bound to a processor this deployment does not configure makes no pull and spends no pull budget: the row holds its reported state (`confirmed` is held at `detected`), and a disabled rail cannot hold the enabled rail's payments at `detected`.
 
-The poll worker reads at most the 200 oldest open (`created` or `paid`) rows per tick, so it is a fallback only for those rows. Newer rows rely on webhooks and on status pulls when more than 200 rows are open.
+The poll worker processes up to 200 active open (`created` or `paid`) rows per tick,
+reserving 100 slots for `paid` rows and 100 slots for active `created` rows (spilling
+unused capacity to the other state) and ordering each group by
+`COALESCE(last_polled_at, created_at)`, so neither persistent `paid` rows nor sustained
+new-checkout churn can starve older active `created` checkouts. Aged `created` checkouts
+past their 24-hour post-expiry grace window (or 48 hours for legacy rows lacking
+`checkout_expires_at`) leave the active budget and move to a bounded 10-row-per-tick
+reconciliation tail (12-hour cadence up to a 30-day final horizon) until the processor
+affirmatively confirms a non-payable state after the grace cutoff (an expired Stripe
+session with no payment, a failed charge on a closed Stripe session, a voided or
+terminally declined PayPal order, or a capture-free unapproved PayPal `CREATED`/
+`SAVED`/`PAYER_ACTION_REQUIRED` order once PayPal's maximum 72-hour merchant approval
+window plus the 24-hour grace buffer (96 hours) has elapsed, since PayPal does not
+auto-void abandoned orders after their approval window). Still-pending payments (async
+Stripe sessions, pending Stripe charges, pending PayPal captures, `APPROVED` PayPal
+orders failing capture, or unknown/unavailable processor responses) stay in the 12-hour
+tail through the 30-day horizon; unverified rows crossing the 30-day horizon are
+atomically marked in bounded batches for a single `ALERT` attempt per session. Confirmed rows are checked in
+batches of up to 50 per tick (40
+scheduled / 10 due-retry split with spillover) with exponential retry backoff on
+`Unavailable` processor responses.
 
 ## Runbook
 
@@ -308,10 +330,11 @@ proof is pending sandbox credentials.
   The upstream proposal for a generic `external-payment` verifier type removes it.
 - `confirmations` for fiat is synthesized to satisfy the existing satisfaction rule; the
   mechanism (the delay really elapsed) is honest, the unit is not.
-- Post-completion chargebacks land in the marketplace dispute flow (operator-manual in
-  this phase); Locks has no un-complete transition, deliberately. This service detects
-  them (webhook or reversal watch), records `reversed_after_confirm` and logs an
-  `ALERT` line, but cannot revoke an entitlement the Lock Server already completed.
+- Post-completion chargebacks must be handled out of band through the processor dashboard;
+  Locks has no un-complete transition, deliberately. This service detects them (via
+  immediate webhooks or the background reversal watch), records `reversed_after_confirm`
+  and logs an `ALERT` line, but cannot revoke an entitlement the Lock Server already
+  completed.
 - Seller onboarding (Stripe Connect / PayPal Commerce Platform) is a later phase: this
   deployment settles into the operator-configured Stripe test / PayPal sandbox account,
   marked staging-only.
