@@ -122,6 +122,9 @@ pub struct Config {
     /// confirmed payment or promote a paid one.
     pub settlement_pull_rate_per_second: u64,
     pub settlement_pull_rate_burst: u64,
+    /// PayPal Orders v2 redirect window (seconds), matching the PayPal
+    /// account's configured order lifetime (3, 24, 48, or 72 h; claim E6).
+    pub paypal_order_ttl_seconds: i64,
 }
 
 impl Config {
@@ -195,10 +198,7 @@ impl Config {
                         .unwrap_or_else(|_| "https://api-m.sandbox.paypal.com".to_owned()),
                 )
                 .map_err(|error| ConfigError::Invalid("PAYPAL_API_BASE", error.to_string()))?;
-                let looks_sandbox = api_base
-                    .host_str()
-                    .is_some_and(|host| host.contains("sandbox"));
-                if !looks_sandbox && !live_mode {
+                if !is_non_live_paypal_api_base(&api_base) && !live_mode {
                     return Err(ConfigError::LivePaypalWithoutLiveMode);
                 }
                 let webhook_id = std::env::var("PAYPAL_WEBHOOK_ID")
@@ -335,6 +335,10 @@ impl Config {
                 "FIAT_SETTLEMENT_PULL_RATE_BURST",
                 parse_u64("FIAT_SETTLEMENT_PULL_RATE_BURST", 20)?,
             )?,
+            paypal_order_ttl_seconds: paypal_order_ttl_seconds(parse_u64(
+                "FIAT_PAYPAL_ORDER_TTL_SECONDS",
+                crate::gate::DEFAULT_PAYPAL_ORDER_TTL_SECONDS,
+            )?)?,
         })
     }
 }
@@ -493,6 +497,19 @@ fn positive(name: &'static str, value: u64) -> Result<u64, ConfigError> {
     Ok(value)
 }
 
+/// Validates `FIAT_PAYPAL_ORDER_TTL_SECONDS` against PayPal's documented
+/// redirect-window settings (3, 24, 48, or 72 h; claim E6).
+fn paypal_order_ttl_seconds(seconds: u64) -> Result<i64, ConfigError> {
+    if !crate::gate::ALLOWED_PAYPAL_ORDER_TTL_SECONDS.contains(&seconds) {
+        return Err(ConfigError::Invalid(
+            "FIAT_PAYPAL_ORDER_TTL_SECONDS",
+            "must be one of 10800 (3h), 86400 (24h), 172800 (48h), or 259200 (72h)".to_owned(),
+        ));
+    }
+    i64::try_from(seconds)
+        .map_err(|_| ConfigError::Invalid("FIAT_PAYPAL_ORDER_TTL_SECONDS", "too large".into()))
+}
+
 fn parse_u64(name: &'static str, default: u64) -> Result<u64, ConfigError> {
     match std::env::var(name) {
         Ok(value) => value
@@ -501,6 +518,18 @@ fn parse_u64(name: &'static str, default: u64) -> Result<u64, ConfigError> {
             .map_err(|error| ConfigError::Invalid(name, error.to_string())),
         Err(_) => Ok(default),
     }
+}
+
+fn is_non_live_paypal_api_base(api_base: &Url) -> bool {
+    api_base.username().is_empty()
+        && api_base.password().is_none()
+        && api_base.query().is_none()
+        && api_base.fragment().is_none()
+        && api_base.host_str().is_some_and(|host| {
+            (api_base.scheme() == "https" && host.eq_ignore_ascii_case("api-m.sandbox.paypal.com"))
+                || (api_base.scheme() == "http"
+                    && matches!(host, "127.0.0.1" | "localhost" | "[::1]"))
+        })
 }
 
 #[cfg(test)]
@@ -604,6 +633,54 @@ mod tests {
             parse_return_origin("https://shop.pubky.app.evil.com").as_deref(),
             Some("https://shop.pubky.app.evil.com")
         );
+    }
+
+    #[test]
+    fn paypal_order_ttl_accepts_only_documented_account_windows() {
+        for valid in [10_800, 86_400, 172_800, 259_200] {
+            assert_eq!(
+                paypal_order_ttl_seconds(valid).unwrap(),
+                i64::try_from(valid).unwrap()
+            );
+        }
+        for invalid in [0, 3600, 10_799, 10_801, 43_200, 300_000] {
+            assert!(
+                paypal_order_ttl_seconds(invalid).is_err(),
+                "expected invalid TTL {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn paypal_non_live_api_base_rejects_spoofed_sandbox_hosts_and_userinfo() {
+        for ok in [
+            "https://api-m.sandbox.paypal.com",
+            "https://API-M.SANDBOX.PAYPAL.COM/",
+            "http://127.0.0.1:9999",
+            "http://localhost:8080",
+            "http://[::1]:8080",
+        ] {
+            assert!(
+                is_non_live_paypal_api_base(&Url::parse(ok).unwrap()),
+                "expected non-live base to be allowed: {ok}"
+            );
+        }
+        for bad in [
+            "https://api-m.paypal.com",
+            "https://sandbox.evil.com",
+            "https://api-m.sandbox.paypal.com.evil.com",
+            "http://api-m.sandbox.paypal.com",
+            "https://user@api-m.sandbox.paypal.com",
+            "http://user:pass@127.0.0.1:9999",
+            "http://localhost@api-m.paypal.com",
+            "http://127.0.0.1:9999?foo=bar",
+            "http://127.0.0.1:9999#frag",
+        ] {
+            assert!(
+                !is_non_live_paypal_api_base(&Url::parse(bad).unwrap()),
+                "expected spoofed/live base to be rejected: {bad}"
+            );
+        }
     }
 
     #[test]

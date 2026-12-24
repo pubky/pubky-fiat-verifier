@@ -5,6 +5,19 @@ edition = "2021"
 license = "MIT"
 description = "Payment verifier gateway for Locks: speaks the Paykit Server wire contract, proxies BTC to the real Paykit Server, settles fiat criteria through processor plugins (Stripe test mode, PayPal sandbox)."
 repository = "https://github.com/pubky/pubky-fiat-verifier"
+default-run = "pubky-fiat-verifier"
+
+[[bin]]
+name = "pubky-fiat-verifier"
+path = "src/main.rs"
+
+[[bin]]
+name = "fiat-verifier-rollback-check"
+path = "src/bin/rollback_check.rs"
+
+[[bin]]
+name = "fiat-verifier-claim-probes"
+path = "src/bin/claim_probes.rs"
 
 [dependencies]
 async-trait = "0.1"

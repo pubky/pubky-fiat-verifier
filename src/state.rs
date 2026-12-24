@@ -93,6 +93,16 @@ mod tests {
             paid_at,
             created_at: OffsetDateTime::UNIX_EPOCH,
             reversal_failures: 0,
+            paid_session_id: None,
+            capture_claim: None,
+            capture_claimed_at: None,
+            capture_lease_token: None,
+            capture_lease_until: None,
+            reversal_seen_at: None,
+            mint_nonce: 0,
+            session_status: None,
+            retiring_at: None,
+            session_capture_attempt: None,
         }
     }
 
